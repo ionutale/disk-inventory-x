@@ -5,7 +5,7 @@
 #import "FileSizeFormatter.h"
 #import "MainWindowController.h"
 
-@interface FileKindsTableController : NSObject
+@interface FileKindsTableController : NSObject <NSTableViewDataSource, NSTableViewDelegate>
 {
     IBOutlet NSTableView *_tableView;
     IBOutlet MainWindowController *_windowController;
@@ -13,6 +13,7 @@
 	IBOutlet NSArrayController *_kindsTableArrayController;
 
     NSMutableDictionary *_cushionImages;
+    FileSizeFormatter *_sizeFormatter;
 }
 
 - (FileSystemDoc*) document;

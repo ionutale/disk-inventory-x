@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		CD100000000000000000000E /* DIXTableCellViews.m in Sources */ = {isa = PBXBuildFile; fileRef = CC100000000000000000000E /* DIXTableCellViews.m */; };
 		CD100000000000000000000D /* AppsForItem.m in Sources */ = {isa = PBXBuildFile; fileRef = FC4C4FF50981520A004CCA22 /* AppsForItem.m */; };
 		CD100000000000000000000B /* RecentLocations.m in Sources */ = {isa = PBXBuildFile; fileRef = CC100000000000000000000C /* RecentLocations.m */; };
 		CD100000000000000000000C /* RecentLocations.m in Sources */ = {isa = PBXBuildFile; fileRef = CC100000000000000000000C /* RecentLocations.m */; };
@@ -129,6 +130,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		CC100000000000000000000D /* DIXTableCellViews.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = DIXTableCellViews.h; sourceTree = "<group>"; };
+		CC100000000000000000000E /* DIXTableCellViews.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DIXTableCellViews.m; sourceTree = "<group>"; };
 		CC100000000000000000000B /* RecentLocations.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = RecentLocations.h; sourceTree = "<group>"; };
 		CC100000000000000000000C /* RecentLocations.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = RecentLocations.m; sourceTree = "<group>"; };
 		CC1000000000000000000009 /* DirectoryDeleter.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = DirectoryDeleter.h; sourceTree = "<group>"; };
@@ -382,6 +385,8 @@
 		2A37F4AAFDCFA73011CA2CEA /* Disk Inventory X */ = {
 			isa = PBXGroup;
 			children = (
+				CC100000000000000000000D /* DIXTableCellViews.h */,
+				CC100000000000000000000E /* DIXTableCellViews.m */,
 				CC100000000000000000000B /* RecentLocations.h */,
 				CC100000000000000000000C /* RecentLocations.m */,
 				CC1000000000000000000009 /* DirectoryDeleter.h */,
@@ -929,6 +934,7 @@
 				CD1000000000000000000007 /* FSItemChange.m in Sources */,
 				CD1000000000000000000009 /* DirectoryDeleter.m in Sources */,
 				CD100000000000000000000B /* RecentLocations.m in Sources */,
+				CD100000000000000000000E /* DIXTableCellViews.m in Sources */,
 );
 			runOnlyForDeploymentPostprocessing = 0;
 		};

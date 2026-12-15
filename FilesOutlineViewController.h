@@ -6,11 +6,12 @@
 #import "FileSizeFormatter.h"
 #import "DIXOutlineView.h"
 
-@interface FilesOutlineViewController : NSObject
+@interface FilesOutlineViewController : NSObject <NSOutlineViewDataSource, NSOutlineViewDelegate>
 {
     IBOutlet FileSystemDoc *_document;
     IBOutlet DIXOutlineView *_outlineView;
     IBOutlet NSMenu *_contextMenu;
+    FileSizeFormatter *_sizeFormatter;
 }
 
 - (FileSystemDoc*) document;

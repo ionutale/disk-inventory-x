@@ -15,6 +15,7 @@
 
 #import "SelectionListTableController.h"
 #import "ImageAndTextCell.h"
+#import "DIXTableCellViews.h"
 
 @interface SelectionListTableController(Privat)
 
@@ -23,6 +24,7 @@
 - (void) onSelectionListSelectionChanged;
 - (void) onDrawerOpened: (NSNotification*) notification;
 - (void) onDrawerClosed: (NSNotification*) notification;
+- (void) syncTableSelectionFromArrayController;
 
 @end
 
@@ -31,6 +33,12 @@
 - (FileSystemDoc*) document
 {
 	return [_windowController document];
+}
+
+- (void) dealloc
+{
+	[_sizeFormatter release];
+	[super dealloc];
 }
 
 - (void) awakeFromNib
@@ -65,13 +73,21 @@
 
 	[doc addObserver: self forKeyPath: DocKeySelectedItem options: 0 context: nil];
 	[_selectionListArrayController addObserver: self forKeyPath: @"selection" options: 0 context: nil];
+    [_selectionListArrayController addObserver: self forKeyPath: @"arrangedObjects" options: 0 context: nil];
 
-	//set ImageAndTextCell as the data cell for the "Name" column
-    [[_tableView tableColumnWithIdentifier: @"displayName"] setDataCell: [ImageAndTextCell cell]];
+	_sizeFormatter = [[FileSizeFormatter alloc] init];
+	[_tableView setDataSource: self];
+	[_tableView setDelegate: self];
+	for ( NSTableColumn *column in [_tableView tableColumns] )
+	{
+		if ( [column infoForBinding: NSValueBinding] != nil )
+			[column unbind: NSValueBinding];
+	}
 
 	//set initial sorting (descendant size)
 	NSTableColumn *sizeColumn = [_tableView tableColumnWithIdentifier: @"size"];
 	NSArray *initialSortDescriptors = [NSArray arrayWithObject: [[sizeColumn sortDescriptorPrototype] reversedSortDescriptor]];
+	[_tableView setSortDescriptors: initialSortDescriptors];
 	[_selectionListArrayController setSortDescriptors: initialSortDescriptors];
 
 	//set small font for all for all columns if needed
@@ -80,20 +96,83 @@
 
 #pragma mark --------NSTableView delegate-----------------
 
-- (void) tableView: (NSTableView *) tableView
-   willDisplayCell: (id) cell
-	forTableColumn: (NSTableColumn *) tableColumn
-			   row: (int) row
+- (void) tableView: (NSTableView *) tableView sortDescriptorsDidChange: (NSArray<NSSortDescriptor *> *) oldDescriptors
 {
-    if ( [[tableColumn identifier] isEqualToString: @"displayName"] )
-    {
+	[_selectionListArrayController setSortDescriptors: [tableView sortDescriptors]];
+}
+
+- (NSInteger) numberOfRowsInTableView: (NSTableView *) tableView
+{
+	NSArray *items = [_selectionListArrayController arrangedObjects];
+	return [items isKindOfClass: [NSArray class]] ? (NSInteger)[items count] : 0;
+}
+
+- (NSView *) tableView: (NSTableView *) tableView
+  viewForTableColumn: (NSTableColumn *) tableColumn
+                 row: (NSInteger) row
+{
+	NSArray *items = [_selectionListArrayController arrangedObjects];
+	if ( ![items isKindOfClass: [NSArray class]] || row < 0 || (NSUInteger)row >= [items count] )
+		return nil;
+
+	id item = [items objectAtIndex: row];
+	NSString *columnID = [tableColumn identifier];
+	NSFont *font = [tableView font] ?: [NSFont systemFontOfSize: [NSFont systemFontSize]];
+
+	if ( [columnID isEqualToString: @"displayName"] )
+	{
+		NSTableCellView *cell = DIXDequeueImageTextCellView( tableView, columnID, font );
+		[[cell imageView] setImage: [item iconWithSize: MAX(1.0, [tableView rowHeight] - 1.0)]];
+		[[cell textField] setStringValue: [item displayName] ?: @""];
+		BOOL inaccessible = [item respondsToSelector: @selector(isInaccessible)] && [item isInaccessible];
+		[[cell textField] setTextColor: inaccessible ? [NSColor systemOrangeColor] : [NSColor labelColor]];
+		[[cell textField] setToolTip: [item path]];
+		return cell;
+	}
+
+	if ( [columnID isEqualToString: @"size"] )
+	{
+		NSTableCellView *cell = DIXDequeueTextCellView( tableView, columnID, NSTextAlignmentLeft, font );
+		id value = [item valueForKey: @"size"];
+		NSString *formatted = value != nil ? [_sizeFormatter stringForObjectValue: value] : nil;
+		[[cell textField] setStringValue: formatted ?: @""];
+		return cell;
+	}
+
+	if ( [columnID isEqualToString: @"displayPath"] )
+	{
+		NSTableCellView *cell = DIXDequeueTextCellView( tableView, columnID, NSTextAlignmentLeft, font );
+		id value = [item valueForKey: @"displayFolderName"];
+		if ( value == nil )
+			value = [item valueForKey: @"displayPath"];
+		[[cell textField] setStringValue: [value description] ?: @""];
+		return cell;
+	}
+
+	return nil;
+}
+
+- (void) tableViewSelectionDidChange: (NSNotification *) notification
+{
+	NSIndexSet *selectedRows = [_tableView selectedRowIndexes];
+	if ( [selectedRows count] > 1 )
+		selectedRows = [NSIndexSet indexSetWithIndex: [_tableView selectedRow]];
+
+	id selection = [_selectionListArrayController selection];
+	NSInteger currentIndex = NSNotFound;
+	if ( selection != nil && !NSIsControllerMarker( selection ) )
+	{
 		NSArray *items = [_selectionListArrayController arrangedObjects];
-		FSItem* item = [items objectAtIndex: row]; 
-			
-		//row height for default font is 17 pixels, so subtract 1
-        NSImage *icon = [item iconWithSize: ( [tableView rowHeight] -1 )];
-        [cell setImage: icon];
-    }
+		if ( [items isKindOfClass: [NSArray class]] )
+		{
+			NSUInteger index = [items indexOfObjectIdenticalTo: selection];
+			if ( index != NSNotFound )
+				currentIndex = (NSInteger)index;
+		}
+	}
+	NSInteger newIndex = [selectedRows count] == 1 ? (NSInteger)[selectedRows firstIndex] : NSNotFound;
+	if ( newIndex != currentIndex )
+		[_selectionListArrayController setSelectionIndexes: selectedRows];
 }
 
 - (NSDragOperation) draggingSourceOperationMaskForLocal:(BOOL)isLocal
@@ -144,6 +223,7 @@ writeRowsWithIndexes:(NSIndexSet *)rowIndexes
 	[[NSUserDefaultsController sharedUserDefaultsController] removeObserver: self forKeyPath: [@"values." stringByAppendingString: UseSmallFontInSelectionList]];
     
 	[_selectionListArrayController removeObserver: self forKeyPath: @"selection"];
+    [_selectionListArrayController removeObserver: self forKeyPath: @"arrangedObjects"];
 
 	[[NSNotificationCenter defaultCenter] removeObserver: self];
 
@@ -169,6 +249,11 @@ writeRowsWithIndexes:(NSIndexSet *)rowIndexes
 	{
 		if ( [keyPath isEqualToString: @"selection"] )
 			[self onSelectionListSelectionChanged];
+        else if ( [keyPath isEqualToString: @"arrangedObjects"] )
+        {
+            [_tableView reloadData];
+            [self syncTableSelectionFromArrayController];
+        }
 	}
 }
 
@@ -189,8 +274,9 @@ writeRowsWithIndexes:(NSIndexSet *)rowIndexes
 	NSFont *font = [NSFont systemFontOfSize: fontSize];
 	
 	[_tableView setFont: font];
-	
-	[_tableView setRowHeight: fontSize +4];
+	[_tableView setRowHeight: fontSize + 4];
+    DIXUpdateVisibleCellFonts( _tableView, font );
+    [_tableView setNeedsDisplay: YES];
 }
 
 - (void) onDocumentSelectionChanged
@@ -229,6 +315,7 @@ writeRowsWithIndexes:(NSIndexSet *)rowIndexes
 		
 		[_selectionListArrayController addObserver: self forKeyPath: @"selection" options: 0 context: nil];
 	}
+	[self syncTableSelectionFromArrayController];
 }
 
 - (void) onSelectionListSelectionChanged
@@ -244,6 +331,7 @@ writeRowsWithIndexes:(NSIndexSet *)rowIndexes
 	
 	if ( selectionListSelection != [doc selectedItem] )
 		[doc setSelectedItem: selectionListSelection];
+	[self syncTableSelectionFromArrayController];
 }
 
 - (void) onDrawerOpened: (NSNotification*) notification
@@ -254,6 +342,24 @@ writeRowsWithIndexes:(NSIndexSet *)rowIndexes
 - (void) onDrawerClosed: (NSNotification*) notification
 {
 	[_selectionListArrayController suspendArrangedObjectsUpdates];
+}
+
+- (void) syncTableSelectionFromArrayController
+{
+	NSArray *items = [_selectionListArrayController arrangedObjects];
+	NSInteger desiredRow = NSNotFound;
+	id selection = [_selectionListArrayController selection];
+	if ( [items isKindOfClass: [NSArray class]] && selection != nil && !NSIsControllerMarker( selection ) )
+	{
+		NSUInteger index = [items indexOfObjectIdenticalTo: selection];
+		if ( index == NSNotFound )
+			index = [items indexOfObject: selection];
+		if ( index != NSNotFound )
+			desiredRow = (NSInteger)index;
+	}
+	NSIndexSet *desired = desiredRow != NSNotFound ? [NSIndexSet indexSetWithIndex: desiredRow] : [NSIndexSet indexSet];
+	if ( ![[_tableView selectedRowIndexes] isEqualToIndexSet: desired] )
+		[_tableView selectRowIndexes: desired byExtendingSelection: NO];
 }
 
 @end

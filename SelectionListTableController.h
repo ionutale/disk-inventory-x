@@ -24,13 +24,15 @@
 #import "GenericArrayController.h"
 #import "MainWindowController.h"
 #import "FileKindsPopupController.h"
+#import "FileSizeFormatter.h"
 
-@interface SelectionListTableController : NSObject
+@interface SelectionListTableController : NSObject <NSTableViewDataSource, NSTableViewDelegate>
 {
     IBOutlet NSTableView *_tableView;
     IBOutlet MainWindowController *_windowController;
 	IBOutlet GenericArrayController *_selectionListArrayController;
 	IBOutlet FileKindsPopupController *_kindStatisticsArrayController;
+    FileSizeFormatter *_sizeFormatter;
 }
 
 - (FileSystemDoc*) document;

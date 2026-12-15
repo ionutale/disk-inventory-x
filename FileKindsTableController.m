@@ -20,6 +20,7 @@
 
 #import "FSItemIndex.h"
 #import "TreeMapViewController.h"
+#import "DIXTableCellViews.h"
 
 
 //============ interface FileKindsTableController(Private) ==========================================================
@@ -28,6 +29,7 @@
 
 - (NSImage*) colorImageForRow: (int) row column: (NSTableColumn*) column;
 - (void) setTableViewFont;
+- (void) syncTableSelectionFromArrayController;
 
 @end
 
@@ -63,19 +65,31 @@
 							  context: ShareKindColors];
 	
 	[_kindsTableArrayController addObserver: self forKeyPath: @"arrangedObjects" options: 0 context: nil];
-	
+    [_kindsTableArrayController addObserver: self forKeyPath: @"selection" options: 0 context: nil];
+
+	_sizeFormatter = [[FileSizeFormatter alloc] init];
+	[_tableView setDataSource: self];
+	[_tableView setDelegate: self];
+	for ( NSTableColumn *column in [_tableView tableColumns] )
+	{
+		if ( [column infoForBinding: NSValueBinding] != nil )
+			[column unbind: NSValueBinding];
+	}
+
 	//set small font for all for all columns if needed
 	[self setTableViewFont];
     
 	//set initial sorting (descendant size)
 	NSTableColumn *sizeColumn = [_tableView tableColumnWithIdentifier: @"size"];
 	NSArray *initialSortDescriptors = [NSArray arrayWithObject: [[sizeColumn sortDescriptorPrototype] reversedSortDescriptor]];
+	[_tableView setSortDescriptors: initialSortDescriptors];
 	[_kindsTableArrayController setSortDescriptors: initialSortDescriptors];
 }
 
 - (void) dealloc
 {    
     [_cushionImages release];
+    [_sizeFormatter release];
 
     [super dealloc];
 }
@@ -101,11 +115,79 @@
 
 #pragma mark --------NSTableView delegate methods-----------------
 
-//NSTableView delegate
-- (void) tableView: (NSTableView*) tableView willDisplayCell: (id) cell forTableColumn: (NSTableColumn*) tableColumn row: (int) row
+- (void) tableView: (NSTableView *) tableView sortDescriptorsDidChange: (NSArray<NSSortDescriptor *> *) oldDescriptors
 {
-	if ( [[tableColumn identifier] isEqualToString: @"color"] )
-		[cell setImage: [self colorImageForRow: row column: tableColumn]];
+	[_kindsTableArrayController setSortDescriptors: [tableView sortDescriptors]];
+}
+
+//NSTableView data source / delegate
+- (NSInteger) numberOfRowsInTableView: (NSTableView *) tableView
+{
+	NSArray *objects = [_kindsTableArrayController arrangedObjects];
+	return [objects isKindOfClass: [NSArray class]] ? (NSInteger)[objects count] : 0;
+}
+
+- (NSView *) tableView: (NSTableView *) tableView
+  viewForTableColumn: (NSTableColumn *) tableColumn
+                 row: (NSInteger) row
+{
+	NSArray *objects = [_kindsTableArrayController arrangedObjects];
+	if ( ![objects isKindOfClass: [NSArray class]] || row < 0 || (NSUInteger)row >= [objects count] )
+		return nil;
+
+	FileKindStatistic *kindStatistic = [objects objectAtIndex: row];
+	NSString *columnID = [tableColumn identifier];
+	NSFont *font = [tableView font] ?: [NSFont systemFontOfSize: [NSFont systemFontSize]];
+
+	if ( [columnID isEqualToString: @"color"] )
+	{
+		NSTableCellView *cell = DIXDequeueImageCellView( tableView, columnID );
+		[[cell imageView] setImage: [self colorImageForRow: (int)row column: tableColumn]];
+		return cell;
+	}
+
+	if ( [columnID isEqualToString: @"kindName"] )
+	{
+		NSTableCellView *cell = DIXDequeueTextCellView( tableView, columnID, NSTextAlignmentLeft, font );
+		[[cell textField] setStringValue: [kindStatistic kindName] ?: @""];
+		return cell;
+	}
+
+	if ( [columnID isEqualToString: @"size"] )
+	{
+		NSTableCellView *cell = DIXDequeueTextCellView( tableView, columnID, NSTextAlignmentRight, font );
+		id value = [kindStatistic valueForKey: @"size"];
+		NSString *formatted = value != nil ? [_sizeFormatter stringForObjectValue: value] : nil;
+		[[cell textField] setStringValue: formatted ?: @""];
+		return cell;
+	}
+
+	if ( [columnID isEqualToString: @"fileCount"] )
+	{
+		NSTableCellView *cell = DIXDequeueTextCellView( tableView, columnID, NSTextAlignmentRight, font );
+		[[cell textField] setStringValue: [NSString stringWithFormat: @"%lu", (unsigned long)[kindStatistic fileCount]]];
+		return cell;
+	}
+
+	return nil;
+}
+
+- (void) syncTableSelectionFromArrayController
+{
+	NSArray *objects = [_kindsTableArrayController arrangedObjects];
+	NSInteger desiredRow = NSNotFound;
+	id selection = [_kindsTableArrayController selection];
+	if ( [objects isKindOfClass: [NSArray class]] && selection != nil && !NSIsControllerMarker( selection ) )
+	{
+		NSUInteger index = [objects indexOfObjectIdenticalTo: selection];
+		if ( index == NSNotFound )
+			index = [objects indexOfObject: selection];
+		if ( index != NSNotFound )
+			desiredRow = (NSInteger)index;
+	}
+	NSIndexSet *desired = desiredRow != NSNotFound ? [NSIndexSet indexSetWithIndex: desiredRow] : [NSIndexSet indexSet];
+	if ( ![[_tableView selectedRowIndexes] isEqualToIndexSet: desired] )
+		[_tableView selectRowIndexes: desired byExtendingSelection: NO];
 }
 
 #pragma mark --------NSTableView notifications-----------------
@@ -113,6 +195,9 @@
 - (void) tableViewSelectionDidChange: (NSNotification *) aNotification
 {
     NSInteger row = [_tableView selectedRow];
+    NSIndexSet *selectedRows = [_tableView selectedRowIndexes];
+    if ( ![[_kindsTableArrayController selectionIndexes] isEqualToIndexSet: selectedRows] )
+        [_kindsTableArrayController setSelectionIndexes: selectedRows];
     NSArray *objects = [_kindsTableArrayController arrangedObjects];
     NSString *kind = nil;
     if ( row >= 0 && (NSUInteger)row < [objects count] )
@@ -149,7 +234,13 @@
 	else if ( object == _kindsTableArrayController )
 	{
 		if ( [keyPath isEqualToString: @"arrangedObjects"] )
+		{
 			[_cushionImages removeAllObjects];
+            [_tableView reloadData];
+            [self syncTableSelectionFromArrayController];
+		}
+        else if ( [keyPath isEqualToString: @"selection"] )
+            [self syncTableSelectionFromArrayController];
 	}
 }
 
@@ -211,8 +302,9 @@
 	NSFont *font = [NSFont systemFontOfSize: fontSize];
 
 	[_tableView setFont: font];
-	
-	[_tableView setRowHeight: fontSize +4];
+	[_tableView setRowHeight: fontSize + 4];
+    DIXUpdateVisibleCellFonts( _tableView, font );
+    [_tableView setNeedsDisplay: YES];
 }
 
 #pragma mark --------document notifications-----------------
@@ -236,6 +328,7 @@
 		else
 			[_kindsTableArrayController setSelectedObjects: [NSArray arrayWithObject: stat]];
 	}
+	[self syncTableSelectionFromArrayController];
 }
 
 #pragma mark --------window notifications-----------------
@@ -247,6 +340,7 @@
 	[sharedDefsController removeObserver: self forKeyPath: [@"values." stringByAppendingString: ShareKindColors]];
     
 	[_kindsTableArrayController removeObserver: self forKeyPath: @"arrangedObjects"];
+    [_kindsTableArrayController removeObserver: self forKeyPath: @"selection"];
 	
     [[NSNotificationCenter defaultCenter] removeObserver: self];
 }

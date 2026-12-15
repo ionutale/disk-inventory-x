@@ -20,6 +20,7 @@
 #import "MainWindowController.h"
 #import "Preferences.h"
 #import "FSItemChange.h"
+#import "DIXTableCellViews.h"
 
 @interface FilesOutlineViewController(Private)
 
@@ -61,13 +62,11 @@
 				   name: NSWindowWillCloseNotification
 				 object: [_outlineView window]];
 	
-	//set ImageAndTextCell as the data cell for the first (outline) column
-    [[_outlineView outlineTableColumn] setDataCell: [ImageAndTextCell cell]];
-    [_outlineView setAllowsMultipleSelection: YES];
+	[_outlineView setAllowsMultipleSelection: YES];
 	
-	//set FileSizeFormatter for the size column
-	FileSizeFormatter *sizeFormatter = [[[FileSizeFormatter alloc] init] autorelease];
-	[[[_outlineView tableColumnWithIdentifier: @"size"] dataCell] setFormatter: sizeFormatter];
+	//formatter for the view-based size column
+	[_sizeFormatter release];
+	_sizeFormatter = [[FileSizeFormatter alloc] init];
         
 	[[NSUserDefaultsController sharedUserDefaultsController] addObserver: self
 															  forKeyPath: [@"values." stringByAppendingString: UseSmallFontInFilesView]
@@ -84,6 +83,7 @@
 
 - (void) dealloc
 {
+    [_sizeFormatter release];
     [super dealloc];
 }
 
@@ -121,16 +121,41 @@
     return [fsItem childCount];
 }
 
-- (id) outlineView: (NSOutlineView *) outlineView
-objectValueForTableColumn: (NSTableColumn *) tableColumn
-            byItem: (id) item
+- (NSView *) outlineView: (NSOutlineView *) outlineView
+  viewForTableColumn: (NSTableColumn *) tableColumn
+              item: (id) item
 {
-    NSString *columnTag = [tableColumn identifier];
+    NSString *columnID = [tableColumn identifier];
     FSItem *fsItem = item;
-    id value = [fsItem valueForKey: columnTag];
-    if ( [columnTag isEqualToString: @"displayName"] && [fsItem isInaccessible] )
-        return [NSString stringWithFormat: NSLocalizedString(@"%@ (unreadable)", @""), value];
-	return value;
+    NSFont *font = [outlineView font] ?: [NSFont systemFontOfSize: [NSFont systemFontSize]];
+
+    if ( [columnID isEqualToString: @"displayName"] )
+    {
+        NSTableCellView *cell = DIXDequeueImageTextCellView( outlineView, columnID, font );
+        NSImage *icon = [fsItem iconWithSize: MAX(1.0, [outlineView rowHeight] - 1.0)];
+        [[cell imageView] setImage: icon];
+
+        NSString *name = [fsItem displayName] ?: @"";
+        if ( [fsItem isInaccessible] )
+            name = [NSString stringWithFormat: NSLocalizedString(@"%@ (unreadable)", @""), name];
+        [[cell textField] setStringValue: name];
+        [[cell textField] setTextColor: [fsItem isInaccessible] ? [NSColor systemOrangeColor] : [NSColor labelColor]];
+        [[cell textField] setToolTip: [fsItem path]];
+        [[cell imageView] setToolTip: [fsItem path]];
+        return cell;
+    }
+
+    if ( [columnID isEqualToString: @"size"] )
+    {
+        NSTableCellView *cell = DIXDequeueTextCellView( outlineView, columnID, NSTextAlignmentRight, font );
+        id value = [fsItem valueForKey: columnID];
+        NSString *formatted = value != nil ? [_sizeFormatter stringForObjectValue: value] : nil;
+        [[cell textField] setStringValue: formatted ?: @""];
+        [[cell textField] setTextColor: [NSColor labelColor]];
+        return cell;
+    }
+
+    return nil;
 }
 
 - (BOOL) outlineView: (NSOutlineView *) outlineView
@@ -152,23 +177,6 @@ objectValueForTableColumn: (NSTableColumn *) tableColumn
 }
 
 #pragma mark --------NSOutlineView delegate-----------------
-
-- (void) outlineView: (NSOutlineView *) outlineView
-     willDisplayCell: (id) cell
-      forTableColumn: (NSTableColumn *) tableColumn
-                item: (id) item
-{
-    if ( [[tableColumn identifier] isEqualToString: @"displayName"] )
-    {
-		//row height for default font is 17 pixels, so subtract 1
-        NSImage *icon = [item iconWithSize: ( [outlineView rowHeight] -1 )];
-        [cell setImage: icon];
-        if ( [item isInaccessible] )
-            [(NSTextFieldCell *)cell setTextColor: [NSColor systemOrangeColor]];
-        else
-            [(NSTextFieldCell *)cell setTextColor: [NSColor labelColor]];
-    }
-}
 
 - (NSMenu*) outlineView: (NSOutlineView *) outlineView menuForTableColumn: (NSTableColumn*) column item: (id) item
 {	
@@ -431,8 +439,9 @@ objectValueForTableColumn: (NSTableColumn *) tableColumn
 	NSFont *font = [NSFont systemFontOfSize: fontSize];
 	
 	[_outlineView setFont: font];
-	
-	[_outlineView setRowHeight: fontSize +4];
+	[_outlineView setRowHeight: fontSize + 4];
+    DIXUpdateVisibleCellFonts( _outlineView, font );
+    [_outlineView setNeedsDisplay: YES];
 }
 
 - (void) reloadData
