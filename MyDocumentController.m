@@ -20,6 +20,7 @@
 #import "PrefsPanelController.h"
 #import "FileSystemDoc.h"
 #import "AppController.h"
+#import "ScanSettings.h"
 
 //global variable which enables/disables logging
 BOOL g_EnableLogging;
@@ -181,6 +182,67 @@ BOOL g_EnableLogging;
 	//show the drives panel before "applicationDidFinishLaunching" so the panel is visible before the first document is loaded
 	//(e.g. through drag&drop)
 	[[DrivesPanelController sharedController] showPanel];
+    
+    [ScanSettings installPresetsMenuInMainMenu: [NSApp mainMenu] target: self action: @selector(scanPreset:)];
+    NSNotificationCenter *wsCenter = [[NSWorkspace sharedWorkspace] notificationCenter];
+    for ( NSString *name in @[ NSWorkspaceDidMountNotification, NSWorkspaceDidUnmountNotification, NSWorkspaceDidRenameVolumeNotification ] )
+        [wsCenter addObserver: self selector: @selector(volumesDidChange:) name: name object: nil];
+}
+
+- (void) volumesDidChange: (NSNotification *) notification
+{
+    [ScanSettings installPresetsMenuInMainMenu: [NSApp mainMenu] target: self action: @selector(scanPreset:)];
+}
+
+- (IBAction) scanPreset: (id) sender
+{
+    NSString *path = [sender representedObject];
+    if ( [path length] == 0 )
+        return;
+    BOOL isDirectory = NO;
+    if ( ![[NSFileManager defaultManager] fileExistsAtPath: path isDirectory: &isDirectory] || !isDirectory )
+    {
+        NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+        alert.messageText = [NSString stringWithFormat: NSLocalizedString(@"\"%@\" cannot be scanned.", @""), path];
+        alert.informativeText = NSLocalizedString(@"The folder or volume does not exist or is not a folder.", @"");
+        [alert addButtonWithTitle: NSLocalizedString(@"OK", @"")];
+        [alert runModal];
+        return;
+    }
+    [self openDocumentWithContentsOfFile: path display: YES];
+}
+
+- (IBAction) editScanExclusions: (id) sender
+{
+    NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+    alert.messageText = NSLocalizedString(@"Scan Exclusions", @"");
+    alert.informativeText = NSLocalizedString(@"One pattern per line. Use absolute paths, tilde paths, names, or wildcards such as *.log.", @"");
+    [alert addButtonWithTitle: NSLocalizedString(@"Save", @"")];
+    [alert addButtonWithTitle: NSLocalizedString(@"Cancel", @"")];
+    [alert addButtonWithTitle: NSLocalizedString(@"Reset Defaults", @"")];
+    
+    NSScrollView *scrollView = [[NSScrollView alloc] initWithFrame: NSMakeRect(0, 0, 380, 150)];
+    [scrollView setHasVerticalScroller: YES];
+    NSTextView *textView = [[NSTextView alloc] initWithFrame: NSMakeRect(0, 0, 380, 150)];
+    [textView setFont: [NSFont systemFontOfSize: 12.0]];
+    [textView setString: [[ScanSettings excludedPatterns] componentsJoinedByString: @"\n"]];
+    [scrollView setDocumentView: textView];
+    [alert setAccessoryView: scrollView];
+    [scrollView release];
+    NSString *editedText = [[textView string] copy];
+    [textView release];
+    
+    NSModalResponse response = [alert runModal];
+    if ( response == NSAlertFirstButtonReturn )
+    {
+        NSArray *lines = [editedText componentsSeparatedByCharactersInSet: [NSCharacterSet newlineCharacterSet]];
+        [ScanSettings setExcludedPatterns: lines];
+    }
+    else if ( response == NSAlertThirdButtonReturn )
+    {
+        [ScanSettings setExcludedPatterns: [ScanSettings defaultExcludedPatterns]];
+    }
+    [editedText release];
 }
 
 - (void) applicationDidFinishLaunching:(NSNotification *)notification

@@ -7,6 +7,7 @@
 #import "FSItem.h"
 #import "FileKindStatistic.h"
 #import "NSURL-Extensions.h"
+#import "ScanSettings.h"
 #include <fts.h>
 #include <sys/stat.h>
 #include <string.h>
@@ -94,6 +95,7 @@ static NSString *DIXStringFromFSRep(const char *rep)
 @synthesize rootItem = _rootItem;
 @synthesize kindStatistics = _kindStatistics;
 @synthesize errors = _errors;
+@synthesize skippedPaths = _skippedPaths;
 @synthesize files = _files;
 @synthesize folders = _folders;
 @synthesize bytes = _bytes;
@@ -108,6 +110,7 @@ static NSString *DIXStringFromFSRep(const char *rep)
     [_rootItem release];
     [_kindStatistics release];
     [_errors release];
+    [_skippedPaths release];
     [_failureReason release];
     [super dealloc];
 }
@@ -205,26 +208,7 @@ static NSString *DIXStringFromFSRep(const char *rep)
 {
     if ( [_excludedPatterns count] == 0 )
         return NO;
-    
-    NSString *normalized = [path stringByStandardizingPath];
-    for ( NSString *pattern in _excludedPatterns )
-    {
-        if ( [pattern length] == 0 )
-            continue;
-        NSString *expanded = [pattern stringByStandardizingPath];
-        if ( [normalized isEqualToString: expanded] || [normalized hasPrefix: [expanded stringByAppendingString: @"/"]] )
-            return YES;
-        if ( [pattern rangeOfString: @"/"].location == NSNotFound
-            && [[normalized lastPathComponent] isEqualToString: pattern] )
-            return YES;
-        if ( [pattern hasPrefix: @"/"] )
-        {
-            // absolute prefix match
-            if ( [normalized isEqualToString: pattern] || [normalized hasPrefix: [pattern stringByAppendingString: @"/"]] )
-                return YES;
-        }
-    }
-    return NO;
+    return [ScanSettings path: path matchesAnyPattern: _excludedPatterns];
 }
 
 - (void) addItem: (FSItem *) item toKindStatistics: (NSMutableDictionary *) stats
@@ -340,6 +324,7 @@ static NSString *DIXStringFromFSRep(const char *rep)
     }
 
     NSMutableArray *errors = [NSMutableArray array];
+    NSMutableArray *skippedPaths = [NSMutableArray array];
     NSMutableArray<FSItem *> *itemStack = [[NSMutableArray alloc] init];
     [itemStack addObject: rootItem];
 
@@ -451,6 +436,7 @@ static NSString *DIXStringFromFSRep(const char *rep)
         if ( [self pathIsExcluded: fullPath] )
         {
             progress.skippedCount++;
+            [skippedPaths addObject: fullPath];
             if ( info == FTS_D || (entry->fts_statp != NULL && S_ISDIR(entry->fts_statp->st_mode)) )
                 fts_set(fts, entry, FTS_SKIP);
             progress.currentPath = fullPath;
@@ -609,6 +595,7 @@ static NSString *DIXStringFromFSRep(const char *rep)
     result.rootItem = rootItem;
     result.kindStatistics = stats;
     result.errors = errors;
+    result.skippedPaths = skippedPaths;
     result.files = progress.files;
     result.folders = progress.folders;
     result.bytes = progress.bytes;

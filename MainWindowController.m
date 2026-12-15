@@ -25,11 +25,14 @@
 #import <dispatch/dispatch.h>
 #import "DirectoryScanner.h"
 
-@interface MainWindowController(Private)
+@interface MainWindowController ()
 - (void) setupScanIssuesAccessory;
 - (void) updateScanIssuesUI;
 - (void) showScanIssues: (id) sender;
 - (void) scanErrorsChanged: (NSNotification *) notification;
+@end
+
+@interface MainWindowController(Private)
 - (void) moveToTrashSheetDidDismiss: (NSWindow*) sheet returnCode: (int) returnCode contextInfo: (void*) contextInfo;
 - (void) finishMoveToTrash: (FSItem*) item
               originalURL: (NSURL*) originalURL
@@ -178,7 +181,8 @@
 {
     FileSystemDoc *doc = [self document];
     NSUInteger count = [doc scanErrorCount];
-    if ( count == 0 )
+    NSUInteger skipped = [doc scanSkippedCount];
+    if ( count == 0 && skipped == 0 )
     {
         [_scanIssuesButton setHidden: YES];
         [_scanIssuesButton setTitle: @""];
@@ -186,11 +190,17 @@
         return;
     }
     
-    NSString *title = [NSString stringWithFormat: NSLocalizedString(@"\u26A0 %lu unreadable", @""), (unsigned long)count];
+    NSString *title = nil;
+    if ( count > 0 && skipped > 0 )
+        title = [NSString stringWithFormat: NSLocalizedString(@"\u26A0 %lu unreadable, %lu skipped", @""), (unsigned long)count, (unsigned long)skipped];
+    else if ( count > 0 )
+        title = [NSString stringWithFormat: NSLocalizedString(@"\u26A0 %lu unreadable", @""), (unsigned long)count];
+    else
+        title = [NSString stringWithFormat: NSLocalizedString(@"%lu skipped", @""), (unsigned long)skipped];
     [_scanIssuesButton setTitle: title];
     [_scanIssuesButton setHidden: NO];
-    [_scanIssuesButton setToolTip: NSLocalizedString(@"Show folders that could not be read", @"")];
-    [_scanIssuesButton setAccessibilityLabel: [NSString stringWithFormat: NSLocalizedString(@"%lu folders could not be read", @""), (unsigned long)count]];
+    [_scanIssuesButton setToolTip: NSLocalizedString(@"Show folders that could not be read or were skipped", @"")];
+    [_scanIssuesButton setAccessibilityLabel: [NSString stringWithFormat: NSLocalizedString(@"%lu folders could not be read, %lu skipped", @""), (unsigned long)count, (unsigned long)skipped]];
     [_scanIssuesButton sizeToFit];
 }
 
@@ -203,21 +213,32 @@
 {
     FileSystemDoc *doc = [self document];
     NSArray *errors = [doc scanErrors];
-    if ( [errors count] == 0 )
+    NSArray *skipped = [doc scanSkippedPaths];
+    if ( [errors count] == 0 && [skipped count] == 0 )
         return;
     
     NSAlert *alert = [[[NSAlert alloc] init] autorelease];
-    alert.messageText = [NSString stringWithFormat: NSLocalizedString(@"%lu folders or items could not be read", @""), (unsigned long)[errors count]];
+    alert.messageText = [NSString stringWithFormat: NSLocalizedString(@"%lu folders or items could not be read, %lu skipped", @""), (unsigned long)[errors count], (unsigned long)[skipped count]];
     NSMutableString *details = [NSMutableString string];
     NSUInteger shown = 0;
     for ( ScanErrorEntry *entry in errors )
     {
         if ( shown >= 25 )
         {
-            [details appendFormat: NSLocalizedString(@"\n... and %lu more", @""), (unsigned long)([errors count] - shown)];
+            [details appendFormat: NSLocalizedString(@"\n... and %lu more", @""), (unsigned long)([errors count] + [skipped count] - shown)];
             break;
         }
         [details appendFormat: @"%@ — %@\n", [entry path], [entry reason]];
+        shown++;
+    }
+    for ( NSString *path in skipped )
+    {
+        if ( shown >= 25 )
+        {
+            [details appendFormat: NSLocalizedString(@"\n... and %lu more", @""), (unsigned long)([errors count] + [skipped count] - shown)];
+            break;
+        }
+        [details appendFormat: @"%@ — %@\n", path, NSLocalizedString(@"Excluded by pattern", @"")];
         shown++;
     }
     alert.informativeText = details;

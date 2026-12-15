@@ -7,6 +7,7 @@
 #import "FSItemIndex.h"
 #import "NSURL-Extensions.h"
 #import "DirectoryScanner.h"
+#import "ScanSettings.h"
 
 @interface FSItem (TestPrivate)
 - (id) initWithURL: (NSURL *) url parent: (FSItem *) parent setKindString: (BOOL) setKindString usePhysicalSize: (BOOL) usePhysicalSize;
@@ -510,6 +511,74 @@ extern BOOL g_testCancelLoadingPanel;
     XCTAssertTrue(notified);
 
     chmod([lockedPath fileSystemRepresentation], 0755);
+}
+
+- (void) testScanSettingsPatternsDefaultsAndPersistence
+{
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
+    NSArray *defaultPatterns = [ScanSettings excludedPatterns];
+    XCTAssertGreaterThan([defaultPatterns count], 0u);
+    XCTAssertEqualObjects(defaultPatterns, [ScanSettings defaultExcludedPatterns]);
+    for ( NSString *pattern in defaultPatterns )
+        XCTAssertFalse([pattern isEqualToString: NSHomeDirectory()]);
+
+    XCTAssertTrue([ScanSettings path: @"/foo/bar" matchesPattern: @"/foo/bar"]);
+    XCTAssertTrue([ScanSettings path: @"/foo/bar/child" matchesPattern: @"/foo/bar/"]);
+    XCTAssertFalse([ScanSettings path: @"/foo/barbaz" matchesPattern: @"/foo/bar"]);
+    XCTAssertTrue([ScanSettings path: @"/tmp/a/b/skipme/file" matchesPattern: @"skipme"]);
+    XCTAssertTrue([ScanSettings path: @"/tmp/a/file.log" matchesPattern: @"*.log"]);
+    XCTAssertTrue([ScanSettings path: @"/tmp/a/sub/cache/data" matchesPattern: @"sub/cache"]);
+    XCTAssertFalse([ScanSettings path: @"/tmp/a/sub/cache2/data" matchesPattern: @"sub/cache"]);
+
+    NSArray *custom = @[ @"  ~/Library/Caches  ", @"", @"*.tmp", @"sub" ];
+    [ScanSettings setExcludedPatterns: custom];
+    NSArray *saved = [ScanSettings excludedPatterns];
+    XCTAssertEqualObjects(saved, (@[ @"~/Library/Caches", @"*.tmp", @"sub" ]));
+    [defaults removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
+    XCTAssertEqualObjects([ScanSettings excludedPatterns], [ScanSettings defaultExcludedPatterns]);
+}
+
+- (void) testScannerExclusionsAndSummary
+{
+    NSMutableArray *presets = [[ScanSettings scanPresets] mutableCopy];
+    XCTAssertGreaterThanOrEqual([presets count], 2u);
+    BOOL hasHome = NO, hasRoot = NO;
+    for ( NSDictionary *preset in presets )
+    {
+        NSString *path = [preset objectForKey: @"path"];
+        XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath: path]);
+        if ( [path isEqualToString: NSHomeDirectory()] )
+            hasHome = YES;
+        if ( [path isEqualToString: @"/"] )
+            hasRoot = YES;
+    }
+    XCTAssertTrue(hasHome);
+    XCTAssertTrue(hasRoot);
+    [presets release];
+
+    DirectoryScanner *scanner = [[[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: _fixtureRoot]
+                                                           usePhysicalSize: NO
+                                                        showPackageContents: NO] autorelease];
+    scanner.excludedPatterns = @[ @"sub" ];
+    ScanResult *result = [scanner scanWithProgressHandler: nil];
+    XCTAssertNotNil(result.rootItem);
+    XCTAssertNil([self findRelativePath: @"sub" inItem: result.rootItem]);
+    XCTAssertNotNil([self findRelativePath: @"top.txt" inItem: result.rootItem]);
+    XCTAssertGreaterThanOrEqual(result.skippedCount, 1ULL);
+    XCTAssertEqual([result.skippedPaths count], 1u);
+    XCTAssertEqualObjects([[result.skippedPaths firstObject] lastPathComponent], @"sub");
+
+    // document exposes skipped summary and refreshes with exclusions
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [ScanSettings setExcludedPatterns: @[ @"sub" ]];
+    FSItem *root = [self scanFixture];
+    FileSystemDoc *doc = [self documentWithRoot: root];
+    [doc refreshFileKindStatistics];
+    [doc refreshItem: nil];
+    XCTAssertGreaterThanOrEqual([doc scanSkippedCount], 1u);
+    XCTAssertEqualObjects([[doc scanSkippedPaths] firstObject], [_fixtureRoot stringByAppendingPathComponent: @"sub"]);
+    [defaults removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
 }
 
 @end

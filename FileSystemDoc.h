@@ -38,6 +38,7 @@
 	NSMutableArray *_directoryStack;
     DirectoryScanner *_activeScanner;
     NSArray *_scanErrors;
+    NSArray *_scanSkippedPaths;
 }
 
 - (BOOL) showPhysicalFileSize;
@@ -90,6 +91,8 @@
 
 - (NSArray *) scanErrors;
 - (NSUInteger) scanErrorCount;
+- (NSUInteger) scanSkippedCount;
+- (NSArray *) scanSkippedPaths;
 
 @end
 

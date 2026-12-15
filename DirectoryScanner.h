@@ -52,6 +52,7 @@ typedef NS_ENUM(NSInteger, ScanPhase)
     FSItem *_rootItem;
     NSMutableDictionary *_kindStatistics;
     NSArray *_errors;
+    NSArray *_skippedPaths;
     unsigned long long _files;
     unsigned long long _folders;
     unsigned long long _bytes;
@@ -64,6 +65,7 @@ typedef NS_ENUM(NSInteger, ScanPhase)
 @property (nonatomic, retain) FSItem *rootItem;
 @property (nonatomic, retain) NSMutableDictionary *kindStatistics;
 @property (nonatomic, copy) NSArray *errors;
+@property (nonatomic, copy) NSArray *skippedPaths;
 @property (nonatomic, assign) unsigned long long files;
 @property (nonatomic, assign) unsigned long long folders;
 @property (nonatomic, assign) unsigned long long bytes;

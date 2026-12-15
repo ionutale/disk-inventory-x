@@ -24,6 +24,7 @@
 #import "FSItem-Utilities.h"
 #import "NSFileManager-Extensions.h"
 #import "DirectoryScanner.h"
+#import "ScanSettings.h"
 #import <unistd.h>
 #import <dispatch/dispatch.h>
 
@@ -51,8 +52,6 @@ NSString *CollectFileKindStatisticsCanceledException = @"CollectFileKindStatisti
 - (void) postViewOptionChangedNotificationForOption: (NSString*) optionName;
 - (void) postNotificationName: (NSString*) name oldItem: (FSItem*) old newItem:  (FSItem*) new;
 
-- (ScanResult *) runScanOfURL: (NSURL *) rootURL progressWindow: (NSWindow *) window;
-- (void) setScanErrors: (NSArray *) errors;
 
 @end
 
@@ -112,6 +111,7 @@ NSString *ScanErrorsChangedNotification = @"ScanErrorsChangedNotification";
 	[_kindColors release];
     [_activeScanner release];
     [_scanErrors release];
+    [_scanSkippedPaths release];
 	
     [super dealloc];
 }
@@ -124,6 +124,23 @@ NSString *ScanErrorsChangedNotification = @"ScanErrorsChangedNotification";
 - (NSUInteger) scanErrorCount
 {
     return [_scanErrors count];
+}
+
+- (NSUInteger) scanSkippedCount
+{
+    return [_scanSkippedPaths count];
+}
+
+- (NSArray *) scanSkippedPaths
+{
+    return _scanSkippedPaths;
+}
+
+- (void) setScanSkippedPaths: (NSArray *) paths
+{
+    [_scanSkippedPaths release];
+    _scanSkippedPaths = [paths copy];
+    [[NSNotificationCenter defaultCenter] postNotificationName: ScanErrorsChangedNotification object: self];
 }
 
 - (void) setScanErrors: (NSArray *) errors
@@ -179,6 +196,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
     DirectoryScanner *scanner = [[DirectoryScanner alloc] initWithRootURL: rootURL
                                                           usePhysicalSize: [self showPhysicalFileSize]
                                                        showPackageContents: [self showPackageContents]];
+    scanner.excludedPatterns = [ScanSettings excludedPatterns];
     [_activeScanner release];
     _activeScanner = [scanner retain];
     if ( [_progressController cancelPressed] )
@@ -296,6 +314,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
     [_rootItem setDelegate: self];
     
     [self setScanErrors: result.errors];
+    [self setScanSkippedPaths: result.skippedPaths];
     
     [self willChangeValueForKey: @"kindStatistics"];
     [_fileKindStatistics release];
@@ -640,6 +659,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 		_rootItem = refreshedItem;
 		
 		[self setScanErrors: result.errors];
+		[self setScanSkippedPaths: result.skippedPaths];
 		
 		[self willChangeValueForKey: @"kindStatistics"];
 		[_fileKindStatistics release];
@@ -674,6 +694,15 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 		}
 		[remainingErrors addObjectsFromArray: result.errors];
 		[self setScanErrors: remainingErrors];
+		
+		NSMutableArray *remainingSkipped = [NSMutableArray array];
+		for ( NSString *skippedPath in _scanSkippedPaths )
+		{
+			if ( ![skippedPath isEqualToString: itemPath] && ![skippedPath hasPrefix: [itemPath stringByAppendingString: @"/"]] )
+				[remainingSkipped addObject: skippedPath];
+		}
+		[remainingSkipped addObjectsFromArray: result.skippedPaths];
+		[self setScanSkippedPaths: remainingSkipped];
 	}
 	
 	//if current zoomed item got invalid, zoom out as far as necessary
