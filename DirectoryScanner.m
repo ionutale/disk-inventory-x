@@ -7,12 +7,36 @@
 #import "FSItem.h"
 #import "FileKindStatistic.h"
 #import "NSURL-Extensions.h"
+#include <fts.h>
+#include <sys/stat.h>
+#include <string.h>
+#include <stdlib.h>
+
+static NSString *DIXStringFromFSRep(const char *rep)
+{
+    if ( rep == NULL )
+        return @"";
+    NSString *string = [[NSString alloc] initWithBytes: rep length: strlen(rep) encoding: NSUTF8StringEncoding];
+    if ( string == nil )
+        string = [[NSFileManager defaultManager] stringWithFileSystemRepresentation: rep length: strlen(rep)];
+    return [string autorelease];
+}
 
 @interface FSItem (ScannerInitializer)
 - (id) initWithURL: (NSURL *) url
             parent: (FSItem *) parent
      setKindString: (BOOL) setKindString
    usePhysicalSize: (BOOL) usePhysicalSize;
+- (id) initWithName: (NSString *) name
+             parent: (FSItem *) parent
+           isFolder: (BOOL) isFolder
+          isPackage: (BOOL) isPackage
+        logicalSize: (UInt64) logicalSize
+       physicalSize: (UInt64) physicalSize
+                uti: (NSString *) uti
+     usePhysicalSize: (BOOL) usePhysicalSize
+      setKindString: (BOOL) setKindString;
+- (void) setKindStringFromUTI: (NSString *) uti fallbackURL: (NSURL *) url;
 @end
 
 @implementation ScanProgress
@@ -103,6 +127,7 @@
         _showPackageContents = showPackageContents;
         _excludedPatterns = [[NSArray alloc] init];
         _progressCondition = [[NSCondition alloc] init];
+        _utiCache = [[NSMutableDictionary alloc] init];
         _cancelled = 0;
     }
     return self;
@@ -114,6 +139,7 @@
     [_excludedPatterns release];
     [_progressCondition release];
     [_latestProgress release];
+    [_utiCache release];
     [super dealloc];
 }
 
@@ -232,12 +258,71 @@
     return YES;
 }
 
+- (NSString *) fileUTIForExtension: (NSString *) ext
+{
+    if ( [ext length] == 0 )
+        return @"public.data";
+    
+    NSString *key = [@"file:" stringByAppendingString: ext];
+    id cached = [_utiCache objectForKey: key];
+    if ( cached != nil )
+        return (cached == [NSNull null]) ? @"public.data" : cached;
+    
+    CFStringRef cfUTI = UTTypeCreatePreferredIdentifierForTag(kUTTagClassFilenameExtension,
+                                                             (__bridge CFStringRef)ext,
+                                                             NULL);
+    NSString *uti = nil;
+    if ( cfUTI != NULL )
+    {
+        uti = (NSString *)cfUTI;
+        [_utiCache setObject: uti forKey: key];
+        CFRelease(cfUTI);
+    }
+    else
+    {
+        [_utiCache setObject: [NSNull null] forKey: key];
+    }
+    if ( uti == nil )
+        uti = @"public.data";
+    return uti;
+}
+
+- (NSString *) packageUTIForExtension: (NSString *) ext
+{
+    if ( [ext length] == 0 )
+        return nil;
+    
+    NSString *key = [@"pkg:" stringByAppendingString: ext];
+    id cached = [_utiCache objectForKey: key];
+    if ( cached != nil )
+        return (cached == [NSNull null]) ? nil : cached;
+    
+    CFStringRef cfUTI = UTTypeCreatePreferredIdentifierForTag(kUTTagClassFilenameExtension,
+                                                             (__bridge CFStringRef)ext,
+                                                             (__bridge CFStringRef)@"com.apple.package");
+    NSString *uti = nil;
+    if ( cfUTI != NULL )
+    {
+        NSString *candidate = (NSString *)cfUTI;
+        if ( ![candidate hasPrefix: @"dyn."] )
+            uti = candidate;
+        CFRelease(cfUTI);
+    }
+    if ( uti != nil )
+        [_utiCache setObject: uti forKey: key];
+    else
+        [_utiCache setObject: [NSNull null] forKey: key];
+    return uti;
+}
+
 - (ScanResult *) scanWithProgressHandler: (DirectoryScannerProgressBlock) handler
 {
     NSTimeInterval startTime = [NSDate timeIntervalSinceReferenceDate];
+    NSString *rootPath = [_rootURL path];
+
     ScanProgress *progress = [[[ScanProgress alloc] init] autorelease];
     progress.phase = ScanPhasePreparing;
-    progress.currentPath = [_rootURL path];
+    progress.currentPath = rootPath;
     progress.elapsed = 0;
     [self publishProgress: progress withHandler: handler force: YES];
 
@@ -255,50 +340,34 @@
     }
 
     NSMutableArray *errors = [NSMutableArray array];
-    NSArray<NSString *> *urlProperties = [NSArray arrayWithObjects:
-                                          NSURLNameKey,
-                                          NSURLIsVolumeKey,
-                                          NSURLIsPackageKey,
-                                          NSURLIsDirectoryKey,
-                                          NSURLTypeIdentifierKey,
-                                          NSURLTotalFileSizeKey,
-                                          NSURLFileSizeKey,
-                                          NSURLTotalFileAllocatedSizeKey,
-                                          nil];
-
     NSMutableArray<FSItem *> *itemStack = [[NSMutableArray alloc] init];
     [itemStack addObject: rootItem];
 
-    NSURL *enumeratedURL = _rootURL;
-    __block BOOL rootEnumerationError = NO;
-    NSDirectoryEnumerator *dirEnum = [[NSFileManager defaultManager] enumeratorAtURL: enumeratedURL
-                                                          includingPropertiesForKeys: urlProperties
-                                                                             options: 0
-                                                                        errorHandler: ^(NSURL *url, NSError *error)
-                                      {
-                                          if ( error != nil )
-                                          {
-                                              ScanErrorEntry *entry = [ScanErrorEntry entryWithPath: [url path]
-                                                                                             reason: [error localizedDescription] ?: @"Enumeration error"];
-                                              [errors addObject: entry];
-                                              progress.errorCount = [errors count];
-                                          }
-                                          if ( [url isEqualToURL: enumeratedURL] )
-                                          {
-                                              rootEnumerationError = YES;
-                                              return NO;
-                                          }
-                                          return YES;
-                                      }];
+    struct stat rootStat;
+    BOOL haveRootStat = (lstat([rootPath fileSystemRepresentation], &rootStat) == 0);
+    dev_t rootDevice = haveRootStat ? rootStat.st_dev : 0;
 
-    NSUInteger lastEnumLevel = 1;
-    BOOL lastItemWasDir = NO;
-    FSItem *lastDirItem = nil;
+    char *pathCopy = strdup([rootPath fileSystemRepresentation]);
+    char *paths[2] = { pathCopy, NULL };
+    FTS *fts = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+    if ( fts == NULL )
+    {
+        [itemStack release];
+        [rootItem release];
+        free(pathCopy);
+        ScanResult *result = [[[ScanResult alloc] init] autorelease];
+        result.failed = YES;
+        result.failureReason = @"Unable to start directory traversal";
+        result.elapsed = [NSDate timeIntervalSinceReferenceDate] - startTime;
+        return result;
+    }
+
     BOOL cancelled = NO;
-    BOOL firstEnumeratedItem = YES;
+    BOOL firstItem = YES;
     progress.phase = ScanPhaseEnumerating;
+    FTSENT *entry = NULL;
 
-    for ( NSURL *currentUrl in dirEnum )
+    while ( (entry = fts_read(fts)) != NULL )
     {
         if ( [self isCancelled] )
         {
@@ -306,54 +375,170 @@
             break;
         }
 
-        if ( [dirEnum level] > lastEnumLevel )
+        int info = entry->fts_info;
+        if ( entry->fts_level == 0 )
         {
-            if ( lastDirItem != nil )
-                [itemStack addObject: lastDirItem];
+            if ( info == FTS_DNR || info == FTS_ERR || info == FTS_NS )
+            {
+                [errors addObject: [ScanErrorEntry entryWithPath: rootPath
+                                                          reason: (info == FTS_DNR) ? @"Folder could not be read" : @"Folder could not be accessed"]];
+                progress.errorCount = [errors count];
+            }
+            continue;
         }
-        else if ( [dirEnum level] < lastEnumLevel )
-        {
-            NSUInteger levelsWalkedUp = lastEnumLevel - [dirEnum level];
-            for ( NSUInteger i = 0; i < levelsWalkedUp && [itemStack count] > 1; i++ )
-                [itemStack removeLastObject];
-        }
+        if ( info == FTS_DP )
+            continue;
 
+        while ( [itemStack count] > (NSUInteger)entry->fts_level )
+            [itemStack removeLastObject];
+        if ( [itemStack count] == 0 )
+            [itemStack addObject: rootItem];
         FSItem *parent = [itemStack lastObject];
-        FSItem *currentItem = [[FSItem alloc] initWithURL: currentUrl
-                                                   parent: parent
-                                            setKindString: YES
-                                          usePhysicalSize: _usePhysicalSize];
 
-        if ( [currentUrl isFirmlink] )
+        NSString *name = DIXStringFromFSRep(entry->fts_name);
+        NSString *fullPath = DIXStringFromFSRep(entry->fts_path);
+
+        if ( info == FTS_DNR || info == FTS_NS || info == FTS_ERR )
         {
-            // Keep parity with the previous scanner: do not let the enumerator
-            // descend into firmlinks automatically; it is added as a normal child.
-            [dirEnum skipDescendants];
+            NSString *reason = nil;
+            if ( info == FTS_DNR )
+                reason = @"Folder could not be read";
+            else if ( info == FTS_NS )
+                reason = @"Item attributes could not be read";
+            else
+                reason = @"Directory traversal error";
+            if ( info == FTS_DNR && entry->fts_statp != NULL )
+            {
+                NSString *urlUTI = [[NSURL fileURLWithPath: fullPath] getStringValue: NSURLTypeIdentifierKey] ?: @"public.folder";
+                BOOL package = [[NSURL fileURLWithPath: fullPath] getBoolValue: NSURLIsPackageKey];
+                FSItem *item = [[FSItem alloc] initWithName: name
+                                                     parent: parent
+                                                   isFolder: YES
+                                                  isPackage: package
+                                                logicalSize: 0
+                                               physicalSize: 0
+                                                        uti: urlUTI
+                                             usePhysicalSize: _usePhysicalSize
+                                              setKindString: YES];
+                [item release];
+                progress.folders++;
+            }
+            [errors addObject: [ScanErrorEntry entryWithPath: fullPath reason: reason]];
+            progress.errorCount = [errors count];
+            progress.currentPath = fullPath;
+            [self publishProgress: progress withHandler: handler force: NO];
+            continue;
         }
-        else if ( [currentUrl isVolume] )
+
+        if ( [self pathIsExcluded: fullPath] )
         {
-            [dirEnum skipDescendants];
+            progress.skippedCount++;
+            if ( info == FTS_D || (entry->fts_statp != NULL && S_ISDIR(entry->fts_statp->st_mode)) )
+                fts_set(fts, entry, FTS_SKIP);
+            progress.currentPath = fullPath;
+            [self publishProgress: progress withHandler: handler force: NO];
+            continue;
         }
 
-        lastItemWasDir = [currentItem isFolder];
-        lastDirItem = lastItemWasDir ? currentItem : nil;
-        lastEnumLevel = [dirEnum level];
+        BOOL isSymlink = (info == FTS_SL || info == FTS_SLNONE)
+                         || (entry->fts_statp != NULL && S_ISLNK(entry->fts_statp->st_mode));
+        BOOL isFolder = !isSymlink
+                        && ((info == FTS_D)
+                            || (entry->fts_statp != NULL && S_ISDIR(entry->fts_statp->st_mode)));
+        BOOL isPackage = NO;
+        NSString *uti = nil;
+        NSString *ext = [name pathExtension];
 
-        if ( lastItemWasDir )
+        if ( isSymlink )
+        {
+            uti = @"public.symlink";
+        }
+        else if ( isFolder )
+        {
+            if ( [ext length] == 0 )
+            {
+                uti = @"public.folder";
+            }
+            else
+            {
+                NSString *packageUTI = [self packageUTIForExtension: ext];
+                if ( packageUTI != nil )
+                {
+                    isPackage = YES;
+                    uti = packageUTI;
+                }
+                else
+                {
+                    uti = [self fileUTIForExtension: ext];
+                    if ( uti == nil || [uti hasPrefix: @"dyn."] )
+                    {
+                        NSString *urlUTI = [[NSURL fileURLWithPath: fullPath] getStringValue: NSURLTypeIdentifierKey];
+                        if ( urlUTI != nil )
+                            uti = urlUTI;
+                    }
+                }
+            }
+        }
+        else
+        {
+            uti = [self fileUTIForExtension: ext];
+        }
+
+        UInt64 logicalSize = 0;
+        UInt64 physicalSize = 0;
+        if ( !isFolder && entry->fts_statp != NULL )
+        {
+            if ( entry->fts_statp->st_size > 0 )
+                logicalSize = (UInt64)entry->fts_statp->st_size;
+            if ( entry->fts_statp->st_blocks > 0 )
+                physicalSize = (UInt64)entry->fts_statp->st_blocks * 512ULL;
+        }
+
+        FSItem *item = [[FSItem alloc] initWithName: name
+                                             parent: parent
+                                           isFolder: isFolder
+                                          isPackage: isPackage
+                                        logicalSize: logicalSize
+                                       physicalSize: physicalSize
+                                                uti: uti
+                                     usePhysicalSize: _usePhysicalSize
+                                      setKindString: YES];
+
+        BOOL skipDescendants = NO;
+        if ( isFolder )
+        {
+            if ( entry->fts_statp != NULL && rootDevice != 0 && entry->fts_statp->st_dev != rootDevice )
+            {
+                BOOL isFirmlink = [[NSURL fileURLWithPath: fullPath] isFirmlink];
+                if ( !isFirmlink )
+                {
+                    // Volume mount point: include the folder itself, but do not descend.
+                    skipDescendants = YES;
+                    fts_set(fts, entry, FTS_SKIP);
+                    NSString *urlUTI = [[NSURL fileURLWithPath: fullPath] getStringValue: NSURLTypeIdentifierKey];
+                    if ( urlUTI != nil )
+                        [item setKindStringFromUTI: urlUTI fallbackURL: nil];
+                }
+            }
+            if ( !skipDescendants )
+                [itemStack addObject: item];
             progress.folders++;
+        }
         else
         {
             progress.files++;
-            progress.bytes += [currentItem sizeValue];
+            progress.bytes += [item sizeValue];
         }
-        progress.currentPath = [currentUrl path];
-        [currentItem release];
 
-        [self publishProgress: progress withHandler: handler force: firstEnumeratedItem];
-        firstEnumeratedItem = NO;
+        progress.currentPath = fullPath;
+        [item release];
+
+        [self publishProgress: progress withHandler: handler force: firstItem];
+        firstItem = NO;
     }
 
-    // pop remaining stack entries (no delegate callbacks needed)
+    fts_close(fts);
+    free(pathCopy);
     [itemStack release];
 
     if ( cancelled || [self isCancelled] )
@@ -412,9 +597,7 @@
     result.skippedCount = progress.skippedCount;
     result.elapsed = progress.elapsed;
     result.cancelled = NO;
-    result.failed = rootEnumerationError && [errors count] > 0;
-    if ( result.failed )
-        result.failureReason = [[errors lastObject] reason];
+    result.failed = NO;
 
     [stats release];
     [rootItem release];

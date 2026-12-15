@@ -418,4 +418,45 @@ extern BOOL g_testCancelLoadingPanel;
     XCTAssertEqual([stat fileCount], beforeCount);
 }
 
+- (NSDictionary *) metadataByPathForTree: (FSItem *) root
+{
+    NSMutableDictionary *map = [NSMutableDictionary dictionary];
+    NSMutableArray *stack = [NSMutableArray arrayWithObject: root];
+    while ( [stack count] > 0 )
+    {
+        FSItem *item = [stack lastObject];
+        [stack removeLastObject];
+        NSString *path = [[item path] precomposedStringWithCanonicalMapping];
+        map[path] = @{
+            @"name": [[item name] precomposedStringWithCanonicalMapping] ?: @"",
+            @"folder": @([item isFolder]),
+            @"package": @([item isPackage]),
+            @"alias": @([item isAlias]),
+            @"kind": [item kindName] ?: @"",
+            @"size": @([item sizeValue])
+        };
+        if ( [item isFolder] )
+            for ( unsigned i = 0; i < [item childCount]; i++ )
+                [stack addObject: [item childAtIndex: i]];
+    }
+    return map;
+}
+
+- (void) testDirectoryScannerMetadataParity
+{
+    FSItem *referenceRoot = [[[FSItem alloc] initWithPath: _fixtureRoot] autorelease];
+    [referenceRoot loadChildren];
+
+    DirectoryScanner *scanner = [[[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: _fixtureRoot]
+                                                           usePhysicalSize: NO
+                                                        showPackageContents: NO] autorelease];
+    ScanResult *result = [scanner scanWithProgressHandler: nil];
+    XCTAssertNotNil(result.rootItem);
+
+    NSDictionary *reference = [self metadataByPathForTree: referenceRoot];
+    NSDictionary *scanned = [self metadataByPathForTree: result.rootItem];
+    XCTAssertEqualObjects(scanned, reference);
+    XCTAssertEqual([scanned count], (NSUInteger)(result.files + result.folders + 1));
+}
+
 @end

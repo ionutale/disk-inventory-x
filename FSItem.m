@@ -951,6 +951,51 @@ enum
     _physicalSize = physicalSize != nil ? [physicalSize unsignedLongLongValue] : _logicalSize;
 }
 
+- (id) initWithName: (NSString *) name
+             parent: (FSItem *) parent
+           isFolder: (BOOL) isFolder
+          isPackage: (BOOL) isPackage
+        logicalSize: (UInt64) logicalSize
+       physicalSize: (UInt64) physicalSize
+                uti: (NSString *) uti
+     usePhysicalSize: (BOOL) usePhysicalSize
+      setKindString: (BOOL) setKindString
+{
+    self = [super init];
+    if ( self == nil )
+        return nil;
+    
+    _type = FileFolderItem;
+    _parent = parent;
+    if ( parent != nil )
+        [parent->_childs addObject: self];
+    
+    _name = [name copy];
+    if ( isFolder )
+    {
+        _flags |= FSItemFlagDirectory;
+        if ( isPackage )
+            _flags |= FSItemFlagPackage;
+        _childs = [[NSMutableArray<FSItem*> alloc] init];
+    }
+    else
+    {
+        _logicalSize = logicalSize;
+        _physicalSize = physicalSize;
+        _sizeValue = usePhysicalSize ? physicalSize : logicalSize;
+    }
+    
+    if ( setKindString && uti != nil )
+        [self setKindStringFromUTI: uti fallbackURL: nil];
+    
+    if ( isFolder )
+        g_folderCount++;
+    else
+        g_fileCount++;
+    
+    return self;
+}
+
 - (id) initWithURL: (NSURL*)url
             parent: (FSItem*) parent
      setKindString: (BOOL) setKindString

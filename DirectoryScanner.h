@@ -88,6 +88,7 @@ typedef void (^DirectoryScannerProgressBlock)(ScanProgress *progress);
     ScanProgress *_latestProgress;
     NSTimeInterval _lastProgressTime;
     BOOL _hasEmittedInitialProgress;
+    NSMutableDictionary *_utiCache;
 }
 
 - (id) initWithRootURL: (NSURL *) rootURL
