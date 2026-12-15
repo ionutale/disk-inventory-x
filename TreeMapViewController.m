@@ -37,6 +37,17 @@
 NSString * const DIXTreeMapHighlightKindNotification = @"DIXTreeMapHighlightKind";
 NSString * const DIXTreeMapHighlightKindKey = @"kindName";
 
+static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
+{
+    if ( @available(macOS 10.14, *) )
+    {
+        NSAppearanceName match = [[view effectiveAppearance] bestMatchFromAppearancesWithNames:
+                                  @[ NSAppearanceNameAqua, NSAppearanceNameDarkAqua ]];
+        return [match isEqualToString: NSAppearanceNameDarkAqua];
+    }
+    return NO;
+}
+
 @implementation TreeMapViewController
 
 - (void) awakeFromNib
@@ -189,11 +200,20 @@ NSString * const DIXTreeMapHighlightKindKey = @"kindName";
     return [NSString stringWithFormat: @"%@\n%@", [fsItem path], size];
 }
 
+- (NSString*) treeMapView: (TreeMapView*) view labelForItem: (id) item
+{
+    FSItem *fsItem = ( item == nil ? [self rootItem] : item );
+    if ( [fsItem isSpecialItem] )
+        return nil;
+    return [fsItem displayName];
+}
+
 - (void) treeMapView: (TreeMapView*) view willDisplayItem: (id) item withRenderer: (TMVItem*) renderer
 {
     FSItem *fsItem = ( item == nil ? [self rootItem] : item );
 	
 	NSColor *color = nil;
+    BOOL isDark = DIXTreeMapIsDarkAppearance( _treeMapView );
 	
 	switch ( [fsItem type] )
 	{
@@ -201,21 +221,30 @@ NSString * const DIXTreeMapHighlightKindKey = @"kindName";
 			color = [[[self document] fileTypeColors] colorForItem: fsItem];
 			break;
 		case FreeSpaceItem:
-			color = [NSColor colorWithCalibratedWhite: 1 alpha: 1];
-			//color = [NSColor colorWithCalibratedRed: 0 green: 0 blue: 0 alpha: 1];
-			color = [TMVCushionRenderer normalizeColor: color];
+            // Free space is intentionally neutral; tone it down in dark appearance
+            // so it does not glare against the window background.
+            color = isDark
+                ? [NSColor colorWithSRGBRed: 0.24 green: 0.24 blue: 0.26 alpha: 1.0]
+                : [NSColor colorWithSRGBRed: 0.72 green: 0.72 blue: 0.74 alpha: 1.0];
 			break;
 		case OtherSpaceItem:
-			color = [NSColor colorWithCalibratedRed: 0.2 green: 0.2 blue: 0.2 alpha: 1];
-			color = [TMVCushionRenderer normalizeColor: color];
+            color = isDark
+                ? [NSColor colorWithSRGBRed: 0.13 green: 0.13 blue: 0.14 alpha: 1.0]
+                : [NSColor colorWithSRGBRed: 0.22 green: 0.22 blue: 0.23 alpha: 1.0];
 			break;
 	}
 	
     if ( _highlightedKind != nil && [fsItem type] == FileFolderItem
         && ![[fsItem kindName] isEqualToString: _highlightedKind] )
     {
-        color = [TMVCushionRenderer normalizeColor: [NSColor colorWithCalibratedWhite: 0.82 alpha: 1.0]];
+        color = isDark
+            ? [NSColor colorWithSRGBRed: 0.16 green: 0.16 blue: 0.18 alpha: 1.0]
+            : [NSColor colorWithSRGBRed: 0.76 green: 0.76 blue: 0.78 alpha: 1.0];
     }
+    if ( color == nil )
+        color = isDark
+            ? [NSColor colorWithSRGBRed: 0.24 green: 0.24 blue: 0.26 alpha: 1.0]
+            : [NSColor colorWithSRGBRed: 0.72 green: 0.72 blue: 0.74 alpha: 1.0];
 	[renderer setCushionColor: color];
 }
 

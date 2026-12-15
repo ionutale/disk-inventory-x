@@ -25,6 +25,11 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
+      - name: Build TreeMapView framework from vendored source
+        run: |
+          set -euo pipefail
+          ./Frameworks/TreeMapViewSource/build.sh
+
       - name: Run model tests
         run: |
           set -euo pipefail

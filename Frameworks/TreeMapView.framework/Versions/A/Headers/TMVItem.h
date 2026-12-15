@@ -27,6 +27,7 @@
 - (void) refreshWithItem: (id) item;
 
 - (void) setCushionColor: (NSColor*) color; 
+- (NSColor*) cushionColor;
 
 - (void) calcLayout: (NSRect) rect;
 

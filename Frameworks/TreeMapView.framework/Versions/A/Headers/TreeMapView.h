@@ -85,6 +85,9 @@ typedef TMVItem* TMVCellId;
 @interface NSObject(TreeMapViewDelegate)
 - (NSString*) treeMapView: (TreeMapView*) view getToolTipByItem: (id) item;
 - (void) treeMapView: (TreeMapView*) view willDisplayItem: (id) item withRenderer: (TMVItem*) renderer;
+/* Optional: text shown on large blocks. If not implemented, the framework
+   falls back to the item's -displayName. Return nil/empty to hide the label. */
+- (NSString*) treeMapView: (TreeMapView*) view labelForItem: (id) item;
 - (BOOL) treeMapView: (TreeMapView*) view shouldSelectItem: (id) item;
 - (void) treeMapView: (TreeMapView*) view willShowMenuForEvent: (NSEvent*) event;
 @end
