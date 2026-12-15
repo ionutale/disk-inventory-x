@@ -19,12 +19,14 @@
 #import "MainWindowController.h"
 #import "FileSizeFormatter.h"
 #import "FSItem-Utilities.h"
+#import "FSItemChange.h"
 
 @interface TreeMapViewController(Private)
 
 - (void)observeValueForKeyPath:(NSString*)keyPath ofObject:(id)object change:(NSDictionary*)change context:(void*)context;
 - (void) onDocumentSelectionChanged;
 - (void) reloadData;
+- (BOOL) changeAffectsZoomedItem: (FSItemChange *) change;
 
 @end
 
@@ -268,8 +270,33 @@
 
 #pragma mark --------document notifications-----------------
 
+- (BOOL) changeAffectsZoomedItem: (FSItemChange *) change
+{
+    if ( change == nil || change.type == FSItemChangeReload )
+        return YES;
+    FSItem *zoomedItem = [self rootItem];
+    if ( zoomedItem == nil )
+        return YES;
+    if ( change.parent == nil && change.oldItem != nil )
+        return YES;
+    FSItem *candidates[7] = { change.parent, change.oldParent, change.newParent, change.item, change.oldItem, change.newItem, change.parent };
+    for ( int i = 0; i < 6; i++ )
+    {
+        FSItem *candidate = candidates[i];
+        if ( candidate == nil )
+            continue;
+        if ( candidate == zoomedItem || [candidate isDescendantOf: zoomedItem] )
+            return YES;
+    }
+    return NO;
+}
+
 - (void) itemsChanged: (NSNotification*) notification
 {
+    FSItemChange *change = [[notification userInfo] objectForKey: FSItemChangeKey];
+    if ( [self changeAffectsZoomedItem: change] == NO )
+        return;
+
 	//create new "free space" and "other space" items
 	//(don't use [self rootItem] as we want the root, not the zoomed item)
 	FSItem *rootItem =  [[self document] rootItem];

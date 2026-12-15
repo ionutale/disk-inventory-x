@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		CD1000000000000000000007 /* FSItemChange.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000008 /* FSItemChange.m */; };
+		CD1000000000000000000008 /* FSItemChange.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000008 /* FSItemChange.m */; };
 		CD1000000000000000000005 /* ScanSettings.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000006 /* ScanSettings.m */; };
 		CD1000000000000000000006 /* ScanSettings.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000006 /* ScanSettings.m */; };
 		CD1000000000000000000001 /* FileKindStatistic.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000002 /* FileKindStatistic.m */; };
@@ -122,6 +124,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		CC1000000000000000000007 /* FSItemChange.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FSItemChange.h; sourceTree = "<group>"; };
+		CC1000000000000000000008 /* FSItemChange.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FSItemChange.m; sourceTree = "<group>"; };
 		CC1000000000000000000005 /* ScanSettings.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = ScanSettings.h; sourceTree = "<group>"; };
 		CC1000000000000000000006 /* ScanSettings.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = ScanSettings.m; sourceTree = "<group>"; };
 		CC1000000000000000000001 /* FileKindStatistic.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FileKindStatistic.h; sourceTree = "<group>"; };
@@ -369,6 +373,8 @@
 		2A37F4AAFDCFA73011CA2CEA /* Disk Inventory X */ = {
 			isa = PBXGroup;
 			children = (
+				CC1000000000000000000007 /* FSItemChange.h */,
+				CC1000000000000000000008 /* FSItemChange.m */,
 				CC1000000000000000000005 /* ScanSettings.h */,
 				CC1000000000000000000006 /* ScanSettings.m */,
 				CC1000000000000000000001 /* FileKindStatistic.h */,
@@ -850,6 +856,7 @@
 							CD1000000000000000000003 /* FileKindStatistic.m in Sources */,
 				CD1000000000000000000004 /* DirectoryScanner.m in Sources */,
 				CD1000000000000000000006 /* ScanSettings.m in Sources */,
+				CD1000000000000000000008 /* FSItemChange.m in Sources */,
 );
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -903,6 +910,7 @@
 							CD1000000000000000000001 /* FileKindStatistic.m in Sources */,
 				CD1000000000000000000002 /* DirectoryScanner.m in Sources */,
 				CD1000000000000000000005 /* ScanSettings.m in Sources */,
+				CD1000000000000000000007 /* FSItemChange.m in Sources */,
 );
 			runOnlyForDeploymentPostprocessing = 0;
 		};

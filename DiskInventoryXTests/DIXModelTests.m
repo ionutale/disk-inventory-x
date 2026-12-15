@@ -270,7 +270,22 @@ extern BOOL g_testCancelLoadingPanel;
     NSURL *originalURL = [[sub fileURL] retain];
     NSURL *fakeNewURL = [[NSURL alloc] initFileURLWithPath: @"/nonexistent-trash-location/sub"];
 
+    __block FSItemChange *observedChange = nil;
+    id token = [[NSNotificationCenter defaultCenter] addObserverForName: FSItemsChangedNotification
+                                                                 object: doc
+                                                                  queue: nil
+                                                             usingBlock: ^(NSNotification *note) {
+        observedChange = [[[note userInfo] objectForKey: FSItemChangeKey] retain];
+    }];
+    NSUInteger oldIndex = [root indexOfChild: sub];
     [doc itemMovedToTrash: sub originalURL: originalURL resultingURL: fakeNewURL];
+    [[NSNotificationCenter defaultCenter] removeObserver: token];
+    XCTAssertNotNil(observedChange);
+    XCTAssertEqual(observedChange.type, FSItemChangeRemove);
+    XCTAssertEqualObjects(observedChange.parent, root);
+    XCTAssertEqualObjects(observedChange.item, sub);
+    XCTAssertEqual(observedChange.index, oldIndex);
+    [observedChange release];
 
     XCTAssertNil([self findRelativePath: @"sub" inItem: root]);
     unsigned afterCount = [stat fileCount];
@@ -419,7 +434,15 @@ extern BOOL g_testCancelLoadingPanel;
      [_fixtureRoot stringByAppendingPathComponent: @"sub/new.txt"] atomically: NO];
     [fm removeItemAtPath: [_fixtureRoot stringByAppendingPathComponent: @"sub/a.txt"] error: NULL];
 
+    __block FSItemChange *refreshChange = nil;
+    id refreshToken = [[NSNotificationCenter defaultCenter] addObserverForName: FSItemsChangedNotification
+                                                                        object: doc
+                                                                         queue: nil
+                                                                    usingBlock: ^(NSNotification *note) {
+        refreshChange = [[[note userInfo] objectForKey: FSItemChangeKey] retain];
+    }];
     [doc refreshItem: sub];
+    [[NSNotificationCenter defaultCenter] removeObserver: refreshToken];
 
     FSItem *newSub = [root findItemByAbsolutePath: oldSubPath allowAncestors: NO];
     XCTAssertNotNil(newSub);
@@ -429,6 +452,14 @@ extern BOOL g_testCancelLoadingPanel;
     XCTAssertNotNil(newFile);
     XCTAssertNil(removedFile);
     XCTAssertNotNil([self findRelativePath: @"top.txt" inItem: root]);
+
+    XCTAssertNotNil(refreshChange);
+    XCTAssertEqual(refreshChange.type, FSItemChangeReplace);
+    XCTAssertEqualObjects(refreshChange.parent, root);
+    XCTAssertEqualObjects(refreshChange.oldItem, sub);
+    XCTAssertEqualObjects(refreshChange.newItem, newSub);
+    XCTAssertEqual(refreshChange.index, [root indexOfChild: newSub]);
+    [refreshChange release];
 
     FileKindStatistic *textStat = [doc kindStatisticForKind: [newFile kindName]];
     XCTAssertNotNil(textStat);

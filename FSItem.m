@@ -406,6 +406,13 @@ enum
 		return 0;
 }
 
+- (NSUInteger) indexOfChild: (FSItem*) child
+{
+    if ( [self isSpecialItem] || child == nil )
+        return NSNotFound;
+    return [_childs indexOfObjectIdenticalTo: child];
+}
+
 - (void) removeChild: (FSItem*) child updateParent: (BOOL) updateParent
 {
 	NSAssert( ![self isSpecialItem], @"removeChild is illegal call for special item" );

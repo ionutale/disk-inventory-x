@@ -523,6 +523,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 	//retain and autorelease "item", so it will be accessible till all is done
 	[[item retain] autorelease];
 	
+    NSUInteger oldIndex = [parent indexOfChild: item];
 	[parent removeChild: item updateParent: YES];
 	
 	// FSItem representing the trash folder
@@ -539,12 +540,19 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
             trashItem = [[self rootItem] findItemByAbsolutePath: [trashURL path] allowAncestors: NO];
 	}
 	
+    FSItemChange *change = nil;
 	if ( trashItem != nil && newFileInTrash != nil && trashItem != item && ![trashItem isDescendantOf: item] )
     {
         // item stays inside the scanned tree (only its parent changes to the trash folder),
         // so the file kind statistic is unaffected
         [item setFileURL: newFileInTrash];
         [trashItem insertChild: item updateParent: YES];
+        NSUInteger newIndex = [trashItem indexOfChild: item];
+        change = [FSItemChange moveChangeForItem: item
+                                     fromParent: parent
+                                          index: oldIndex
+                                       toParent: trashItem
+                                       newIndex: newIndex];
     }
 	else
 	{
@@ -552,10 +560,13 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
         [self willChangeValueForKey: @"kindStatistics"];
         [self removeItemFromFileKindStatistic: item includingChilds: YES];
         [self didChangeValueForKey: @"kindStatistics"];
+        change = [FSItemChange removeChangeForItem: item parent: parent index: oldIndex];
 	}
 	
 	//notify observers of the change
-	[[NSNotificationCenter defaultCenter] postNotificationName: FSItemsChangedNotification object: self];
+	[[NSNotificationCenter defaultCenter] postNotificationName: FSItemsChangedNotification
+                                                        object: self
+                                                      userInfo: [NSDictionary dictionaryWithObject: change forKey: FSItemChangeKey]];
 	
 	//try to set "parent" as new selection
 	if ( parent != [self zoomedItem] )
@@ -655,10 +666,13 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 	if ( [self selectedItem] != nil )
 		[self setSelectedItem: nil];
 	
+    FSItemChange *change = nil;
 	if ( _rootItem == item )
 	{
-		[_rootItem release];
+        FSItem *oldRoot = [[_rootItem retain] autorelease];
+        [_rootItem release];
 		_rootItem = refreshedItem;
+        change = [FSItemChange replaceChangeForOldItem: oldRoot newItem: refreshedItem parent: nil index: 0];
 		
 		[self setScanErrors: result.errors];
 		[self setScanSkippedPaths: result.skippedPaths];
@@ -679,6 +693,8 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 		
 		FSItem *parent = [item parent];
 		[parent replaceChild: item withItem: refreshedItem updateParent: YES];
+        NSUInteger newIndex = [parent indexOfChild: refreshedItem];
+        change = [FSItemChange replaceChangeForOldItem: item newItem: refreshedItem parent: parent index: newIndex];
 		
 		[self addItemToFileKindStatistic: refreshedItem includingChilds: YES];
 		
@@ -717,6 +733,9 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 		
 		//will posts a notification about the change
 		[self zoomOutToItem: newZoomItem];
+        [[NSNotificationCenter defaultCenter] postNotificationName: FSItemsChangedNotification
+                                                            object: self
+                                                          userInfo: [NSDictionary dictionaryWithObject: [FSItemChange reloadChange] forKey: FSItemChangeKey]];
 	}
 	else
 	{
@@ -724,7 +743,9 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 			[_zoomStack replaceObjectAtIndex: ([_zoomStack count]-1) withObject: refreshedItem];
 		
 		//notify observers of the change
-		[[NSNotificationCenter defaultCenter] postNotificationName: FSItemsChangedNotification object: self];
+		[[NSNotificationCenter defaultCenter] postNotificationName: FSItemsChangedNotification
+                                                            object: self
+                                                          userInfo: [NSDictionary dictionaryWithObject: change forKey: FSItemChangeKey]];
 	}
 	
 	//set selection

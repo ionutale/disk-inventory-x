@@ -19,12 +19,15 @@
 #import "FSItem-Utilities.h"
 #import "MainWindowController.h"
 #import "Preferences.h"
+#import "FSItemChange.h"
 
 @interface FilesOutlineViewController(Private)
 
 - (void) onDocumentSelectionChanged;
 - (void) reloadPackages: (FSItem*) parent;
 - (void) reloadData;
+- (void) applyItemChange: (FSItemChange *) change;
+- (BOOL) outlineParentForModelParent: (FSItem *) parent outParent: (id *) outParent;
 - (void) setOutlineViewFont;
 - (void) observeValueForKeyPath:(NSString*)keyPath ofObject:(id)object change:(NSDictionary*)change context:(void*)context;
 
@@ -227,7 +230,14 @@ objectValueForTableColumn: (NSTableColumn *) tableColumn
 
 - (void) itemsChanged: (NSNotification*) notification
 {
-    [self reloadData];
+    FSItemChange *change = [[notification userInfo] objectForKey: FSItemChangeKey];
+    if ( change == nil || change.type == FSItemChangeReload )
+    {
+        [self reloadData];
+        return;
+    }
+    [self applyItemChange: change];
+    [self onDocumentSelectionChanged];
 }
 
 #pragma mark --------window notifications-----------------
@@ -308,6 +318,99 @@ objectValueForTableColumn: (NSTableColumn *) tableColumn
             [_outlineView scrollRowToVisible: row];
         }
     }
+}
+
+- (BOOL) outlineParentForModelParent: (FSItem *) parent outParent: (id *) outParent
+{
+    if ( parent == nil || parent == [self rootItem] )
+    {
+        if ( outParent != NULL )
+            *outParent = nil;
+        return YES;
+    }
+    NSInteger row = [_outlineView rowForItem: parent];
+    if ( row >= 0 && [_outlineView isItemExpanded: parent] )
+    {
+        if ( outParent != NULL )
+            *outParent = parent;
+        return YES;
+    }
+    return NO;
+}
+
+- (void) applyItemChange: (FSItemChange *) change
+{
+    if ( change.type == FSItemChangeReplace )
+    {
+        if ( change.parent == nil && change.oldItem != nil )
+        {
+            // root item was replaced: the whole visible tree changed
+            [self reloadData];
+            return;
+        }
+        id outlineParent = nil;
+        if ( [self outlineParentForModelParent: change.parent outParent: &outlineParent] )
+            [_outlineView reloadItem: outlineParent reloadChildren: YES];
+        return;
+    }
+    
+    if ( change.type == FSItemChangeRemove )
+    {
+        id outlineParent = nil;
+        if ( ![self outlineParentForModelParent: change.parent outParent: &outlineParent] || change.index == NSNotFound )
+            return;
+        @try
+        {
+            [_outlineView removeItemsAtIndexes: [NSIndexSet indexSetWithIndex: change.index]
+                                      inParent: outlineParent
+                                 withAnimation: NSTableViewAnimationEffectFade];
+        }
+        @catch ( NSException *exception )
+        {
+            if ( outlineParent != nil )
+                [_outlineView reloadItem: outlineParent reloadChildren: YES];
+            else
+                [self reloadData];
+        }
+        return;
+    }
+    
+    if ( change.type == FSItemChangeMove )
+    {
+        id oldOutlineParent = nil;
+        if ( change.index != NSNotFound
+            && [self outlineParentForModelParent: change.oldParent outParent: &oldOutlineParent] )
+        {
+            @try
+            {
+                [_outlineView removeItemsAtIndexes: [NSIndexSet indexSetWithIndex: change.index]
+                                          inParent: oldOutlineParent
+                                     withAnimation: NSTableViewAnimationEffectFade];
+            }
+            @catch ( NSException *exception ) {}
+        }
+        id newOutlineParent = nil;
+        if ( change.newIndex != NSNotFound
+            && [self outlineParentForModelParent: change.newParent outParent: &newOutlineParent] )
+        {
+            @try
+            {
+                [_outlineView insertItemsAtIndexes: [NSIndexSet indexSetWithIndex: change.newIndex]
+                                          inParent: newOutlineParent
+                                     withAnimation: NSTableViewAnimationEffectFade];
+            }
+            @catch ( NSException *exception )
+            {
+                if ( newOutlineParent != nil )
+                    [_outlineView reloadItem: newOutlineParent reloadChildren: YES];
+                else
+                    [self reloadData];
+            }
+        }
+        return;
+    }
+    
+    [self reloadData];
 }
 
 - (void) setOutlineViewFont

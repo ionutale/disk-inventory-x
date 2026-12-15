@@ -21,6 +21,7 @@
 #import "LoadingPanelController.h"
 #import "FileTypeColors.h"
 #import "FileKindStatistic.h"
+#import "FSItemChange.h"
 
 @class DirectoryScanner;
 

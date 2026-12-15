@@ -83,6 +83,7 @@ typedef enum
 - (NSEnumerator *) childEnumerator;
 - (FSItem*) childAtIndex: (unsigned) index;
 - (unsigned) childCount;
+- (NSUInteger) indexOfChild: (FSItem*) child;
 
 - (void) removeChild: (FSItem*) child updateParent: (BOOL) updateParent; //child will be released!
 - (void) insertChild: (FSItem*) newChild updateParent: (BOOL) updateParent;
