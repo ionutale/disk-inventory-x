@@ -1,6 +1,11 @@
 #import <XCTest/XCTest.h>
 #import <objc/runtime.h>
 #include <sys/stat.h>
+#include <stdlib.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <limits.h>
 #import "FSItem.h"
 #import "FSItem-Utilities.h"
 #import "FileSystemDoc.h"
@@ -14,6 +19,10 @@
 
 @interface FSItem (TestPrivate)
 - (id) initWithURL: (NSURL *) url parent: (FSItem *) parent setKindString: (BOOL) setKindString usePhysicalSize: (BOOL) usePhysicalSize;
+@end
+
+@interface FileSystemDoc (TestPrivate)
+- (ScanResult *) runScanOfURL: (NSURL *) rootURL progressWindow: (NSWindow *) window;
 @end
 
 extern BOOL g_testCancelLoadingPanel;
@@ -46,6 +55,7 @@ extern BOOL g_testCancelLoadingPanel;
     [[@"secret" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [root stringByAppendingPathComponent: @".hidden/secret"] atomically: NO];
     [[@"plist" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [root stringByAppendingPathComponent: @"My.app/Contents/info.plist"] atomically: NO];
     [[@"unicode" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [root stringByAppendingPathComponent: @"café.txt"] atomically: NO];
+    [[@"plain" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [root stringByAppendingPathComponent: @"plainfile"] atomically: NO];
 
     [fm createSymbolicLinkAtPath: [root stringByAppendingPathComponent: @"link.txt"]
              withDestinationPath: @"top.txt" error: NULL];
@@ -126,6 +136,7 @@ extern BOOL g_testCancelLoadingPanel;
     FSItem *link = [self findRelativePath: @"link.txt" inItem: root];
     FSItem *unicode = [self findRelativePath: @"café.txt" inItem: root];
     FSItem *hidden = [self findRelativePath: @".hidden/secret" inItem: root];
+    FSItem *plain = [self findRelativePath: @"plainfile" inItem: root];
 
     XCTAssertNotNil(a);
     XCTAssertNotNil(b);
@@ -135,6 +146,7 @@ extern BOOL g_testCancelLoadingPanel;
     XCTAssertNotNil(link);
     XCTAssertNotNil(unicode);
     XCTAssertNotNil(hidden);
+    XCTAssertNotNil(plain);
 
     XCTAssertFalse([a isFolder]);
     XCTAssertFalse([a isPackage]);
@@ -184,6 +196,9 @@ extern BOOL g_testCancelLoadingPanel;
     XCTAssertNil([bar findItemByAbsolutePath: [barbaz path] allowAncestors: NO]);
     XCTAssertNil([bar findItemByAbsolutePath: [barbaz path] allowAncestors: YES]);
     XCTAssertEqualObjects([bar findItemByAbsolutePath: [inner path] allowAncestors: NO], inner);
+    XCTAssertEqualObjects([bar findItemByAbsolutePath: [inner path] allowAncestors: YES], inner);
+    XCTAssertEqualObjects([bar findItemByAbsolutePath: [[inner path] stringByAppendingPathComponent: @"missing"] allowAncestors: YES], inner);
+    XCTAssertEqualObjects([root findItemByAbsolutePath: _fixtureRoot allowAncestors: NO], root);
     XCTAssertEqualObjects([root findItemByAbsolutePath: [barbaz path] allowAncestors: NO], barbaz);
 }
 
@@ -219,6 +234,13 @@ extern BOOL g_testCancelLoadingPanel;
     [root recalculateSize: NO updateParent: NO];
     XCTAssertGreaterThan([leaf sizeValue], 0ULL);
     XCTAssertEqual([root deepFileCountIncludingPackages: YES], 1u);
+
+    NSMutableString *deepPath = [NSMutableString stringWithString: _fixtureRoot];
+    for ( NSUInteger i = 0; i < depth; i++ )
+        [deepPath appendString: @"/sub"];
+    [deepPath appendString: @"/top.txt"];
+    XCTAssertEqualObjects([root findItemByAbsolutePath: deepPath allowAncestors: NO], leaf);
+    XCTAssertEqualObjects([root findItemByAbsolutePath: [deepPath stringByAppendingPathComponent: @"missing"] allowAncestors: YES], leaf);
 
     FileSystemDoc *doc = [self documentWithRoot: root];
     [doc refreshFileKindStatistics];
@@ -366,7 +388,7 @@ extern BOOL g_testCancelLoadingPanel;
     XCTAssertNotNil(result);
     XCTAssertFalse(result.cancelled);
     XCTAssertNotNil(result.rootItem);
-    XCTAssertEqual(result.files, 7ULL);
+    XCTAssertEqual(result.files, 8ULL);
     XCTAssertEqual(result.folders, 4ULL);
     XCTAssertGreaterThan(result.bytes, 0ULL);
     XCTAssertNotNil(result.kindStatistics);
@@ -375,19 +397,33 @@ extern BOOL g_testCancelLoadingPanel;
     ScanProgress *first = [events firstObject];
     ScanProgress *last = [events lastObject];
     XCTAssertEqual(first.phase, ScanPhasePreparing);
+    XCTAssertEqualObjects(first.currentPath, _fixtureRoot);
     XCTAssertEqual(last.phase, ScanPhaseFinished);
     XCTAssertEqual(last.files, result.files);
     XCTAssertEqual(last.folders, result.folders);
+    XCTAssertEqual(last.skippedCount, 0ULL);
+    XCTAssertEqual(last.errorCount, 0ULL);
+    XCTAssertNotNil(last.currentPath);
+    XCTAssertGreaterThanOrEqual(last.elapsed, 0.0);
 
     unsigned long long previousFiles = 0;
     unsigned long long previousFolders = 0;
+    ScanPhase previousPhase = ScanPhasePreparing;
+    BOOL sawEnumerating = NO, sawClassifying = NO;
     for ( ScanProgress *event in events )
     {
+        XCTAssertGreaterThanOrEqual(event.phase, previousPhase);
         XCTAssertGreaterThanOrEqual(event.files, previousFiles);
         XCTAssertGreaterThanOrEqual(event.folders, previousFolders);
+        XCTAssertGreaterThanOrEqual(event.elapsed, 0.0);
+        if ( event.phase == ScanPhaseEnumerating ) sawEnumerating = YES;
+        if ( event.phase == ScanPhaseClassifying ) sawClassifying = YES;
+        previousPhase = event.phase;
         previousFiles = event.files;
         previousFolders = event.folders;
     }
+    XCTAssertTrue(sawEnumerating);
+    XCTAssertTrue(sawClassifying);
 }
 
 - (void) testDirectoryScannerCancellation
@@ -477,7 +513,10 @@ extern BOOL g_testCancelLoadingPanel;
     FileSystemDoc *doc = [self documentWithRoot: root];
     [doc refreshFileKindStatistics];
     FSItem *sub = [self findRelativePath: @"sub" inItem: root];
-    NSString *kind = [[self findRelativePath: @"top.txt" inItem: root] kindName];
+    FSItem *b = [self findRelativePath: @"sub/b.txt" inItem: root];
+    NSString *kind = [b kindName];
+    [doc zoomIntoItem: sub];
+    [doc setSelectedItem: b];
     FileKindStatistic *stat = [doc kindStatisticForKind: kind];
     unsigned beforeCount = [stat fileCount];
 
@@ -491,6 +530,106 @@ extern BOOL g_testCancelLoadingPanel;
     XCTAssertEqualObjects([self findRelativePath: @"sub" inItem: root], sub);
     XCTAssertNil([self findRelativePath: @"sub/cancelled.txt" inItem: root]);
     XCTAssertEqual([stat fileCount], beforeCount);
+    XCTAssertEqual([doc zoomedItem], sub);
+    XCTAssertEqual([[doc zoomStack] count], 1u);
+    XCTAssertEqual([[doc zoomStack] lastObject], sub);
+    XCTAssertEqual([doc selectedItem], b);
+}
+
+- (void) testInitialScanCancellationLeavesDocumentEmpty
+{
+    DIXClearCancelledOpenFlag();
+    FileSystemDoc *doc = [[[FileSystemDoc alloc] init] autorelease];
+    g_testCancelLoadingPanel = YES;
+    ScanResult *result = [doc runScanOfURL: [NSURL fileURLWithPath: _fixtureRoot] progressWindow: nil];
+    g_testCancelLoadingPanel = NO;
+    XCTAssertNotNil(result);
+    XCTAssertTrue(result.cancelled);
+    XCTAssertNil(result.rootItem);
+    XCTAssertNil([doc rootItem]);
+    Ivar progressIvar = class_getInstanceVariable([FileSystemDoc class], "_progressController");
+    Ivar scannerIvar = class_getInstanceVariable([FileSystemDoc class], "_activeScanner");
+    XCTAssertTrue(object_getIvar(doc, progressIvar) == nil);
+    XCTAssertTrue(object_getIvar(doc, scannerIvar) == nil);
+    XCTAssertFalse(DIXConsumeCancelledOpenFlag());
+}
+
+- (void) testRefreshUpdatesSizesAndRestoresSelection
+{
+    FSItem *root = [self scanFixture];
+    FileSystemDoc *doc = [self documentWithRoot: root];
+    [doc refreshFileKindStatistics];
+    FSItem *sub = [self findRelativePath: @"sub" inItem: root];
+    FSItem *b = [self findRelativePath: @"sub/b.txt" inItem: root];
+    NSString *kind = [b kindName];
+    FileKindStatistic *stat = [doc kindStatisticForKind: kind];
+    unsigned beforeCount = [stat fileCount];
+    unsigned long long rootSizeBefore = [root sizeValue];
+    unsigned long long statSizeBefore = [stat size];
+
+    NSData *big = [NSMutableData dataWithLength: 65536];
+    XCTAssertTrue([big writeToFile: [_fixtureRoot stringByAppendingPathComponent: @"sub/b.txt"] atomically: NO]);
+    [doc setSelectedItem: b];
+    [doc refreshItem: sub];
+
+    FSItem *newSub = [self findRelativePath: @"sub" inItem: root];
+    FSItem *newB = [self findRelativePath: @"sub/b.txt" inItem: root];
+    XCTAssertNotNil(newSub);
+    XCTAssertNotEqual(newSub, sub);
+    XCTAssertNotNil(newB);
+    XCTAssertNotEqual(newB, b);
+    XCTAssertEqual([root sizeValue] > rootSizeBefore, YES);
+    XCTAssertEqual([stat size] > statSizeBefore, YES);
+    XCTAssertEqual([stat fileCount], beforeCount);
+    XCTAssertEqual([doc selectedItem], newB);
+    XCTAssertTrue([[doc itemsForKind: kind] containsObject: newB]);
+    XCTAssertFalse([[doc itemsForKind: kind] containsObject: b]);
+}
+
+- (void) testRefreshRestoresNearestAncestorSelectionWhenSelectedItemRemoved
+{
+    FSItem *root = [self scanFixture];
+    FileSystemDoc *doc = [self documentWithRoot: root];
+    [doc refreshFileKindStatistics];
+    FSItem *sub = [self findRelativePath: @"sub" inItem: root];
+    FSItem *a = [self findRelativePath: @"sub/a.txt" inItem: root];
+    XCTAssertNotNil(a);
+    [doc setSelectedItem: a];
+
+    XCTAssertTrue([[NSFileManager defaultManager] removeItemAtPath: [_fixtureRoot stringByAppendingPathComponent: @"sub/a.txt"] error: NULL]);
+    [doc refreshItem: sub];
+
+    FSItem *newSub = [self findRelativePath: @"sub" inItem: root];
+    XCTAssertNotNil(newSub);
+    XCTAssertNotEqual(newSub, sub);
+    XCTAssertEqual([doc selectedItem], newSub);
+}
+
+- (void) testRefreshRemapsZoomStackAndRestoresSelection
+{
+    FSItem *root = [self scanFixture];
+    FileSystemDoc *doc = [self documentWithRoot: root];
+    [doc refreshFileKindStatistics];
+    FSItem *sub = [self findRelativePath: @"sub" inItem: root];
+    FSItem *b = [self findRelativePath: @"sub/b.txt" inItem: root];
+    [doc zoomIntoItem: sub];
+    [doc setSelectedItem: b];
+
+    [[@"changed" dataUsingEncoding: NSUTF8StringEncoding] writeToFile:
+     [_fixtureRoot stringByAppendingPathComponent: @"sub/b.txt"] atomically: NO];
+    [[@"new" dataUsingEncoding: NSUTF8StringEncoding] writeToFile:
+     [_fixtureRoot stringByAppendingPathComponent: @"sub/new.txt"] atomically: NO];
+    [doc refreshItem: sub];
+
+    FSItem *newSub = [self findRelativePath: @"sub" inItem: root];
+    FSItem *newB = [self findRelativePath: @"sub/b.txt" inItem: root];
+    XCTAssertNotNil(newSub);
+    XCTAssertNotEqual(newSub, sub);
+    XCTAssertEqual([doc zoomedItem], newSub);
+    XCTAssertEqual([[doc zoomStack] count], 1u);
+    XCTAssertEqual([[doc zoomStack] lastObject], newSub);
+    XCTAssertEqual([doc selectedItem], newB);
+    XCTAssertNotNil([self findRelativePath: @"sub/new.txt" inItem: root]);
 }
 
 - (NSDictionary *) metadataByPathForTree: (FSItem *) root
@@ -534,6 +673,85 @@ extern BOOL g_testCancelLoadingPanel;
     XCTAssertEqual([scanned count], (NSUInteger)(result.files + result.folders + 1));
 }
 
+- (void) testDirectoryScannerPhysicalSizeParity
+{
+    FSItem *referenceRoot = [[[FSItem alloc] initWithPath: _fixtureRoot] autorelease];
+    [referenceRoot loadChildren];
+    [referenceRoot recalculateSize: YES updateParent: NO];
+
+    DirectoryScanner *scanner = [[[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: _fixtureRoot]
+                                                           usePhysicalSize: YES
+                                                        showPackageContents: NO] autorelease];
+    ScanResult *result = [scanner scanWithProgressHandler: nil];
+    XCTAssertNotNil(result.rootItem);
+    XCTAssertEqualObjects([self metadataByPathForTree: result.rootItem], [self metadataByPathForTree: referenceRoot]);
+}
+
+- (void) testScannerBenchmarkAgainstReferenceWalk
+{
+    if ( getenv( "DIX_RUN_BENCHMARK" ) == NULL )
+        return;
+    NSUInteger totalFiles = 10000;
+    const char *envFiles = getenv( "DIX_BENCHMARK_FILES" );
+    if ( envFiles != NULL && strtoul( envFiles, NULL, 10 ) > 0 )
+        totalFiles = strtoul( envFiles, NULL, 10 );
+    NSUInteger dirs = MIN( (NSUInteger)100, totalFiles );
+    NSUInteger perDir = totalFiles / dirs;
+    NSUInteger actualFiles = dirs * perDir;
+
+    NSString *benchPath = [_fixtureRoot stringByAppendingPathComponent: @"benchmark"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath: benchPath withIntermediateDirectories: YES attributes: nil error: NULL];
+    for ( NSUInteger d = 0; d < dirs; d++ )
+    {
+        NSString *dirPath = [benchPath stringByAppendingPathComponent: [NSString stringWithFormat: @"d%03lu", (unsigned long)d]];
+        [fm createDirectoryAtPath: dirPath withIntermediateDirectories: YES attributes: nil error: NULL];
+        const char *dirRep = [dirPath fileSystemRepresentation];
+        for ( NSUInteger i = 0; i < perDir; i++ )
+        {
+            char filePath[PATH_MAX];
+            snprintf( filePath, sizeof(filePath), "%s/f%05lu.txt", dirRep, (unsigned long)i );
+            int fd = open( filePath, O_CREAT | O_WRONLY | O_TRUNC, 0644 );
+            if ( fd >= 0 )
+            {
+                write( fd, "x", 1 );
+                close( fd );
+            }
+        }
+    }
+
+    // Warm up UTI/LaunchServices caches so the comparison measures traversal, not first-use init.
+    FSItem *warmRef = [[[FSItem alloc] initWithPath: [_fixtureRoot stringByAppendingPathComponent: @"sub"]] autorelease];
+    [warmRef loadChildren];
+    DirectoryScanner *warmScanner = [[[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: [_fixtureRoot stringByAppendingPathComponent: @"sub"]]
+                                                              usePhysicalSize: NO
+                                                           showPackageContents: NO] autorelease];
+    [warmScanner scanWithProgressHandler: nil];
+
+    // Reference walk: legacy NSDirectoryEnumerator + per-URL resource-value traversal.
+    CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+    FSItem *referenceRoot = [[FSItem alloc] initWithPath: benchPath];
+    [referenceRoot loadChildren];
+    CFAbsoluteTime referenceTime = CFAbsoluteTimeGetCurrent() - start;
+    unsigned referenceFiles = [referenceRoot deepFileCountIncludingPackages: YES];
+    [referenceRoot release];
+
+    // New walk: batched FTS traversal with extension-UTI cache and compact FSItem initializer.
+    start = CFAbsoluteTimeGetCurrent();
+    DirectoryScanner *scanner = [[[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: benchPath]
+                                                           usePhysicalSize: NO
+                                                        showPackageContents: NO] autorelease];
+    ScanResult *result = [scanner scanWithProgressHandler: nil];
+    CFAbsoluteTime scannerTime = CFAbsoluteTimeGetCurrent() - start;
+
+    XCTAssertEqual( (NSUInteger)result.files, actualFiles );
+    XCTAssertEqual( (NSUInteger)referenceFiles, actualFiles );
+    NSLog( @"DIXScannerBenchmark files=%lu dirs=%lu reference=%.3fs scanner=%.3fs speedup=%.2fx",
+          (unsigned long)actualFiles, (unsigned long)dirs, referenceTime, scannerTime,
+          scannerTime > 0 ? referenceTime / scannerTime : 0.0 );
+    XCTAssertLessThanOrEqual( scannerTime, referenceTime, @"FTS scanner should be at least as fast as the reference walk" );
+}
+
 - (void) testUnreadableFolderErrorsAndSummary
 {
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -547,9 +765,16 @@ extern BOOL g_testCancelLoadingPanel;
     DirectoryScanner *scanner = [[[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: _fixtureRoot]
                                                            usePhysicalSize: NO
                                                         showPackageContents: NO] autorelease];
-    ScanResult *result = [scanner scanWithProgressHandler: nil];
+    __block ScanProgress *lastProgress = nil;
+    ScanResult *result = [scanner scanWithProgressHandler: ^(ScanProgress *progress) {
+        [lastProgress release];
+        lastProgress = [progress copy];
+    }];
     XCTAssertNotNil(result.rootItem);
     XCTAssertGreaterThanOrEqual([result.errors count], 1u);
+    XCTAssertGreaterThanOrEqual(lastProgress.errorCount, 1ULL);
+    XCTAssertNotNil(lastProgress.currentPath);
+    [lastProgress release];
     ScanErrorEntry *entry = nil;
     for ( ScanErrorEntry *candidate in result.errors )
     {
@@ -597,7 +822,12 @@ extern BOOL g_testCancelLoadingPanel;
     XCTAssertTrue([ScanSettings path: @"/tmp/a/b/skipme/file" matchesPattern: @"skipme"]);
     XCTAssertTrue([ScanSettings path: @"/tmp/a/file.log" matchesPattern: @"*.log"]);
     XCTAssertTrue([ScanSettings path: @"/tmp/a/sub/cache/data" matchesPattern: @"sub/cache"]);
+    XCTAssertTrue([ScanSettings path: @"/tmp/a/sub/cache" matchesPattern: @"sub/cache/"]);
     XCTAssertFalse([ScanSettings path: @"/tmp/a/sub/cache2/data" matchesPattern: @"sub/cache"]);
+    XCTAssertTrue([ScanSettings path: @"/tmp/café/file" matchesPattern: @"café"]);
+    XCTAssertTrue([ScanSettings path: @"/tmp/cafe\u0301/file" matchesPattern: @"café"]);
+    XCTAssertTrue([ScanSettings path: @"/tmp/café/file" matchesPattern: @"/tmp/cafe\u0301"]);
+    XCTAssertFalse([ScanSettings path: @"/tmp/café/file" matchesPattern: @"cafe"]);
 
     NSArray *custom = @[ @"  ~/Library/Caches  ", @"", @"*.tmp", @"sub" ];
     [ScanSettings setExcludedPatterns: custom];
@@ -629,8 +859,15 @@ extern BOOL g_testCancelLoadingPanel;
                                                            usePhysicalSize: NO
                                                         showPackageContents: NO] autorelease];
     scanner.excludedPatterns = @[ @"sub" ];
-    ScanResult *result = [scanner scanWithProgressHandler: nil];
+    __block ScanProgress *lastProgress = nil;
+    ScanResult *result = [scanner scanWithProgressHandler: ^(ScanProgress *progress) {
+        [lastProgress release];
+        lastProgress = [progress copy];
+    }];
     XCTAssertNotNil(result.rootItem);
+    XCTAssertGreaterThanOrEqual(lastProgress.skippedCount, 1ULL);
+    XCTAssertEqual(lastProgress.skippedCount, result.skippedCount);
+    [lastProgress release];
     XCTAssertNil([self findRelativePath: @"sub" inItem: result.rootItem]);
     XCTAssertNotNil([self findRelativePath: @"top.txt" inItem: result.rootItem]);
     XCTAssertGreaterThanOrEqual(result.skippedCount, 1ULL);

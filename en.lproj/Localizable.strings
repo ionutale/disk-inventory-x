@@ -225,3 +225,6 @@
 "Stop refreshing and keep the current view." = "Stop refreshing and keep the current view.";
 "Stop scanning." = "Stop scanning.";
 "You can restore the Trash items. Items on network volumes are deleted immediately." = "You can restore the Trash items. Items on network volumes are deleted immediately.";
+
+/* scan progress with skipped/error counts */
+"%@: %@\n%llu files, %llu folders, %@ - %02llu:%02llu, %llu skipped, %llu errors" = "%@: %@\n%llu files, %llu folders, %@ - %02llu:%02llu, %llu skipped, %llu errors";

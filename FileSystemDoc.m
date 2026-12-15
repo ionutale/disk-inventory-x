@@ -282,14 +282,16 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
             unsigned long long totalSeconds = (unsigned long long)MAX(0, progress.elapsed);
             NSString *sizeText = [sizeFormatter stringForObjectValue: [NSNumber numberWithUnsignedLongLong: progress.bytes]];
             NSString *message = [NSString stringWithFormat:
-                                 NSLocalizedString(@"%@: %@\n%llu files, %llu folders, %@ - %02llu:%02llu", @""),
+                                 NSLocalizedString(@"%@: %@\n%llu files, %llu folders, %@ - %02llu:%02llu, %llu skipped, %llu errors", @""),
                                  phase,
                                  DIXShortenPath(progress.currentPath ?: rootPath, 90),
                                  progress.files,
                                  progress.folders,
                                  sizeText ?: NSLocalizedString(@"0 B", @""),
                                  totalSeconds / 60,
-                                 totalSeconds % 60];
+                                 totalSeconds % 60,
+                                 progress.skippedCount,
+                                 progress.errorCount];
             [_progressController setMessageTextImmediately: message];
         }
         

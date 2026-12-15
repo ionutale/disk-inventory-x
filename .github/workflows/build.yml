@@ -69,7 +69,16 @@ jobs:
           set -euo pipefail
           APP="build/DerivedData/Build/Products/Release/Disk Inventory X.app"
           test -d "$APP"
-          lipo -info "$APP/Contents/MacOS/Disk Inventory X"
+          verify_universal() {
+            local binary="$1"
+            local archs
+            archs="$(lipo -archs "$binary")"
+            echo "$binary: $archs"
+            case " $archs " in *" arm64 "*) ;; *) echo "Missing arm64 slice in $binary"; exit 1 ;; esac
+            case " $archs " in *" x86_64 "*) ;; *) echo "Missing x86_64 slice in $binary"; exit 1 ;; esac
+          }
+          verify_universal "$APP/Contents/MacOS/Disk Inventory X"
+          verify_universal "$APP/Contents/Frameworks/TreeMapView.framework/Versions/A/TreeMapView"
           codesign --verify --deep --strict "$APP"
 
       - name: Optional Developer ID sign and notarize app
@@ -215,7 +224,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Disk Inventory X $GITHUB_REF_NAME" \
-            --generate-notes
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Disk Inventory X $GITHUB_REF_NAME" \
+              --generate-notes
+          fi

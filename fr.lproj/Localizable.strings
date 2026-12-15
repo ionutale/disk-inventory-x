@@ -225,3 +225,6 @@
 "Stop refreshing and keep the current view." = "Arrêter l'actualisation et conserver la vue actuelle.";
 "Stop scanning." = "Arrêter l'analyse.";
 "You can restore the Trash items. Items on network volumes are deleted immediately." = "Vous pouvez restaurer les éléments de la corbeille. Les éléments sur les volumes réseau sont supprimés immédiatement.";
+
+/* scan progress with skipped/error counts */
+"%@: %@\n%llu files, %llu folders, %@ - %02llu:%02llu, %llu skipped, %llu errors" = "%@: %@\n%llu fichiers, %llu dossiers, %@ - %02llu:%02llu, %llu ignorés, %llu erreurs";
