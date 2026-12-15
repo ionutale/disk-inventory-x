@@ -41,6 +41,8 @@
 - (void) stopAnimation;
 
 - (void) setMessageText: (NSString*) msg; //message will be shown next time "runEventLoop" is called
+- (void) setMessageTextImmediately: (NSString*) msg;
+- (void) hideCancelButton;
 - (void) runEventLoop;
 
 - (IBAction) cancel:(id)sender;

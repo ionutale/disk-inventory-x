@@ -78,6 +78,19 @@
 - (FSItem*) rootItem;
 
 - (BOOL) moveItemToTrash: (FSItem*) item error:(NSError **)error;//will post a "FSItemsChangedNotification"
+
+// Performs only the file system operation; safe to call from a background thread.
+// On success, *newFileInTrash is retained (+1) if the item was moved to a trash folder.
++ (BOOL) moveItemAtURLToTrash: (NSURL*) itemURL
+                 resultingURL: (NSURL* _Nullable * _Nullable) newFileInTrash
+                       error: (NSError* _Nullable * _Nullable) error;
+
+// Updates the data model after a successful file system operation; call on the main thread.
+// Will post a "FSItemsChangedNotification".
+- (void) itemMovedToTrash: (FSItem*) item
+              originalURL: (NSURL*) originalURL
+           resultingURL: (NSURL* _Nullable) newFileInTrash;
+
 - (void) refreshItem: (FSItem*) item;//will post a "FSItemsChangedNotification"
 
 - (FSItem*) zoomedItem;

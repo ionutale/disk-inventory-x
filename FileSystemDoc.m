@@ -22,7 +22,6 @@
 #import "Timing.h"
 #import "InfoPanelController.h"
 #import "FSItem-Utilities.h"
-#import <OmniFoundation/NSArray-OFExtensions.h>
 #import "NSFileManager-Extensions.h"
 
 NSString *CollectFileKindStatisticsCanceledException = @"CollectFileKindStatisticsCanceledException";
@@ -457,45 +456,47 @@ NSString *OldItem = @"OldItem";
     return _rootItem;
 }
 
-- (BOOL) moveItemToTrash: (FSItem*) item error:(NSError **)error
++ (BOOL) moveItemAtURLToTrash: (NSURL*) itemURL
+                 resultingURL: (NSURL**) newFileInTrash
+                       error: (NSError**) error
 {
-	NSParameterAssert( item != nil && item != [self zoomedItem] && ![item isSpecialItem] );
-	
-	// file moved to trash (it's new URL)
-    NSURL *newFileInTrash = nil;
-    // FSItem representing the trash folder
-    FSItem *trashItem = nil;
-
+    if ( newFileInTrash != NULL )
+        *newFileInTrash = nil;
+    
 	//As the trash visible to the user only shows trashed files/folders on local volumes,
 	//we delete files/folders on network volumes (like the Finder does).
 	//If we would perform a NSWorkspaceRecycleOperation on a file/folder residing on a network volume,
 	//it would be moved to .Trashes/.<user-id> on that volume.
 	
-	if ( [[item fileURL] isLocalVolume] )
+	if ( [itemURL isLocalVolume] )
 	{
         NSFileManager *fm = [NSFileManager defaultManager];
-        
-        NSURL *trashURL = [fm URLForDirectory:NSTrashDirectory inDomain:NSUserDomainMask appropriateForURL:[item fileURL] create:NO error:nil];
-        
-        if ( trashURL != nil )
-            trashItem = [[self rootItem] findItemByAbsolutePath: [trashURL path] allowAncestors: NO];
+        NSURL *resultingURL = nil;
         
         // move file/folder to trash
-        if ( ![fm trashItemAtURL:[item fileURL] resultingItemURL:&newFileInTrash error:error] )
+        if ( ![fm trashItemAtURL:itemURL resultingItemURL:&resultingURL error:error] )
             return NO;
+        
+        if ( newFileInTrash != NULL )
+            *newFileInTrash = [resultingURL retain];
+        return YES;
 	}
 	else
     {
         // delete file
-        if ( ![[NSFileManager defaultManager] removeItemAtURL:[item fileURL] error: error] )
-               return NO;
+        return [[NSFileManager defaultManager] removeItemAtURL:itemURL error: error];
     }
+}
+
+- (void) itemMovedToTrash: (FSItem*) item
+              originalURL: (NSURL*) originalURL
+           resultingURL: (NSURL*) newFileInTrash
+{
+	NSParameterAssert( item != nil && item != [self zoomedItem] && ![item isSpecialItem] );
 	
 	//if the selected item should be removed, invalidate our selection
 	if ( [self selectedItem] == item )
 		[self setSelectedItem: nil];
-    
-    // keep data model in sync: remove from folder item, add to trash item, update file kind statistic
 	
 	// remove the item from the parent's list
 	FSItem *parent = [item parent];
@@ -506,25 +507,34 @@ NSString *OldItem = @"OldItem";
 	
 	[parent removeChild: item updateParent: YES];
 	
-	//keep kind statistic in sync
-	[self willChangeValueForKey: @"kindStatistics"];
-	[self removeItemFromFileKindStatistic: item includingChilds: YES];
+	// FSItem representing the trash folder
+	FSItem *trashItem = nil;
 	
 	//the users's trash may have been created with the trash operation (if item is not on the same volume as the user's home)
 	//in this case, we won't see the trashed item, as we are not showing the trash folder currently 
-	if ( trashItem != nil && newFileInTrash != nil )
-    {
-        //keep the size of "itemTrashed", but associate with the valid URL
-        [item setFileURL: newFileInTrash];
-
-        [trashItem insertChild: item updateParent: YES];
+	if ( newFileInTrash != nil )
+	{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSURL *trashURL = [fm URLForDirectory:NSTrashDirectory inDomain:NSUserDomainMask appropriateForURL:originalURL create:NO error:nil];
         
-        //keep kind statistic in sync
-        [self addItemToFileKindStatistic: item includingChilds: YES];
+        if ( trashURL != nil )
+            trashItem = [[self rootItem] findItemByAbsolutePath: [trashURL path] allowAncestors: NO];
+	}
+	
+	if ( trashItem != nil && newFileInTrash != nil && trashItem != item && ![trashItem isDescendantOf: item] )
+    {
+        // item stays inside the scanned tree (only its parent changes to the trash folder),
+        // so the file kind statistic is unaffected
+        [item setFileURL: newFileInTrash];
+        [trashItem insertChild: item updateParent: YES];
     }
-    
-	//"checkTrash" may have editied the kind statistic, so notify observers but now
-	[self didChangeValueForKey: @"kindStatistics"];
+	else
+	{
+        // item left the scanned tree; remove it (and all its descendants) from the kind statistics
+        [self willChangeValueForKey: @"kindStatistics"];
+        [self removeItemFromFileKindStatistic: item includingChilds: YES];
+        [self didChangeValueForKey: @"kindStatistics"];
+	}
 	
 	//notify observers of the change
 	[[NSNotificationCenter defaultCenter] postNotificationName: FSItemsChangedNotification object: self];
@@ -532,6 +542,21 @@ NSString *OldItem = @"OldItem";
 	//try to set "parent" as new selection
 	if ( parent != [self zoomedItem] )
 		[self setSelectedItem: parent];
+}
+
+- (BOOL) moveItemToTrash: (FSItem*) item error:(NSError **)error
+{
+	NSParameterAssert( item != nil && item != [self zoomedItem] && ![item isSpecialItem] );
+	
+	NSURL *originalURL = [item fileURL];
+	NSURL *newFileInTrash = nil;
+	
+	if ( ![[self class] moveItemAtURLToTrash: originalURL resultingURL: &newFileInTrash error: error] )
+		return NO;
+	
+	[self itemMovedToTrash: item originalURL: originalURL resultingURL: newFileInTrash];
+	
+	[newFileInTrash release];
 	
 	return YES;
 }

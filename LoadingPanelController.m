@@ -143,6 +143,19 @@
 	_message = msg;
 }
 
+- (void) setMessageTextImmediately: (NSString*) msg
+{
+    [self setMessageText: msg];
+    [_loadingTextField setStringValue: _message != nil ? _message : @""];
+    [self setMessageText: nil];
+}
+
+- (void) hideCancelButton
+{
+    [_loadingCancelButton setHidden: YES];
+    [_loadingCancelButton setEnabled: NO];
+}
+
 - (void) runEventLoop
 {
 	//we only let the UI update itself every 0.2 second, otherwise running

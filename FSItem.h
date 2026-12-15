@@ -29,14 +29,20 @@ typedef enum
 } FSItemType;
 
 @interface FSItem : NSObject {
+    // filename for non-root items, full path for the root item
+    NSString *_name;
+    NSString *_kindName;
+    // lazily populated display values (only for items actually shown in the UI)
+    NSString *_displayName;
 	NSURL *_fileURL;
     FSItem *_parent;	//only valid for non-root items
 	NSMutableDictionary *_icons; //holds icons in various sizes (see iconWithSize:)
 	FSItemType _type;
     NSNumber *_size;
 	UInt64 _sizeValue;
-    NSString *_kindName;
-    //unsigned _hash;
+	UInt64 _logicalSize;
+	UInt64 _physicalSize;
+    UInt32 _flags;
     NSMutableArray<FSItem*> *_childs;
 	id _delegate;
 }

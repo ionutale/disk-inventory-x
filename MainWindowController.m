@@ -21,11 +21,18 @@
 #import "FSItem-Utilities.h"
 #import "FileSizeTransformer.h"
 #import "AppsForItem.h"
-#import <OmniFoundation/NSString-OFExtensions.h>
 #import "NSURL-Extensions.h"
+#import <dispatch/dispatch.h>
 
 @interface MainWindowController(Private)
 - (void) moveToTrashSheetDidDismiss: (NSWindow*) sheet returnCode: (int) returnCode contextInfo: (void*) contextInfo;
+- (void) finishMoveToTrash: (FSItem*) item
+              originalURL: (NSURL*) originalURL
+                succeeded: (BOOL) success
+             resultingURL: (NSURL*) newFileInTrash
+                    error: (NSError*) error
+                   inView: (NSView*) view
+                     rect: (NSRect) cellRect;
 @end
 
 @implementation MainWindowController
@@ -85,7 +92,7 @@
 	poofEffectPoint = [view convertPoint: poofEffectPoint toView: nil];
 	
 	//convert window to screen coords
-	poofEffectPoint = [[view window] convertBaseToScreen: poofEffectPoint];
+	poofEffectPoint = [[view window] convertPointToScreen: poofEffectPoint];
 	
 	NSSize size = NSMakeSize(NSWidth(rect), NSHeight(rect));
 	
@@ -107,7 +114,7 @@
 		[_splitter setVertical: NO];		
 	}
 	
-	[_splitter setPositionAutosaveName: @"MainWindowSplitter"];
+	[_splitter setAutosaveName: @"MainWindowSplitter"];
 	
     [_kindsDrawer toggle: self];
 	//[_selectionListDrawer toggle: self];
@@ -608,6 +615,9 @@
 	if ( returnCode != NSAlertAlternateReturn )
 		return;
 	
+	if ( _trashOperationInProgress )
+		return;
+	
 	FileSystemDoc *doc = [self document];
 	FSItem *selectedItem = (FSItem*) contextInfo;
 	
@@ -615,10 +625,14 @@
 						&& selectedItem != [doc zoomedItem] 
 						&& ![selectedItem isSpecialItem] );
 	
+	NSWindow *window = [self window];
+	if ( window == nil )
+		return;
+	
 	//before we move the file/folder to trash, we need to calculate the position of the poof effect
 	NSRect cellRect;
 	NSView *view = nil;
-	if ( [[self window] firstResponder] == _filesOutlineView )
+	if ( window.firstResponder == _filesOutlineView )
 	{
 		view = _filesOutlineView;
 		cellRect = [_filesOutlineView frameOfCellAtColumn: 0 row: [_filesOutlineView selectedRow]];
@@ -629,18 +643,75 @@
 		cellRect = [_treeMapView itemRectByPathToItem: [selectedItem fsItemPathFromAncestor: [doc zoomedItem]]];
 	}
 	
-	//now we can do it
-    NSError *error = nil;
-    if ( [doc moveItemToTrash: selectedItem error:&error] )
+	_trashOperationInProgress = YES;
+	
+	// the file system operation may take a long time (e.g. deleting on a network volume),
+	// so run it on a background thread and keep the UI responsive
+	_trashProgressController = [[LoadingPanelController alloc] initAsSheetForWindow: window];
+	[_trashProgressController hideCancelButton];
+	[_trashProgressController setMessageTextImmediately: NSLocalizedString(@"Moving to Trash...", @"")];
+	
+	NSURL *originalURL = [[selectedItem fileURL] retain];
+	
+	dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+		@autoreleasepool
+		{
+			NSURL *newFileInTrash = nil;
+			NSError *error = nil;
+			
+			BOOL success = [FileSystemDoc moveItemAtURLToTrash: originalURL
+			                                      resultingURL: &newFileInTrash
+			                                            error: &error];
+			
+			// keep objects alive until the main thread block has run
+			[error retain];
+			
+			dispatch_async(dispatch_get_main_queue(), ^{
+				[self finishMoveToTrash: selectedItem
+				            originalURL: originalURL
+				              succeeded: success
+				           resultingURL: newFileInTrash
+				                  error: error
+				                 inView: view
+				                   rect: cellRect];
+			});
+			
+			[newFileInTrash release];
+			[error release];
+		}
+	});
+	
+	[originalURL release];
+}
+
+- (void) finishMoveToTrash: (FSItem*) item
+              originalURL: (NSURL*) originalURL
+                succeeded: (BOOL) success
+             resultingURL: (NSURL*) newFileInTrash
+                    error: (NSError*) error
+                   inView: (NSView*) view
+                     rect: (NSRect) cellRect
+{
+	[_trashProgressController close];
+	[_trashProgressController release];
+	_trashProgressController = nil;
+	_trashOperationInProgress = NO;
+	
+	FileSystemDoc *doc = [self document];
+	
+    if ( success )
 	{
-		[[self class] poofEffectInView: view inRect: cellRect];
+		[doc itemMovedToTrash: item originalURL: originalURL resultingURL: newFileInTrash];
+		
+		if ( view != nil )
+			[[self class] poofEffectInView: view inRect: cellRect];
 		
         [self synchronizeWindowTitleWithDocumentName];
 	}
 	else
 	{
 		//failed
-        NSString *msg = [NSString stringWithFormat: NSLocalizedString(@"\"%@\" cannot be moved to the trash by Disk Inventory X.",@""), [selectedItem displayName] ];
+        NSString *msg = [NSString stringWithFormat: NSLocalizedString(@"\"%@\" cannot be moved to the trash by Disk Inventory X.",@""), [item displayName] ];
         NSString *subMsg = error.localizedFailureReason; //NSLocalizedString( @"Maybe you do not have sufficient access privileges.", @"" );
         
         NSBeginInformationalAlertSheet( msg,

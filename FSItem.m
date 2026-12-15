@@ -16,7 +16,6 @@
 
 #import "FSItem.h"
 #import "NSURL-Extensions.h"
-#import <OmniFoundation/NSMutableArray-OFExtensions.h>
 #import "NTFilePasteboardSource.h"
 
 //for debugging and logging purposes
@@ -30,6 +29,12 @@ NSMutableDictionary *g_kindNameDictionary = nil;
 //exceptions
 NSString* FSItemLoadingCanceledException = @"FSItemLoadingCanceledException";
 NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
+
+enum
+{
+    FSItemFlagDirectory = 1 << 0,
+    FSItemFlagPackage = 1 << 1
+};
 
 
 @implementation NSString (ComparisonAdditions)
@@ -59,8 +64,15 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
 - (void) setSize: (NSNumber*) size;
 - (void) setSizeValue: (unsigned long long) size;
 
+- (void) loadFileSizesFromURL: (NSURL*) url;
+
 - (void) childChanged: (FSItem*) child oldSize: (unsigned long long) oldSize newSize: (unsigned long long) newSize;
 
+@end
+
+@interface FSItem ()
+- (void) setKindStringFromUTI: (NSString*) uti fallbackURL: (NSURL*) url;
+- (void) setKindNameString: (NSString*) kindName;
 @end
 
 //================ implementation FSItem ======================================================
@@ -88,10 +100,23 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
     
     _type = FileFolderItem;
     
-    _fileURL = [url retain];
+    // for the root item we keep the full path in _name; "path" and "name" derive from it
+    NSString *path = [url path];
+    _name = [path copy];
     
-    if ( [url isDirectory] )
+    BOOL isDirectory = [url isDirectory];
+    if ( isDirectory )
+    {
+        _flags |= FSItemFlagDirectory;
+        if ( [url isPackage] )
+            _flags |= FSItemFlagPackage;
         _childs = [[NSMutableArray alloc] init];
+    }
+    else
+    {
+        [self loadFileSizesFromURL: url];
+        _sizeValue = _logicalSize;
+    }
     
     _parent = nil; //we are the root item
     
@@ -148,6 +173,9 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
 		[_childs release];
 	}
 	
+    [_name release];
+    [_kindName release];
+    [_displayName release];
     [_fileURL release];
 	[_size release];
 	[_icons release];
@@ -170,7 +198,14 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
 - (NSURL *) fileURL
 {
 	if ( ![self isSpecialItem] )
+	{
+		// the URL is only created when actually needed (e.g. for the selected item or the info panel)
+		// to avoid keeping an NSURL (and its resource value cache) for every file and folder in memory
+		if ( _fileURL == nil )
+			_fileURL = [[NSURL alloc] initFileURLWithPath: [self path]];
+		
 		return _fileURL;
+	}
 	else
 		return [[self root] fileURL];
 }
@@ -182,6 +217,8 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
 	[url retain];
 	[_fileURL release];
 	_fileURL = url;
+	[_displayName release];
+	_displayName = nil;
 }
 
 /*- (unsigned) hash
@@ -243,7 +280,7 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
 {
 	if ( ![self isSpecialItem] )
 	{
-		return [[self fileURL] cachedIsDirectory];
+		return (_flags & FSItemFlagDirectory) != 0;
 	}
 	else
 		return NO;
@@ -252,7 +289,7 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
 - (BOOL) isPackage
 {
 	if ( ![self isSpecialItem] )
-		return [[self fileURL] cachedIsPackage];
+		return (_flags & FSItemFlagPackage) != 0;
 	else
 		return NO;
 }
@@ -261,7 +298,7 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
 {
 	if ( ![self isSpecialItem] )
 	{
-		return [[self fileURL] cachedIsAliasOrSymbolicLink];
+		return [[self fileURL] isAliasOrSymbolicLink];
 	}
 	else
 		return NO;
@@ -285,7 +322,7 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
 	NSImage *icon = [_icons objectForKey: key];
 	if ( icon == nil )
 	{
-        icon = [[NSWorkspace sharedWorkspace] iconForFile:[[self fileURL] path]];
+        icon = [[NSWorkspace sharedWorkspace] iconForFile:[self path]];
         [icon setSize:NSMakeSize(iconSize, iconSize)];
 
         if ( icon == nil )
@@ -429,10 +466,7 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
 			else
 			{
 				//File
-				if ( usePhysicalSize )
-					size = [[[self fileURL] cachedPhysicalSize] unsignedLongLongValue];
-				else
-					size = [[[self fileURL] cachedLogicalSize] unsignedLongLongValue];
+				size = usePhysicalSize ? _physicalSize : _logicalSize;
 			}
 			break;
 			
@@ -479,6 +513,45 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
 		return @"";
 }
 
+- (void) setKindNameString: (NSString*) kindName
+{
+    if ( _kindName != kindName )
+    {
+        [kindName retain];
+        [_kindName release];
+        _kindName = kindName;
+    }
+}
+
+- (void) setKindStringFromUTI: (NSString*) uti fallbackURL: (NSURL*) url
+{
+    if ( uti != nil )
+    {
+        NSString *cachedKindName = [g_kindNameDictionary objectForKey: uti];
+        if ( cachedKindName != nil )
+        {
+            [self setKindNameString: cachedKindName];
+            return;
+        }
+        
+        NSString *kindName = (NSString*) UTTypeCopyDescription((CFStringRef)uti); // retained (+1)
+        if ( kindName != nil )
+        {
+            [g_kindNameDictionary setObject: kindName forKey: uti];
+            [self setKindNameString: kindName];
+            [kindName release];
+            return;
+        }
+    }
+    
+    // fall back to the localized type description provided by the file system
+    NSString *kindName = url != nil ? [url getStringValue: NSURLLocalizedTypeDescriptionKey] : nil;
+    if ( kindName == nil )
+        kindName = [[self fileURL] getStringValue: NSURLLocalizedTypeDescriptionKey];
+    
+    [self setKindNameString: kindName];
+}
+
 - (void) setKindString
 {
 	BOOL ignoreCreatorCode = NO;
@@ -487,7 +560,8 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
 	if ( [delegate respondsToSelector: @selector(fsItemShouldIgnoreCreatorCode:)] )
 		ignoreCreatorCode = [delegate fsItemShouldIgnoreCreatorCode: self];
 	
-	[self setKindStringIncludingChildren: NO];
+	NSURL *url = [self fileURL];
+	[self setKindStringFromUTI: [url UTI] fallbackURL: url];
 }
 
 //determines the kind of the file/folder as it is shown in the Finder's get info dialog.
@@ -565,27 +639,8 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
 	
 	[kindNameKey release];
  */
-    NSString *uti = [[self fileURL] cachedUTI];
-    
-    if ( g_kindNameDictionary == nil )
-        g_kindNameDictionary = [[NSMutableDictionary alloc] init];
-
-    _kindName = [[g_kindNameDictionary objectForKey: uti] retain];
-
-    if ( _kindName == nil )
-    {
-        _kindName = (NSString*) UTTypeCopyDescription((CFStringRef)uti);
-        
-        //remember kind name for similar files
-        if ( _kindName != nil )
-            [g_kindNameDictionary setObject: _kindName forKey: uti];
-     }
-
-    if ( _kindName == nil )
-    {
-        _kindName = [[self fileURL] getCachedStringValue: NSURLLocalizedTypeDescriptionKey];
-        [_kindName retain];
-    }
+    NSURL *url = [self fileURL];
+    [self setKindStringFromUTI: [url UTI] fallbackURL: url];
     
     //let our childs do the same
 	if ( includingChildren && [self isFolder] )
@@ -601,7 +656,9 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
 	switch ( [self type] )
 	{
 		case FileFolderItem:
-			return [[self fileURL] cachedName];
+			if ( [self isRoot] )
+				return [[self fileURL] cachedName];
+			return _name;
 		case FreeSpaceItem:
 			return @"FreeSpaceItem";
 		case OtherSpaceItem:
@@ -617,7 +674,7 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
 	if ( ![self isSpecialItem] )
 	{
 		if ( [self isRoot] ) 
-			return [[self fileURL] cachedPath];
+			return _name;
 		else
 		{
 			//parent path + "/" + name
@@ -649,12 +706,17 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
 	{
 		case FileFolderItem:
         {
-            NSString *name = [[self fileURL] cachedDisplayName];
-            if ( name == nil )
-                name = [[self fileURL] cachedName];
-            if ( name == nil )
-                name = @"";
-			return name;
+            if ( _displayName == nil )
+            {
+                NSURL *url = [NSURL fileURLWithPath: [self path]];
+                NSString *name = [url getStringValue: NSURLLocalizedNameKey];
+                if ( name == nil )
+                    name = [self name];
+                if ( name == nil )
+                    name = @"";
+                _displayName = [name copy];
+            }
+			return _displayName;
         }
 		case FreeSpaceItem:
 			return NSLocalizedString( @"free space on drive", @"" );
@@ -849,6 +911,19 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
 
 @implementation FSItem(Private)
 
+- (void) loadFileSizesFromURL: (NSURL*) url
+{
+    NSNumber *totalFileSize = [url getNumberValue: NSURLTotalFileSizeKey];
+    NSNumber *fileSize = totalFileSize == nil ? [url getNumberValue: NSURLFileSizeKey] : nil;
+    NSNumber *allocatedSize = [url getNumberValue: NSURLTotalFileAllocatedSizeKey];
+    
+    _logicalSize = totalFileSize != nil ? [totalFileSize unsignedLongLongValue]
+                                       : (fileSize != nil ? [fileSize unsignedLongLongValue] : 0);
+    
+    NSNumber *physicalSize = allocatedSize != nil ? allocatedSize : totalFileSize;
+    _physicalSize = physicalSize != nil ? [physicalSize unsignedLongLongValue] : _logicalSize;
+}
+
 - (id) initWithURL: (NSURL*)url
             parent: (FSItem*) parent
      setKindString: (BOOL) setKindString
@@ -864,22 +939,29 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
     
     //_hash = 0;	//will be generated on demand (see FSItem.hash)
 	
-    _fileURL = [url retain];
+    // Only keep the data actually needed by the model; the URL itself is dropped after this
+    // initializer so no per-item NSURL and resource value cache stays in memory.
+    NSString *name = [url getStringValue: NSURLNameKey];
+    if ( name == nil )
+        name = [url lastPathComponent];
+    _name = [name copy];
 	
-	BOOL isFolder = [_fileURL isDirectory];
-
-	if ( !isFolder )
-	{
-		 if ( usePhysicalSize )
-			[self setSizeValue: [url physicalSize]];
-		 else
-			[self setSizeValue: [url logicalSize]];
-	}
-    else
+	BOOL isFolder = [url isDirectory];
+    if ( isFolder )
+    {
+        _flags |= FSItemFlagDirectory;
+        if ( [url isPackage] )
+            _flags |= FSItemFlagPackage;
         _childs = [[NSMutableArray<FSItem*> alloc] init];
+    }
+    else
+    {
+        [self loadFileSizesFromURL: url];
+        _sizeValue = usePhysicalSize ? _physicalSize : _logicalSize;
+    }
 	
 	if ( setKindString )
-		[self setKindStringIncludingChildren: NO];
+		[self setKindStringFromUTI: [url UTI] fallbackURL: url];
 	
     if ( isFolder )
 		g_folderCount++;
@@ -941,8 +1023,7 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
                                         //NSURLIsSymbolicLinkKey,
                                         NSURLTypeIdentifierKey,
                                         //NSURLLocalizedTypeDescriptionKey,
-                                        NSURLFileSizeKey,
-                                        NSURLTotalFileAllocatedSizeKey,
+                                        NSURLTotalFileSizeKey,
                                         NSURLFileSizeKey,
                                         NSURLTotalFileAllocatedSizeKey,
                                         nil];
@@ -952,7 +1033,8 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
     
     [itemStack addObject:self];
     
-    NSDirectoryEnumerator *dirEnum = [[NSFileManager defaultManager] enumeratorAtURL: [self fileURL]
+    NSURL *enumeratedURL = [self fileURL];
+    NSDirectoryEnumerator *dirEnum = [[NSFileManager defaultManager] enumeratorAtURL: enumeratedURL
                                                           includingPropertiesForKeys: urlProperties
                                                                              options: 0//NSDirectoryEnumerationSkipsSubdirectoryDescendants
                                                                         errorHandler: ^(NSURL *url, NSError *error)
@@ -961,7 +1043,7 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
                                           // Return YES if the enumeration should continue after the error.
                                           LOG(@"error listing '%@': %@", [url path], error);
                                           // stop if there is a problem with the directory itself
-                                          if ( [url isEqualToURL: [self fileURL]])
+                                          if ( [url isEqualToURL: enumeratedURL])
                                               return NO;
                                           else
                                               return YES;
@@ -973,9 +1055,6 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
     
     for ( NSURL *currentUrl in dirEnum)
     {
-        // cache all needed properties (NSURL purges all values upon next pass through the run loop)
-        [currentUrl cacheResourcesInArray: urlProperties];
-        
         if ( [dirEnum level] > lastEnumLevel )
         {
 #ifdef DEBUG
@@ -1065,7 +1144,7 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
             [dirEnum skipDescendants];
         }
         
-        lastItemWasDir = [currentUrl isDirectory];
+        lastItemWasDir = [currentItem isFolder];
         
         lastDirItem = lastItemWasDir ? currentItem : nil;
         
