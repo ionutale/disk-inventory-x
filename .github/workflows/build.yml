@@ -25,6 +25,17 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
+      - name: Run model tests
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project "Disk Inventory X.xcodeproj" \
+            -scheme "Disk Inventory X" \
+            -configuration Debug \
+            -destination "platform=macOS" \
+            -derivedDataPath build/DerivedData \
+            test
+
       - name: Build Release app (universal)
         run: |
           set -euo pipefail
