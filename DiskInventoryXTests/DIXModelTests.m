@@ -596,4 +596,29 @@ extern BOOL g_testCancelLoadingPanel;
     [defaults removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
 }
 
+- (void) testSharedIconCache
+{
+    FSItem *root = [self scanFixture];
+    FSItem *a = [self findRelativePath: @"sub/a.txt" inItem: root];
+    FSItem *b = [self findRelativePath: @"sub/b.txt" inItem: root];
+    FSItem *top = [self findRelativePath: @"top.txt" inItem: root];
+    XCTAssertNotNil(a);
+    XCTAssertNotNil(b);
+    XCTAssertNotNil(top);
+
+    NSImage *iconA16 = [a iconWithSize: 16];
+    NSImage *iconTop16 = [top iconWithSize: 16];
+    XCTAssertNotNil(iconA16);
+    XCTAssertNotNil(iconTop16);
+    XCTAssertEqual(iconA16, iconTop16);
+    XCTAssertNotEqual(iconA16, [a iconWithSize: 32]);
+
+    // standard icons must not allocate per-item icon storage
+    Ivar iconsIvar = class_getInstanceVariable([FSItem class], "_icons");
+    XCTAssertTrue(object_getIvar(a, iconsIvar) == nil);
+    XCTAssertTrue(object_getIvar(top, iconsIvar) == nil);
+
+
+}
+
 @end

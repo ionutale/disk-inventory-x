@@ -25,6 +25,8 @@ static unsigned g_packageCheckCount = 0;
 
 //global cache for kind names
 NSMutableDictionary *g_kindNameDictionary = nil;
+//bounded shared cache for standard icons keyed by kind + icon size
+static NSCache *g_sharedIconCache = nil;
 
 //exceptions
 NSString* FSItemLoadingCanceledException = @"FSItemLoadingCanceledException";
@@ -84,6 +86,9 @@ enum
 {
 	//instantiate the dictionaries for global kind names cache
 	g_kindNameDictionary = [[NSMutableDictionary alloc] init];
+    g_sharedIconCache = [[NSCache alloc] init];
+    [g_sharedIconCache setCountLimit: 512];
+    [g_sharedIconCache setName: @"FSItemStandardIcons"];
 }
 
 - (id) initWithPath: (NSString *) path
@@ -329,23 +334,50 @@ enum
 	if ( [self isSpecialItem] )
 		return nil;
 	
-	if ( _icons == nil )
-		_icons = [[NSMutableDictionary alloc] init];
-	
-	NSNumber *key = [NSNumber numberWithUnsignedInt: iconSize];
-	NSImage *icon = [_icons objectForKey: key];
-	if ( icon == nil )
-	{
-        icon = [[NSWorkspace sharedWorkspace] iconForFile:[self path]];
-        [icon setSize:NSMakeSize(iconSize, iconSize)];
-
+    NSNumber *sizeKey = [NSNumber numberWithUnsignedInt: iconSize];
+    
+    // custom icons are only cached per item when the file actually has one
+    if ( _icons != nil )
+    {
+        id cached = [_icons objectForKey: sizeKey];
+        if ( cached != nil )
+            return (cached == [NSNull null]) ? nil : cached;
+    }
+    
+    NSURL *url = [NSURL fileURLWithPath: [self path]];
+    id customIcon = nil;
+    [url getResourceValue: &customIcon forKey: NSURLCustomIconKey error: NULL];
+    NSImage *icon = nil;
+    if ( [customIcon isKindOfClass: [NSImage class]] )
+    {
+        icon = customIcon;
+        if ( icon != nil )
+        {
+            if ( _icons == nil )
+                _icons = [[NSMutableDictionary alloc] init];
+            [_icons setObject: icon forKey: sizeKey];
+        }
+    }
+    else
+    {
+        NSString *kind = [self kindName];
+        if ( kind == nil )
+            kind = [self isFolder] ? @"folder" : @"document";
+        NSString *cacheKey = [NSString stringWithFormat: @"%@|%u", kind, iconSize];
+        icon = [g_sharedIconCache objectForKey: cacheKey];
         if ( icon == nil )
-			icon = (id) [NSNull null];
-		
-		[_icons setObject: icon forKey: key];
-	}
-	
-	return (icon == (id)[NSNull null]) ? nil : icon;
+        {
+            NSImage *workspaceIcon = [[NSWorkspace sharedWorkspace] iconForFile: [self path]];
+            if ( workspaceIcon != nil )
+            {
+                icon = [[workspaceIcon copy] autorelease];
+                [icon setSize: NSMakeSize(iconSize, iconSize)];
+                [g_sharedIconCache setObject: icon forKey: cacheKey];
+            }
+        }
+    }
+    
+    return icon;
 }
 
 #pragma mark -----------------child handlers-----------------------
