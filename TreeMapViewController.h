@@ -3,6 +3,9 @@
 #import <Cocoa/Cocoa.h>
 #import "FileSystemDoc.h"
 
+extern NSString * const DIXTreeMapHighlightKindNotification;
+extern NSString * const DIXTreeMapHighlightKindKey;
+
 @interface TreeMapViewController : NSObject
 {
     IBOutlet id _fileNameTextField;
@@ -12,6 +15,8 @@
 	
 	FSItem *_otherSpaceItem;
 	FSItem *_freeSpaceItem;
+    NSString *_highlightedKind;
+    NSStackView *_legendStackView;
 }
 
 - (FileSystemDoc*) document;

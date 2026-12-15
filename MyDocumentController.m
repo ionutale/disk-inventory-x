@@ -204,8 +204,34 @@ BOOL g_EnableLogging;
     [RecentLocations installMenuInMainMenu: [NSApp mainMenu] target: self openAction: @selector(scanPreset:) clearAction: @selector(clearRecentLocations:)];
 }
 
+- (void) installZoomKeyEquivalentsInMenu: (NSMenu *) menu
+{
+    for ( NSMenuItem *item in [menu itemArray] )
+    {
+        SEL action = [item action];
+        if ( action == @selector(zoomIn:) )
+        {
+            [item setKeyEquivalent: @"+"];
+            [item setKeyEquivalentModifierMask: NSEventModifierFlagCommand];
+        }
+        else if ( action == @selector(zoomOut:) )
+        {
+            [item setKeyEquivalent: @"-"];
+            [item setKeyEquivalentModifierMask: NSEventModifierFlagCommand];
+        }
+        else if ( action == @selector(selectParentItem:) )
+        {
+            [item setKeyEquivalent: [NSString stringWithFormat: @"%C", (unichar)NSUpArrowFunctionKey]];
+            [item setKeyEquivalentModifierMask: NSEventModifierFlagCommand];
+        }
+        if ( [item hasSubmenu] )
+            [self installZoomKeyEquivalentsInMenu: [item submenu]];
+    }
+}
+
 - (void) installQuickActionMenuItemsInMainMenu: (NSMenu *) mainMenu
 {
+    [self installZoomKeyEquivalentsInMenu: mainMenu];
     NSMenu *editMenu = nil;
     NSMenu *fileMenu = nil;
     for ( NSMenuItem *item in [mainMenu itemArray] )

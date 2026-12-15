@@ -19,6 +19,7 @@
 #import "MainWindowController.h"
 
 #import "FSItemIndex.h"
+#import "TreeMapViewController.h"
 
 
 //============ interface FileKindsTableController(Private) ==========================================================
@@ -111,7 +112,20 @@
 
 - (void) tableViewSelectionDidChange: (NSNotification *) aNotification
 {
-    //int row = [_tableView selectedRow];
+    NSInteger row = [_tableView selectedRow];
+    NSArray *objects = [_kindsTableArrayController arrangedObjects];
+    NSString *kind = nil;
+    if ( row >= 0 && (NSUInteger)row < [objects count] )
+    {
+        id stat = [objects objectAtIndex: row];
+        if ( [stat isKindOfClass: [FileKindStatistic class]] )
+            kind = [stat kindName];
+    }
+    NSDictionary *info = [NSDictionary dictionaryWithObject: kind ? (id)kind : (id)[NSNull null]
+                                                     forKey: DIXTreeMapHighlightKindKey];
+    [[NSNotificationCenter defaultCenter] postNotificationName: DIXTreeMapHighlightKindNotification
+                                                        object: nil
+                                                      userInfo: info];
 }
 
 #pragma mark --------KVO-----------------

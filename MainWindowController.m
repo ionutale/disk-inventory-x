@@ -193,6 +193,26 @@
     FileSystemDoc *doc = [self document];
     if ( doc != nil )
         [doc addObserver: self forKeyPath: DocKeySelectedItem options: 0 context: NULL];
+    _treeMapDoubleClickMonitor = [[NSEvent addLocalMonitorForEventsMatchingMask: NSEventMaskLeftMouseDown
+                                                                        handler: ^NSEvent *(NSEvent *event) {
+        if ( event.window == [self window] && event.clickCount == 2 )
+        {
+            NSPoint point = [_treeMapView convertPoint: [event locationInWindow] fromView: nil];
+            if ( NSPointInRect(point, [_treeMapView bounds]) )
+            {
+                TMVCellId cell = [_treeMapView cellIdByPoint: point inViewCoords: YES];
+                FSItem *item = cell != nil ? [_treeMapView itemByCellId: cell] : nil;
+                FileSystemDoc *document = [self document];
+                if ( item != nil && ![item isSpecialItem] && [item isFolder] && item != [document zoomedItem] )
+                {
+                    [document setSelectedItem: item];
+                    [document zoomIntoItem: item];
+                    [self synchronizeWindowTitleWithDocumentName];
+                }
+            }
+        }
+        return event;
+    }] retain];
     [self updateScanIssuesUI];
 }
 
@@ -223,6 +243,8 @@
     [_scanIssuesButton release];
     [_pendingTrashItems release];
     [_quickLookItems release];
+    if ( _treeMapDoubleClickMonitor != nil )
+        [NSEvent removeMonitor: _treeMapDoubleClickMonitor];
     [_trashProgressTimer invalidate];
     [_trashProgressTimer release];
     [_activeTrashDeleter release];

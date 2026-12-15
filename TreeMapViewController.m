@@ -27,8 +27,15 @@
 - (void) onDocumentSelectionChanged;
 - (void) reloadData;
 - (BOOL) changeAffectsZoomedItem: (FSItemChange *) change;
+- (void) setupLegendView;
+- (void) rebuildLegend;
+- (void) legendButtonClicked: (NSButton *) sender;
+- (void) highlightKindChanged: (NSNotification *) notification;
 
 @end
+
+NSString * const DIXTreeMapHighlightKindNotification = @"DIXTreeMapHighlightKind";
+NSString * const DIXTreeMapHighlightKindKey = @"kindName";
 
 @implementation TreeMapViewController
 
@@ -67,6 +74,14 @@
 															  forKeyPath: [@"values." stringByAppendingString: ShareKindColors]
 																 options: 0
 																 context: ShareKindColors];
+	
+	[doc addObserver: self forKeyPath: @"kindStatistics" options: 0 context: NULL];
+    [notificationCenter addObserver: self
+                           selector: @selector(highlightKindChanged:)
+                               name: DIXTreeMapHighlightKindNotification
+                             object: nil];
+    [self setupLegendView];
+    [self rebuildLegend];
 	
 	//create "free space" and "other space" items
 	//(don't use [self rootItem] as we want the root, not the zoomed item)
@@ -167,8 +182,11 @@
 - (NSString*) treeMapView: (TreeMapView*) view getToolTipByItem: (id) item
 {
     FSItem *fsItem = ( item == nil ? [self rootItem] : item );
-
-    return [fsItem displayName];
+    if ( [fsItem isSpecialItem] )
+        return [fsItem displayName];
+    FileSizeFormatter *formatter = [[[FileSizeFormatter alloc] init] autorelease];
+    NSString *size = [formatter stringForObjectValue: [fsItem size]] ?: @"";
+    return [NSString stringWithFormat: @"%@\n%@", [fsItem path], size];
 }
 
 - (void) treeMapView: (TreeMapView*) view willDisplayItem: (id) item withRenderer: (TMVItem*) renderer
@@ -193,6 +211,11 @@
 			break;
 	}
 	
+    if ( _highlightedKind != nil && [fsItem type] == FileFolderItem
+        && ![[fsItem kindName] isEqualToString: _highlightedKind] )
+    {
+        color = [TMVCushionRenderer normalizeColor: [NSColor colorWithCalibratedWhite: 0.82 alpha: 1.0]];
+    }
 	[renderer setCushionColor: color];
 }
 
@@ -320,6 +343,7 @@
 
 - (void) zoomedItemChanged: (NSNotification*) notification
 {
+    [self rebuildLegend];
 	//just do a reload if animated zooming is turned off
 	if ( ![[NSUserDefaults standardUserDefaults] boolForKey: AnimatedZooming] )
 	{
@@ -369,6 +393,7 @@
 - (void) windowWillClose: (NSNotification*) notification
 {
 	[[self document] removeObserver: self forKeyPath: DocKeySelectedItem];
+    @try { [[self document] removeObserver: self forKeyPath: @"kindStatistics"]; } @catch (NSException *e) {}
 	
     [[NSNotificationCenter defaultCenter] removeObserver: self];
 	[[NSUserDefaultsController sharedUserDefaultsController] removeObserver: self forKeyPath: [@"values." stringByAppendingString: ShareKindColors]];
@@ -389,6 +414,8 @@
 	{
 		if ( [keyPath isEqualToString: DocKeySelectedItem] )
 			[self onDocumentSelectionChanged];
+        else if ( [keyPath isEqualToString: @"kindStatistics"] )
+            [self rebuildLegend];
 	}
 }
 
@@ -409,6 +436,93 @@
 {
 	[_treeMapView reloadData];
 	[self onDocumentSelectionChanged];
+}
+
+- (void) setupLegendView
+{
+    if ( _legendStackView != nil )
+        return;
+    _legendStackView = [[NSStackView alloc] initWithFrame: NSMakeRect(8, 8, 180, 20)];
+    [_legendStackView setOrientation: NSUserInterfaceLayoutOrientationVertical];
+    [_legendStackView setAlignment: NSLayoutAttributeLeading];
+    [_legendStackView setSpacing: 1.0];
+    [_legendStackView setAutoresizingMask: NSViewMaxXMargin | NSViewMaxYMargin];
+    [_legendStackView setAccessibilityLabel: NSLocalizedString(@"File kind color legend", @"")];
+    [_treeMapView addSubview: _legendStackView];
+}
+
+- (void) rebuildLegend
+{
+    if ( _legendStackView == nil )
+        return;
+    for ( NSView *view in [[_legendStackView subviews] copy] )
+        [_legendStackView removeArrangedSubview: view], [view removeFromSuperview];
+    
+    FileSystemDoc *doc = [self document];
+    if ( doc == nil )
+        return;
+    NSArray *stats = [[[doc kindStatistics] allValues] sortedArrayUsingSelector: @selector(compareSizeDescendingly:)];
+    NSUInteger count = 0;
+    FileTypeColors *colors = [doc fileTypeColors];
+    for ( FileKindStatistic *stat in stats )
+    {
+        if ( count >= 10 )
+            break;
+        NSString *kind = [stat kindName];
+        if ( [kind length] == 0 )
+            continue;
+        NSColor *color = [colors colorForKind: kind] ?: [NSColor systemBlueColor];
+        NSMutableAttributedString *title = [[[NSMutableAttributedString alloc] initWithString: @"\u25A0 "] autorelease];
+        [title addAttribute: NSForegroundColorAttributeName value: color range: NSMakeRange(0, 1)];
+        NSString *label = [NSString stringWithFormat: @" %@ (%lu)", kind, (unsigned long)[stat fileCount]];
+        NSAttributedString *rest = [[[NSAttributedString alloc] initWithString: label
+                                                                    attributes: [NSDictionary dictionaryWithObject: [NSColor labelColor]
+                                                                                                              forKey: NSForegroundColorAttributeName]] autorelease];
+        [title appendAttributedString: rest];
+        NSButton *button = [[NSButton alloc] initWithFrame: NSMakeRect(0, 0, 170, 18)];
+        [button setBordered: NO];
+        [button setAlignment: NSLeftTextAlignment];
+        [button setAttributedTitle: title];
+        [button setFont: [NSFont systemFontOfSize: 10.0]];
+        [button setTarget: self];
+        [button setAction: @selector(legendButtonClicked:)];
+        [button setRepresentedObject: kind];
+        [button setState: (_highlightedKind != nil && [_highlightedKind isEqualToString: kind]) ? NSOnState : NSOffState];
+        [button setAccessibilityLabel: [NSString stringWithFormat: NSLocalizedString(@"Highlight %@ blocks", @""), kind]];
+        [_legendStackView addArrangedSubview: button];
+        [button release];
+        count++;
+    }
+    NSSize fitting = [_legendStackView fittingSize];
+    NSRect frame = NSMakeRect(8, 8, MAX(120, fitting.width), MAX(20, fitting.height));
+    [_legendStackView setFrame: frame];
+    [_legendStackView setHidden: count == 0];
+}
+
+- (void) legendButtonClicked: (NSButton *) sender
+{
+    NSString *kind = [sender representedObject];
+    NSString *newKind = nil;
+    if ( _highlightedKind == nil || ![kind isEqualToString: _highlightedKind] )
+        newKind = kind;
+    NSDictionary *info = [NSDictionary dictionaryWithObject: newKind ? (id)newKind : (id)[NSNull null]
+                                                     forKey: DIXTreeMapHighlightKindKey];
+    [[NSNotificationCenter defaultCenter] postNotificationName: DIXTreeMapHighlightKindNotification
+                                                        object: nil
+                                                      userInfo: info];
+}
+
+- (void) highlightKindChanged: (NSNotification *) notification
+{
+    id value = [[notification userInfo] objectForKey: DIXTreeMapHighlightKindKey];
+    NSString *kind = (value == nil || value == [NSNull null]) ? nil : value;
+    if ( kind == _highlightedKind || [kind isEqualToString: _highlightedKind] )
+        return;
+    [_highlightedKind release];
+    _highlightedKind = [kind copy];
+    [self rebuildLegend];
+    [_treeMapView invalidateCanvasCache];
+    [_treeMapView setNeedsDisplay: YES];
 }
 
 @end
