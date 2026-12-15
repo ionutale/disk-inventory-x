@@ -9,6 +9,8 @@
 #import "DirectoryScanner.h"
 #import "ScanSettings.h"
 #import "DirectoryDeleter.h"
+#import "RecentLocations.h"
+#import "AppsForItem.h"
 
 @interface FSItem (TestPrivate)
 - (id) initWithURL: (NSURL *) url parent: (FSItem *) parent setKindString: (BOOL) setKindString usePhysicalSize: (BOOL) usePhysicalSize;
@@ -788,6 +790,68 @@ extern BOOL g_testCancelLoadingPanel;
     FSItem *refreshedPartial = [self findRelativePath: @"delete-full" inItem: [doc rootItem]];
     XCTAssertNotNil(refreshedPartial);
     XCTAssertEqual([refreshedPartial childCount], (unsigned)diskCount);
+}
+
+- (void) testRecentLocationsPersistenceCapAndPrune
+{
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults removeObjectForKey: DIXRecentLocationsDefaultsKey];
+    XCTAssertEqual([[RecentLocations recentLocations] count], 0u);
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray *dirs = [NSMutableArray array];
+    for ( int i = 0; i < 12; i++ )
+    {
+        NSString *dir = [_fixtureRoot stringByAppendingPathComponent: [NSString stringWithFormat: @"recent%d", i]];
+        [fm createDirectoryAtPath: dir withIntermediateDirectories: YES attributes: nil error: NULL];
+        [dirs addObject: dir];
+    }
+    for ( int i = 0; i < 12; i++ )
+        [RecentLocations addLocation: [dirs objectAtIndex: i]];
+    NSArray *recent = [RecentLocations recentLocations];
+    XCTAssertEqual([recent count], 10u);
+    XCTAssertEqualObjects([recent firstObject], [dirs objectAtIndex: 11]);
+    [RecentLocations addLocation: [dirs objectAtIndex: 5]];
+    recent = [RecentLocations recentLocations];
+    XCTAssertEqualObjects([recent firstObject], [dirs objectAtIndex: 5]);
+    XCTAssertEqual([recent count], 10u);
+    NSString *removed = [recent objectAtIndex: 2];
+    [fm removeItemAtPath: removed error: NULL];
+    recent = [RecentLocations recentLocations];
+    XCTAssertFalse([recent containsObject: removed]);
+    [RecentLocations clearRecentLocations];
+    XCTAssertEqual([[RecentLocations recentLocations] count], 0u);
+    [defaults removeObjectForKey: DIXRecentLocationsDefaultsKey];
+}
+
+- (void) testAppsForItemAsyncCache
+{
+    [AppsForItem resetCacheForTesting];
+    NSString *path = [_fixtureRoot stringByAppendingPathComponent: @"sub/a.txt"];
+    NSURL *url = [NSURL fileURLWithPath: path];
+    NSDate *start = [NSDate date];
+    AppsForItem *apps = [AppsForItem appsForItemURL: url];
+    XCTAssertNotNil(apps);
+    NSURL *initialDefault = [apps defaultAppURL];
+    XCTAssertLessThan([[NSDate date] timeIntervalSinceDate: start], 0.5);
+    AppsForItem *appsAgain = [AppsForItem appsForItemURL: [NSURL fileURLWithPath: [_fixtureRoot stringByAppendingPathComponent: @"top.txt"]]];
+    XCTAssertEqual(apps, appsAgain);
+
+    if ( initialDefault == nil )
+    {
+        XCTestExpectation *expectation = [self expectationWithDescription: @"apps cache update"];
+        id token = [[NSNotificationCenter defaultCenter] addObserverForName: AppsForItemCacheDidUpdateNotification
+                                                                     object: nil
+                                                                      queue: nil
+                                                                 usingBlock: ^(NSNotification *note) { [expectation fulfill]; }];
+        [self waitForExpectationsWithTimeout: 5.0 handler: nil];
+        [[NSNotificationCenter defaultCenter] removeObserver: token];
+    }
+    NSURL *resolvedDefault = [apps defaultAppURL];
+    XCTAssertNotNil(resolvedDefault);
+    XCTAssertNotNil([apps additionalAppURLs]);
+    XCTAssertNotNil([AppsForItem appsForItemURL: url]);
+    [AppsForItem resetCacheForTesting];
 }
 
 @end

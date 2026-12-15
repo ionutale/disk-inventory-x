@@ -27,6 +27,7 @@
 - (IBAction) gotoHomepage: (id) sender;
 - (IBAction) scanPreset: (id) sender;
 - (IBAction) editScanExclusions: (id) sender;
+- (IBAction) clearRecentLocations: (id) sender;
 - (IBAction) closeDonationPanel: (id) sender;
 
 - (void) openDocumentWithContentsOfFile: (NSString*) fileName; //calls "openDocumentWithContentsOfFile: fileName display: [self shouldCreateUI]"

@@ -14,16 +14,18 @@
 
 #import <Cocoa/Cocoa.h>
 
+extern NSString * const AppsForItemCacheDidUpdateNotification;
 
 @interface AppsForItem : NSObject {
-	NSURL *_defaultAppURL;
-	NSMutableArray<NSURL*> *_additionalAppURLs;
+	NSString *_cacheKey;
 	NSURL *_itemURL; //file/folder for which to search for applications
 }
 
 + (id) appsForItemURL: (NSURL*) url;
 - (id) initWithItemURL: (NSURL*) url;
 
+// These are non-blocking: they return cached results, or start a background
+// LaunchServices lookup and return nil/empty on a cache miss.
 - (NSURL*) defaultAppURL; //may return nil
 - (NSArray<NSURL*>*) additionalAppURLs; //may return empty array (but never nil)
 
@@ -31,5 +33,7 @@
 
 - (void) openItemWithAppURL: (NSURL*) appDesc;
 + (void) openItemURL: (NSURL*) item withAppURL: (NSURL*) appDesc;
+
++ (void) resetCacheForTesting;
 
 @end

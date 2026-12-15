@@ -21,6 +21,7 @@
 #import "FileSystemDoc.h"
 #import "AppController.h"
 #import "ScanSettings.h"
+#import "RecentLocations.h"
 
 //global variable which enables/disables logging
 BOOL g_EnableLogging;
@@ -184,14 +185,67 @@ BOOL g_EnableLogging;
 	[[DrivesPanelController sharedController] showPanel];
     
     [ScanSettings installPresetsMenuInMainMenu: [NSApp mainMenu] target: self action: @selector(scanPreset:)];
+    [RecentLocations installMenuInMainMenu: [NSApp mainMenu] target: self openAction: @selector(scanPreset:) clearAction: @selector(clearRecentLocations:)];
+    [self installQuickActionMenuItemsInMainMenu: [NSApp mainMenu]];
     NSNotificationCenter *wsCenter = [[NSWorkspace sharedWorkspace] notificationCenter];
     for ( NSString *name in @[ NSWorkspaceDidMountNotification, NSWorkspaceDidUnmountNotification, NSWorkspaceDidRenameVolumeNotification ] )
         [wsCenter addObserver: self selector: @selector(volumesDidChange:) name: name object: nil];
+    [[NSNotificationCenter defaultCenter] addObserver: self selector: @selector(recentLocationsChanged:) name: DIXRecentLocationsChangedNotification object: nil];
 }
 
 - (void) volumesDidChange: (NSNotification *) notification
 {
     [ScanSettings installPresetsMenuInMainMenu: [NSApp mainMenu] target: self action: @selector(scanPreset:)];
+}
+
+- (void) recentLocationsChanged: (NSNotification *) notification
+{
+    [RecentLocations installMenuInMainMenu: [NSApp mainMenu] target: self openAction: @selector(scanPreset:) clearAction: @selector(clearRecentLocations:)];
+}
+
+- (void) installQuickActionMenuItemsInMainMenu: (NSMenu *) mainMenu
+{
+    NSMenu *editMenu = nil;
+    NSMenu *fileMenu = nil;
+    for ( NSMenuItem *item in [mainMenu itemArray] )
+    {
+        NSMenu *submenu = [item submenu];
+        for ( NSMenuItem *candidate in [submenu itemArray] )
+        {
+            if ( [candidate action] == @selector(copy:) )
+                editMenu = submenu;
+            if ( [candidate action] == @selector(openDocument:) )
+                fileMenu = submenu;
+        }
+    }
+    if ( editMenu != nil && [editMenu itemWithTitle: NSLocalizedString(@"Copy Path", @"")] == nil )
+    {
+        [editMenu addItem: [NSMenuItem separatorItem]];
+        NSMenuItem *copyPath = [[NSMenuItem alloc] initWithTitle: NSLocalizedString(@"Copy Path", @"") action: @selector(copyPath:) keyEquivalent: @""];
+        [copyPath setTarget: nil];
+        [editMenu addItem: copyPath];
+        [copyPath release];
+        NSMenuItem *copyInfo = [[NSMenuItem alloc] initWithTitle: NSLocalizedString(@"Copy File Info", @"") action: @selector(copyFileInfo:) keyEquivalent: @""];
+        [copyInfo setTarget: nil];
+        [editMenu addItem: copyInfo];
+        [copyInfo release];
+    }
+    if ( fileMenu != nil && [fileMenu itemWithTitle: NSLocalizedString(@"Quick Look", @"")] == nil )
+    {
+        NSMenuItem *quickLook = [[NSMenuItem alloc] initWithTitle: NSLocalizedString(@"Quick Look", @"") action: @selector(quickLookSelectedItem:) keyEquivalent: @""];
+        [quickLook setTarget: nil];
+        NSInteger insertIndex = [fileMenu numberOfItems];
+        NSMenuItem *recent = [fileMenu itemWithTitle: NSLocalizedString(@"Recent Locations", @"")];
+        if ( recent != nil )
+            insertIndex = [fileMenu indexOfItem: recent];
+        [fileMenu insertItem: quickLook atIndex: insertIndex];
+        [quickLook release];
+    }
+}
+
+- (IBAction) clearRecentLocations: (id) sender
+{
+    [RecentLocations clearRecentLocations];
 }
 
 - (IBAction) scanPreset: (id) sender

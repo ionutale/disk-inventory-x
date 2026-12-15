@@ -17,6 +17,7 @@
     LoadingPanelController *_trashProgressController;
     BOOL _trashOperationInProgress;
     NSArray *_pendingTrashItems;
+    NSArray *_quickLookItems;
     DirectoryDeleter *_activeTrashDeleter;
     NSTimer *_trashProgressTimer;
     int32_t _trashCancelRequested;

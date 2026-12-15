@@ -14,22 +14,78 @@
 
 #import "AppsForItem.h"
 #import "NSURL-Extensions.h"
+#import <dispatch/dispatch.h>
+
+NSString * const AppsForItemCacheDidUpdateNotification = @"AppsForItemCacheDidUpdate";
+
+static NSCache *gAppsInstanceCache = nil;
+static NSCache *gAppsResultCache = nil;
+static NSOperationQueue *gAppsLookupQueue = nil;
+static NSMutableSet *gAppsPendingKeys = nil;
 
 @interface AppsForItem(Private)
 
-+ (NSArray<NSURL*>*)applicationURLsForItemURL:(NSURL*)inItemURL;
-- (BOOL) checkAppURL: (NSURL*) appURL checkDefaultApp: (BOOL) checkDefApp;
++ (NSString *) cacheKeyForURL: (NSURL *) url;
++ (NSDictionary *) performLookupForURL: (NSURL *) url;
++ (void) scheduleLookupForURL: (NSURL *) url key: (NSString *) key;
++ (BOOL) appURLIsUsable: (NSURL *) appURL;
++ (NSArray<NSURL*>*) applicationURLsForItemURL: (NSURL*) inItemURL;
 
 @end
 
-
 @implementation AppsForItem
+
++ (void) initialize
+{
+    if ( self == [AppsForItem class] )
+    {
+        gAppsInstanceCache = [[NSCache alloc] init];
+        [gAppsInstanceCache setCountLimit: 256];
+        gAppsResultCache = [[NSCache alloc] init];
+        [gAppsResultCache setCountLimit: 256];
+        gAppsLookupQueue = [[NSOperationQueue alloc] init];
+        [gAppsLookupQueue setMaxConcurrentOperationCount: 2];
+        [gAppsLookupQueue setName: @"com.derlien.DiskInventoryX.apps-lookup"];
+        gAppsPendingKeys = [[NSMutableSet alloc] init];
+    }
+}
+
++ (void) resetCacheForTesting
+{
+    [gAppsInstanceCache removeAllObjects];
+    [gAppsResultCache removeAllObjects];
+    @synchronized( gAppsPendingKeys )
+    {
+        [gAppsPendingKeys removeAllObjects];
+    }
+}
+
++ (NSString *) cacheKeyForURL: (NSURL *) url
+{
+    if ( url == nil )
+        return nil;
+    NSString *uti = [url getStringValue: NSURLTypeIdentifierKey];
+    BOOL isDirectory = [url isDirectory];
+    if ( [uti length] == 0 )
+        uti = [[url pathExtension] lowercaseString];
+    if ( [uti length] == 0 )
+        uti = [url path];
+    return [NSString stringWithFormat: @"%@|%d", uti ?: @"", isDirectory ? 1 : 0];
+}
 
 + (id) appsForItemURL: (NSURL*) url
 {
-	AppsForItem *appsForFile = [[[self class] alloc] initWithItemURL: url];
-		
-	return [appsForFile autorelease];
+    NSString *key = [self cacheKeyForURL: url];
+    if ( key != nil )
+    {
+        AppsForItem *cached = [gAppsInstanceCache objectForKey: key];
+        if ( cached != nil )
+            return cached;
+    }
+    AppsForItem *appsForFile = [[[self alloc] initWithItemURL: url] autorelease];
+    if ( key != nil )
+        [gAppsInstanceCache setObject: appsForFile forKey: key];
+    return appsForFile;
 }
 
 - (id) initWithItemURL: (NSURL*) url
@@ -38,60 +94,50 @@
 	if ( self != nil )
 	{
 		_itemURL = [url retain];
+        _cacheKey = [[AppsForItem cacheKeyForURL: url] copy];
 	}
-	
 	return self;
 }
 
 - (void) dealloc
 {
+    [_cacheKey release];
 	[_itemURL release];
-	[_defaultAppURL release];
-	[_additionalAppURLs release];
-	
 	[super dealloc];
+}
+
+- (NSDictionary *) cachedResult
+{
+    if ( _cacheKey == nil )
+        return nil;
+    return [gAppsResultCache objectForKey: _cacheKey];
+}
+
+- (void) ensureLookupStarted
+{
+    NSDictionary *result = [self cachedResult];
+    if ( result == nil && _cacheKey != nil )
+        [AppsForItem scheduleLookupForURL: _itemURL key: _cacheKey];
 }
 
 - (NSURL*) defaultAppURL //may return nil
 {
-	if ( _defaultAppURL == nil )
-	{
-		_defaultAppURL = (id) [NSNull null]; //retain not necessary for NSNull
-		
-		LSRolesMask RoleMask = kLSRolesViewer | kLSRolesEditor;
-
-        NSURL *appURL = (NSURL*)LSCopyDefaultApplicationURLForURL( (CFURLRef)[self itemURL], RoleMask, nil );
-        
-		if ( [self checkAppURL: appURL checkDefaultApp: NO] )
-			_defaultAppURL = appURL;
-        else
-            [appURL release];
-	}
-	
-	return (_defaultAppURL == (id)[NSNull null]) ? nil : _defaultAppURL;
+    [self ensureLookupStarted];
+    NSDictionary *result = [self cachedResult];
+    if ( result == nil )
+        return nil;
+    id value = [result objectForKey: @"default"];
+    return (value == [NSNull null]) ? nil : value;
 }
 
 - (NSArray<NSURL*>*) additionalAppURLs //may return empty array (but never nil)
 {
-	if ( _additionalAppURLs == nil )
-	{
-		NSURL *itemURL = [self itemURL];
-		NSArray<NSURL*> *appURLs = [[self class] applicationURLsForItemURL: itemURL];
-		
-		_additionalAppURLs = [[NSMutableArray<NSURL*> alloc] initWithCapacity: [appURLs count]];
-		for ( NSURL *appURL in appURLs )
-		{
-			if ( [appURL isFileURL]
-                && [self checkAppURL: appURL checkDefaultApp: YES] )
-            {
-                [_additionalAppURLs addObject: appURL];
-			}
-		}
-		
-		[_additionalAppURLs sortOnAttribute: @selector(name) usingSelector: @selector(caseInsensitiveCompare:)];
-	}
-	
-	return _additionalAppURLs;
+    [self ensureLookupStarted];
+    NSDictionary *result = [self cachedResult];
+    if ( result == nil )
+        return @[];
+    NSArray *apps = [result objectForKey: @"additional"];
+    return apps != nil ? apps : @[];
 }
 
 - (NSURL*) itemURL
@@ -113,55 +159,112 @@
 
 @implementation AppsForItem(Private)
 
-- (BOOL) checkAppURL: (NSURL*) appURL checkDefaultApp: (BOOL) checkDefApp
++ (BOOL) appURLIsUsable: (NSURL *) appURL
 {
-	if ( appURL == nil )
-		return NO;
-	
-	if ( checkDefApp && [appURL isEqualToURL: [self defaultAppURL]] )
-		return NO;
-	
-	BOOL isDIX = [[appURL name] isEqualToString: @"Disk Inventory X.app"];
-	BOOL isFinder = [[appURL name] isEqualToString: @"Finder.app"];
-	
-	//filter out the Finder (for simple folders, the Finder is returned by "LSGetApplicationForItem" and "LSCopyApplicationURLsForURL")
-	//it would be better to identify the Finder by it's bundle identifier, but then we would have to load it's bundle (?)
-	return !isDIX
-			&& ( [appURL isFile]
-				 || [appURL isPackage] 
-				 || !isFinder );
+    if ( appURL == nil )
+        return NO;
+    NSString *name = [appURL getStringValue: NSURLNameKey];
+    if ( [name length] == 0 )
+        name = [[appURL path] lastPathComponent];
+    if ( [name isEqualToString: @"Disk Inventory X.app"] || [name isEqualToString: @"Finder.app"] )
+        return NO;
+    return [appURL isFile] || [appURL isPackage];
+}
+
++ (NSDictionary *) performLookupForURL: (NSURL *) url
+{
+    LSRolesMask roleMask = kLSRolesViewer | kLSRolesEditor;
+    NSURL *copiedDefaultURL = (NSURL *)LSCopyDefaultApplicationURLForURL( (CFURLRef)url, roleMask, NULL );
+    NSURL *defaultURL = nil;
+    if ( copiedDefaultURL != nil )
+    {
+        if ( [self appURLIsUsable: copiedDefaultURL] )
+            defaultURL = copiedDefaultURL;
+        else
+            [copiedDefaultURL release];
+    }
+
+    NSArray<NSURL *> *appURLs = [self applicationURLsForItemURL: url];
+    NSMutableArray<NSURL *> *additional = [NSMutableArray array];
+    for ( NSURL *appURL in appURLs )
+    {
+        if ( ![appURL isFileURL] )
+            continue;
+        if ( defaultURL != nil && [appURL isEqualToURL: defaultURL] )
+            continue;
+        if ( [self appURLIsUsable: appURL] )
+            [additional addObject: appURL];
+    }
+    [additional sortUsingComparator: ^NSComparisonResult(NSURL *a, NSURL *b) {
+        NSString *nameA = [a getStringValue: NSURLNameKey];
+        if ( [nameA length] == 0 )
+            nameA = [[a path] lastPathComponent];
+        NSString *nameB = [b getStringValue: NSURLNameKey];
+        if ( [nameB length] == 0 )
+            nameB = [[b path] lastPathComponent];
+        return [nameA caseInsensitiveCompare: nameB];
+    }];
+
+    NSDictionary *result = [NSDictionary dictionaryWithObjectsAndKeys:
+                            defaultURL != nil ? (id)defaultURL : (id)[NSNull null], @"default",
+                            additional, @"additional",
+                            nil];
+    [defaultURL release];
+    return result;
+}
+
++ (void) scheduleLookupForURL: (NSURL *) url key: (NSString *) key
+{
+    if ( url == nil || key == nil )
+        return;
+    @synchronized( gAppsPendingKeys )
+    {
+        if ( [gAppsPendingKeys containsObject: key] )
+            return;
+        [gAppsPendingKeys addObject: key];
+    }
+    NSURL *urlCopy = [url retain];
+    NSString *keyCopy = [key copy];
+    [gAppsLookupQueue addOperationWithBlock: ^{
+        @autoreleasepool
+        {
+            NSDictionary *result = [[self performLookupForURL: urlCopy] retain];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if ( result != nil )
+                    [gAppsResultCache setObject: result forKey: keyCopy];
+                @synchronized( gAppsPendingKeys )
+                {
+                    [gAppsPendingKeys removeObject: keyCopy];
+                }
+                [[NSNotificationCenter defaultCenter] postNotificationName: AppsForItemCacheDidUpdateNotification object: nil];
+                [result release];
+            });
+        }
+    }];
+    [urlCopy release];
+    [keyCopy release];
 }
 
 // get a list of apps that can open a document
 // NOTE: this searches network volumes!!
 + (NSArray<NSURL*>*) applicationURLsForItemURL:(NSURL*)inItemURL;
 {
-    CFArrayRef outURLs;
-    NSMutableArray* result=nil;
-	
-    outURLs = LSCopyApplicationURLsForURL( (CFURLRef) inItemURL, kLSRolesViewer | kLSRolesEditor );
-    if (outURLs)
+    CFArrayRef outURLs = LSCopyApplicationURLsForURL( (CFURLRef) inItemURL, kLSRolesViewer | kLSRolesEditor );
+    NSMutableArray *result = nil;
+    if ( outURLs )
     {
-        if ([(id)outURLs isKindOfClass:[NSArray class]])
+        if ( [(id)outURLs isKindOfClass: [NSArray class]] )
         {
-            result = [NSMutableArray arrayWithArray:(NSArray*)outURLs];
-            
-            // filter out .exe files
-            int i, cnt = [result count];
-            NSURL *url;
-            
-            for (i=(cnt-1);i>=0;i--)
+            result = [NSMutableArray arrayWithArray: (NSArray *)outURLs];
+            for ( int i = (int)[result count] - 1; i >= 0; i-- )
             {
-                url = [result objectAtIndex:i];
-                
-                if ([[[url path] pathExtension] caseInsensitiveCompare:@"exe"] == NSOrderedSame)
-                    [result removeObjectAtIndex:i];
-            }            
+                NSURL *url = [result objectAtIndex: i];
+                if ( [[[url path] pathExtension] caseInsensitiveCompare: @"exe"] == NSOrderedSame )
+                    [result removeObjectAtIndex: i];
+            }
         }
-        
         CFRelease(outURLs);
     }
-	
     return result;
 }
 

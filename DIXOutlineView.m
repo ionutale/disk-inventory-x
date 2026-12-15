@@ -17,6 +17,22 @@
 
 @implementation DIXOutlineView
 
+- (void) keyDown: (NSEvent *) event
+{
+    NSString *chars = [event charactersIgnoringModifiers];
+    if ( [chars isEqualToString: @" "] )
+    {
+        [NSApp sendAction: @selector(quickLookSelectedItem:) to: nil from: self];
+        return;
+    }
+    if ( [event keyCode] == 51 || [event keyCode] == 117 )
+    {
+        [NSApp sendAction: @selector(moveToTrash:) to: nil from: self];
+        return;
+    }
+    [super keyDown: event];
+}
+
 // return the selected item
 - (id) selectedItem
 {

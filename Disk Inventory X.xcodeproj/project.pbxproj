@@ -7,6 +7,9 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		CD100000000000000000000D /* AppsForItem.m in Sources */ = {isa = PBXBuildFile; fileRef = FC4C4FF50981520A004CCA22 /* AppsForItem.m */; };
+		CD100000000000000000000B /* RecentLocations.m in Sources */ = {isa = PBXBuildFile; fileRef = CC100000000000000000000C /* RecentLocations.m */; };
+		CD100000000000000000000C /* RecentLocations.m in Sources */ = {isa = PBXBuildFile; fileRef = CC100000000000000000000C /* RecentLocations.m */; };
 		CD1000000000000000000009 /* DirectoryDeleter.m in Sources */ = {isa = PBXBuildFile; fileRef = CC100000000000000000000A /* DirectoryDeleter.m */; };
 		CD100000000000000000000A /* DirectoryDeleter.m in Sources */ = {isa = PBXBuildFile; fileRef = CC100000000000000000000A /* DirectoryDeleter.m */; };
 		CD1000000000000000000007 /* FSItemChange.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000008 /* FSItemChange.m */; };
@@ -126,6 +129,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		CC100000000000000000000B /* RecentLocations.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = RecentLocations.h; sourceTree = "<group>"; };
+		CC100000000000000000000C /* RecentLocations.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = RecentLocations.m; sourceTree = "<group>"; };
 		CC1000000000000000000009 /* DirectoryDeleter.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = DirectoryDeleter.h; sourceTree = "<group>"; };
 		CC100000000000000000000A /* DirectoryDeleter.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DirectoryDeleter.m; sourceTree = "<group>"; };
 		CC1000000000000000000007 /* FSItemChange.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FSItemChange.h; sourceTree = "<group>"; };
@@ -377,6 +382,8 @@
 		2A37F4AAFDCFA73011CA2CEA /* Disk Inventory X */ = {
 			isa = PBXGroup;
 			children = (
+				CC100000000000000000000B /* RecentLocations.h */,
+				CC100000000000000000000C /* RecentLocations.m */,
 				CC1000000000000000000009 /* DirectoryDeleter.h */,
 				CC100000000000000000000A /* DirectoryDeleter.m */,
 				CC1000000000000000000007 /* FSItemChange.h */,
@@ -864,6 +871,8 @@
 				CD1000000000000000000006 /* ScanSettings.m in Sources */,
 				CD1000000000000000000008 /* FSItemChange.m in Sources */,
 				CD100000000000000000000A /* DirectoryDeleter.m in Sources */,
+				CD100000000000000000000C /* RecentLocations.m in Sources */,
+				CD100000000000000000000D /* AppsForItem.m in Sources */,
 );
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -919,6 +928,7 @@
 				CD1000000000000000000005 /* ScanSettings.m in Sources */,
 				CD1000000000000000000007 /* FSItemChange.m in Sources */,
 				CD1000000000000000000009 /* DirectoryDeleter.m in Sources */,
+				CD100000000000000000000B /* RecentLocations.m in Sources */,
 );
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1172,6 +1182,10 @@
 				MACOSX_DEPLOYMENT_TARGET = 12.0;
 				MARKETING_VERSION = 1.4.0;
 				ONLY_ACTIVE_ARCH = YES;
+				OTHER_LDFLAGS = (
+					"-framework",
+					Quartz,
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.derlien.DiskInventoryX;
 				PRODUCT_NAME = "Disk Inventory X";
 				PROVISIONING_PROFILE_SPECIFIER = "";
@@ -1204,6 +1218,10 @@
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 12.0;
 				MARKETING_VERSION = 1.4.0;
+				OTHER_LDFLAGS = (
+					"-framework",
+					Quartz,
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.derlien.DiskInventoryX;
 				PRODUCT_NAME = "Disk Inventory X";
 				SDKROOT = macosx;

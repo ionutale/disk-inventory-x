@@ -25,6 +25,7 @@
 #import <dispatch/dispatch.h>
 #import "DirectoryScanner.h"
 #import "DirectoryDeleter.h"
+#import <Quartz/Quartz.h>
 
 @interface DIXTrashOutcome : NSObject
 {
@@ -74,7 +75,7 @@
 }
 @end
 
-@interface MainWindowController ()
+@interface MainWindowController () <QLPreviewPanelDataSource, QLPreviewPanelDelegate>
 - (void) setupScanIssuesAccessory;
 - (void) updateScanIssuesUI;
 - (void) showScanIssues: (id) sender;
@@ -83,6 +84,8 @@
 - (void) revealInTrashURL: (NSURL *) url;
 - (void) finishBulkMoveToTrashWithOutcomes: (NSArray *) outcomes inView: (NSView *) view rect: (NSRect) cellRect;
 - (void) trashProgressTimerFired: (NSTimer *) timer;
+- (void) appsCacheDidUpdate: (NSNotification *) notification;
+- (NSArray *) selectedItemsForCopyActions;
 @end
 
 @interface MainWindowController(Private)
@@ -183,7 +186,34 @@
                                              selector: @selector(scanErrorsChanged:)
                                                  name: ScanErrorsChangedNotification
                                                object: nil];
+    [[NSNotificationCenter defaultCenter] addObserver: self
+                                             selector: @selector(appsCacheDidUpdate:)
+                                                 name: AppsForItemCacheDidUpdateNotification
+                                               object: nil];
+    FileSystemDoc *doc = [self document];
+    if ( doc != nil )
+        [doc addObserver: self forKeyPath: DocKeySelectedItem options: 0 context: NULL];
     [self updateScanIssuesUI];
+}
+
+- (void) observeValueForKeyPath: (NSString *) keyPath ofObject: (id) object change: (NSDictionary *) change context: (void *) context
+{
+    if ( object == [self document] && [keyPath isEqualToString: DocKeySelectedItem] )
+    {
+        FSItem *item = [(FileSystemDoc *)object selectedItem];
+        if ( item != nil && ![item isSpecialItem] )
+        {
+            AppsForItem *apps = [AppsForItem appsForItemURL: [item fileURL]];
+            [apps defaultAppURL];
+            [apps additionalAppURLs];
+        }
+    }
+}
+
+- (void) appsCacheDidUpdate: (NSNotification *) notification
+{
+    if ( _openWithSubMenu != nil )
+        [_openWithSubMenu update];
 }
 
 - (void) dealloc
@@ -192,6 +222,7 @@
     [_scanIssuesAccessoryController release];
     [_scanIssuesButton release];
     [_pendingTrashItems release];
+    [_quickLookItems release];
     [_trashProgressTimer invalidate];
     [_trashProgressTimer release];
     [_activeTrashDeleter release];
@@ -488,6 +519,88 @@
 	}
 }
 
+- (NSArray *) selectedItemsForCopyActions
+{
+    NSMutableArray *items = [NSMutableArray array];
+    if ( [[self window] firstResponder] == _filesOutlineView )
+    {
+        for ( FSItem *item in [_filesOutlineView selectedItems] )
+            if ( item != nil && ![item isSpecialItem] )
+                [items addObject: item];
+    }
+    if ( [items count] == 0 )
+    {
+        FSItem *item = [[self document] selectedItem];
+        if ( item != nil && ![item isSpecialItem] )
+            [items addObject: item];
+    }
+    return items;
+}
+
+- (IBAction) copyPath: (id) sender
+{
+    NSArray *items = [self selectedItemsForCopyActions];
+    if ( [items count] == 0 )
+        return;
+    NSMutableArray *paths = [NSMutableArray array];
+    for ( FSItem *item in items )
+        [paths addObject: [item path] ?: @""];
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    [pb clearContents];
+    [pb setString: [paths componentsJoinedByString: @"\n"] forType: NSStringPboardType];
+}
+
+- (IBAction) copyFileInfo: (id) sender
+{
+    NSArray *items = [self selectedItemsForCopyActions];
+    if ( [items count] == 0 )
+        return;
+    FSItem *item = [items objectAtIndex: 0];
+    FileSizeFormatter *formatter = [[[FileSizeFormatter alloc] init] autorelease];
+    NSString *size = [formatter stringForObjectValue: [NSNumber numberWithUnsignedLongLong: [item sizeValue]]] ?: @"";
+    NSString *info = [NSString stringWithFormat: @"%@\n%@\n%@\n%@",
+                      [item displayPath],
+                      [item displayName],
+                      [item kindName] ?: @"",
+                      size];
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    [pb clearContents];
+    [pb setString: info forType: NSStringPboardType];
+}
+
+- (IBAction) quickLookSelectedItem: (id) sender
+{
+    FileSystemDoc *doc = [self document];
+    FSItem *item = [doc selectedItem];
+    if ( item == nil || [item isSpecialItem] )
+        return;
+    QLPreviewPanel *panel = [QLPreviewPanel sharedPreviewPanel];
+    if ( [panel isVisible] )
+    {
+        [panel orderOut: nil];
+        return;
+    }
+    [_quickLookItems release];
+    _quickLookItems = [[NSArray arrayWithObject: item] retain];
+    [panel setDataSource: self];
+    [panel setDelegate: self];
+    [panel reloadData];
+    [panel makeKeyAndOrderFront: nil];
+}
+
+- (NSInteger) numberOfPreviewItemsInPreviewPanel: (QLPreviewPanel *) panel
+{
+    return (NSInteger)[_quickLookItems count];
+}
+
+- (id <QLPreviewItem>) previewPanel: (QLPreviewPanel *) panel previewItemAtIndex: (NSInteger) index
+{
+    if ( index < 0 || (NSUInteger)index >= [_quickLookItems count] )
+        return nil;
+    FSItem *item = [_quickLookItems objectAtIndex: index];
+    return [item fileURL];
+}
+
 - (IBAction) showPackageContents:(id)sender
 {
     FileSystemDoc *doc = [self document];
@@ -624,6 +737,15 @@
     {
         return selectedItem != nil;
     }
+    else if ( menuAction == @selector(quickLookSelectedItem:)
+              || menuAction == @selector(copyFileInfo:) )
+    {
+        return selectedItem != nil && ![selectedItem isSpecialItem];
+    }
+    else if ( menuAction == @selector(copyPath:) )
+    {
+        return [[self selectedItemsForCopyActions] count] > 0;
+    }
     else if ( menuAction == @selector(moveToTrash:) )
     {
 		//the trash folder and items residing in it can't be moved to trash
@@ -722,6 +844,11 @@
 	[[NSNotificationCenter defaultCenter] removeObserver: self
 	                                                name: ScanErrorsChangedNotification
 	                                              object: nil];
+	[[NSNotificationCenter defaultCenter] removeObserver: self
+	                                                name: AppsForItemCacheDidUpdateNotification
+	                                              object: nil];
+	if ( [self document] != nil )
+        @try { [[self document] removeObserver: self forKeyPath: DocKeySelectedItem]; } @catch (NSException *e) {}
 	if ( [[aNotification object] isMainWindow]
 		&& [[InfoPanelController sharedController] panelIsVisible] )
 	{

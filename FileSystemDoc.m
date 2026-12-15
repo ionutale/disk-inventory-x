@@ -25,6 +25,7 @@
 #import "NSFileManager-Extensions.h"
 #import "DirectoryScanner.h"
 #import "ScanSettings.h"
+#import "RecentLocations.h"
 #import <unistd.h>
 #import <dispatch/dispatch.h>
 
@@ -326,6 +327,8 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
     
     g_fileCount = (unsigned)result.files;
     g_folderCount = (unsigned)result.folders;
+    
+    [RecentLocations addLocation: folder];
     
     LOG(@"************** Loading complete *******************" );
     LOG(@"%u items created", g_fileCount + g_folderCount );
