@@ -56,11 +56,26 @@ build/DerivedData/Build/Products/Release/Disk Inventory X.app
 
 The workflow in `.github/workflows/build.yml`:
 
+- runs the model XCTest suite headlessly,
 - builds the universal Release app on every push and pull request,
 - verifies the architecture and code signature,
-- packages `DiskInventoryX-<version>.zip` with a SHA-256 checksum,
-- uploads the package as a workflow artifact, and
-- on tags matching `v*`, creates a GitHub Release and attaches the package.
+- packages `DiskInventoryX-<version>.zip` and `DiskInventoryX-<version>.dmg`
+  with `SHA256SUMS.txt`,
+- uploads the packages as a workflow artifact, and
+- on tags matching `v*`, creates a GitHub Release and attaches the packages.
+
+### Optional signing and notarization
+
+By default CI produces an ad-hoc signed app. If you configure all of these
+repository secrets, CI will also sign with a Developer ID, notarize and staple
+the app and DMG:
+
+- `MACOS_CERT_P12_BASE64` — base64-encoded Developer ID Application `.p12`
+- `MACOS_CERT_PASSWORD` — password for the `.p12`
+- `MACOS_SIGNING_IDENTITY` — e.g. `Developer ID Application: Your Name (TEAMID)`
+- `APPLE_ID` — Apple ID for notarization
+- `APPLE_TEAM_ID` — Apple Developer Team ID
+- `APPLE_APP_SPECIFIC_PASSWORD` — app-specific password for notarization
 
 To publish a release:
 

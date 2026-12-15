@@ -67,7 +67,51 @@ jobs:
           lipo -info "$APP/Contents/MacOS/Disk Inventory X"
           codesign --verify --deep --strict "$APP"
 
-      - name: Package release archive
+      - name: Optional Developer ID sign and notarize app
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          APP="build/DerivedData/Build/Products/Release/Disk Inventory X.app"
+          if [[ -z "${MACOS_CERT_P12_BASE64:-}" || -z "${MACOS_CERT_PASSWORD:-}" || -z "${MACOS_SIGNING_IDENTITY:-}" || -z "${APPLE_ID:-}" || -z "${APPLE_TEAM_ID:-}" || -z "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]]; then
+            echo "Signing/notarization secrets not configured; keeping ad-hoc signed build."
+            exit 0
+          fi
+
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          CERT="$RUNNER_TEMP/developer-id.p12"
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT"
+          security create-keychain -p "$MACOS_CERT_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$MACOS_CERT_PASSWORD" "$KEYCHAIN"
+          security import "$CERT" -P "$MACOS_CERT_PASSWORD" -A -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$MACOS_CERT_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm -f "$CERT"
+
+          FRAMEWORK="$APP/Contents/Frameworks/TreeMapView.framework"
+          codesign --force --timestamp --options runtime --sign "$MACOS_SIGNING_IDENTITY" "$FRAMEWORK/Versions/A"
+          codesign --force --timestamp --options runtime --sign "$MACOS_SIGNING_IDENTITY" "$FRAMEWORK"
+          codesign --force --timestamp --options runtime --entitlements "Disk Inventory X.entitlements" --sign "$MACOS_SIGNING_IDENTITY" "$APP"
+          codesign --verify --deep --strict "$APP"
+
+          NOTARIZE_ZIP="$RUNNER_TEMP/DiskInventoryX-notarize.zip"
+          ditto -c -k --keepParent "$APP" "$NOTARIZE_ZIP"
+          xcrun notarytool submit "$NOTARIZE_ZIP" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --wait
+          xcrun stapler staple "$APP"
+          rm -f "$NOTARIZE_ZIP"
+          security delete-keychain "$KEYCHAIN" || true
+
+      - name: Package release archives
         run: |
           set -euo pipefail
           APP="build/DerivedData/Build/Products/Release/Disk Inventory X.app"
@@ -79,8 +123,59 @@ jobs:
           mkdir -p dist
           ZIP="dist/DiskInventoryX-${VERSION}.zip"
           ditto -c -k --keepParent "$APP" "$ZIP"
-          shasum -a 256 "$ZIP" > "${ZIP}.sha256"
+
+          DMG_STAGE="$RUNNER_TEMP/dmg-stage"
+          rm -rf "$DMG_STAGE"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$APP" "$DMG_STAGE/"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          DMG="dist/DiskInventoryX-${VERSION}.dmg"
+          hdiutil create -volname "Disk Inventory X" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG"
+          rm -rf "$DMG_STAGE"
+
+          shasum -a 256 "$ZIP" "$DMG" > dist/SHA256SUMS.txt
           ls -lh dist
+
+      - name: Optional sign and notarize DMG
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MACOS_CERT_P12_BASE64:-}" || -z "${MACOS_CERT_PASSWORD:-}" || -z "${MACOS_SIGNING_IDENTITY:-}" || -z "${APPLE_ID:-}" || -z "${APPLE_TEAM_ID:-}" || -z "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]]; then
+            echo "Signing/notarization secrets not configured; skipping DMG notarization."
+            exit 0
+          fi
+
+          VERSION="1.4.0"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          DMG="dist/DiskInventoryX-${VERSION}.dmg"
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          CERT="$RUNNER_TEMP/developer-id.p12"
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT"
+          security create-keychain -p "$MACOS_CERT_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$MACOS_CERT_PASSWORD" "$KEYCHAIN"
+          security import "$CERT" -P "$MACOS_CERT_PASSWORD" -A -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$MACOS_CERT_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm -f "$CERT"
+
+          codesign --force --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$DMG"
+          xcrun notarytool submit "$DMG" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --wait
+          xcrun stapler staple "$DMG"
+          shasum -a 256 "$DMG" > "${DMG}.sha256"
+          security delete-keychain "$KEYCHAIN" || true
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
