@@ -1,0 +1,81 @@
+# Disk Inventory X
+
+A macOS disk usage visualizer using treemaps. Originally created by
+[Tjark Derlien](https://www.derlien.com/); this repository is a community
+build that modernizes the project and includes performance and usability
+fixes.
+
+## Highlights
+
+- **Much lower memory usage while scanning:** files and folders are stored in
+  a compact model instead of retaining an `NSURL` and its resource-value cache
+  for every item (roughly 5× less memory per scanned item).
+- **Non-blocking Move to Trash:** filesystem operations run on a background
+  queue with a progress sheet, so the app stays responsive during slow or
+  network-volume deletes.
+- **Self-contained build:** no external OmniFrameworks checkout required.
+  TreeMapView.framework is bundled in `Frameworks/`.
+- **Universal binary:** builds for Apple Silicon (`arm64`) and Intel (`x86_64`).
+- **Modern deployment target:** macOS 12.0 or later.
+
+## Download
+
+Pre-built release archives are available on the
+[Releases](../../releases) page.
+
+The app is ad-hoc signed (not notarized with an Apple Developer ID), so macOS
+may warn on first launch. Right-click the app and choose **Open**, or run:
+
+```sh
+xattr -cr "Disk Inventory X.app"
+```
+
+## Building
+
+Requirements: macOS 12+ and Xcode.
+
+```sh
+xcodebuild \
+  -project "Disk Inventory X.xcodeproj" \
+  -scheme "Disk Inventory X" \
+  -configuration Release \
+  -destination "generic/platform=macOS" \
+  -derivedDataPath build/DerivedData \
+  ARCHS="arm64 x86_64" \
+  ONLY_ACTIVE_ARCH=NO \
+  build
+```
+
+The app is produced at:
+
+```text
+build/DerivedData/Build/Products/Release/Disk Inventory X.app
+```
+
+## Continuous Integration and Releases
+
+The workflow in `.github/workflows/build.yml`:
+
+- builds the universal Release app on every push and pull request,
+- verifies the architecture and code signature,
+- packages `DiskInventoryX-<version>.zip` with a SHA-256 checksum,
+- uploads the package as a workflow artifact, and
+- on tags matching `v*`, creates a GitHub Release and attaches the package.
+
+To publish a release:
+
+```sh
+git tag -a v1.4.0 -m "Disk Inventory X 1.4.0"
+git push origin v1.4.0
+```
+
+## Credits and License
+
+- Original Disk Inventory X and TreeMapView by Tjark Derlien.
+- TreeMapView framework Apple Silicon/macOS updates from the
+  [treemapview-framework](https://github.com/KeitaIkeda/treemapview-framework)
+  project.
+- OmniFrameworks dependency removed using small local replacement categories
+  in `OmniReplacements.h` / `OmniReplacements.m`.
+
+Licensed under the GNU General Public License v3.0 or later. See `COPYING`.

@@ -1,0 +1,20 @@
+# Xcode build output
+build/
+DerivedData/
+dist/
+*.app
+
+# Xcode user-specific files
+*.xcuserstate
+xcuserdata/
+*.xcworkspace/xcuserdata/
+project.xcworkspace/xcuserdata/
+
+# macOS system files
+.DS_Store
+*.swp
+*~
+
+# Temporary files
+*.orig
+*.bak
