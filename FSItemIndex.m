@@ -53,11 +53,17 @@
 
 - (id) initWithKindStatistics: (NSDictionary*) kindStatistics;
 {
+    return [self initWithKindStatistics: kindStatistics itemProvider: nil];
+}
+
+- (id) initWithKindStatistics: (NSDictionary*) kindStatistics itemProvider: (id) itemProvider;
+{
 	self = [super init];
 	
 	_displayNameIndex = [[NSMutableDictionary alloc] init];
 	_displayFolderIndex = [[NSMutableDictionary alloc] init];
 	_kindStatistics = [kindStatistics retain];
+    _itemProvider = itemProvider;
 	
 /*	_indexedItems = [[NSMutableDictionary alloc] init];
 	
@@ -191,7 +197,14 @@
 		while ( (stat = [indexEnum nextObject]) != nil )
 		{
 			if ( [[stat kindName] rangeOfString: searchString options: NSCaseInsensitiveSearch].location != NSNotFound )
-				[items unionSet: [stat items]];
+            {
+                if ( [_itemProvider respondsToSelector: @selector(itemsForKind:)] )
+                {
+                    NSSet *kindItems = [_itemProvider itemsForKind: [stat kindName]];
+                    if ( kindItems != nil )
+                        [items unionSet: kindItems];
+                }
+            }
 		}
 	}
 

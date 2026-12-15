@@ -39,6 +39,8 @@
     DirectoryScanner *_activeScanner;
     NSArray *_scanErrors;
     NSArray *_scanSkippedPaths;
+    NSMutableDictionary *_lazyKindItems;
+    NSSet *_lazyAllKindItems;
 }
 
 - (BOOL) showPhysicalFileSize;
@@ -84,6 +86,8 @@
 - (FileKindStatistic*) kindStatisticForItem: (FSItem*) item;
 - (FileKindStatistic*) kindStatisticForKind: (NSString*) kindName;
 - (NSDictionary*) kindStatistics;
+- (NSSet *) itemsForKind: (NSString *) kindName;
+- (NSSet *) allItemsForKindStatistics;
 
 - (FileTypeColors*) fileTypeColors;
 

@@ -11,46 +11,41 @@
 - (id) initWithItem: (FSItem*) item
 {
     self = [super init];
-    
-    _kindName = [item kindName];
-	[_kindName retain];
-
-	_size = [item sizeValue];
-	
-	_items = [[NSMutableSet alloc] initWithObjects: item, nil];
-
+    if ( self != nil )
+    {
+        _kindName = [[item kindName] retain];
+        _size = [item sizeValue];
+        _fileCount = 1;
+    }
     return self;
 }
 
 - (void) dealloc
 {
     [_kindName release];
-	[_items release];
-	
-	[super dealloc];
+    [super dealloc];
 }
 
 - (void) addItem: (FSItem* )item
 {
-	NSParameterAssert( ![_items containsObject: item] );
-	
-	[_items addObject: item];
-	
-	_size += [item sizeValue];
+    _fileCount++;
+    _size += [item sizeValue];
 }
 
 - (void) removeItem: (FSItem* )item
 {
-	NSParameterAssert( [_items containsObject: item] );
-	
-	_size -= [item sizeValue];
-	
-	[_items removeObject: item];
+    unsigned long long itemSize = [item sizeValue];
+    if ( _fileCount > 0 )
+        _fileCount--;
+    if ( _size >= itemSize )
+        _size -= itemSize;
+    else
+        _size = 0;
 }
 
 - (NSString*) description
 {
-    return [[self kindName] stringByAppendingFormat: @" {%u files; %.1f kB}", [self fileCount], (float) [self size]/1024]; 
+    return [[self kindName] stringByAppendingFormat: @" {%lu files; %.1f kB}", (unsigned long)[self fileCount], (float) [self size]/1024]; 
 }
 
 - (NSString*) kindName
@@ -58,35 +53,14 @@
     return _kindName;
 }
 
-//# of files of this kind
 - (unsigned) fileCount
 {
-	return [_items count];
+	return (unsigned)_fileCount;
 }
 
-//sum of sizes of files of this kind
 - (unsigned long long) size
 {
 	return _size;
-}
-
-- (void) recalculateSize
-{
-	NSEnumerator *itemEnum = [self itemEnumerator];
-	FSItem *item = nil;
-	_size = 0;
-	while ( (item = [itemEnum nextObject]) != nil )
-		_size += [item sizeValue];
-}
-
-- (NSSet*) items
-{
-	return _items;
-}
-
-- (NSEnumerator*) itemEnumerator
-{
-	return [_items objectEnumerator];
 }
 
 //compare the size descendingly

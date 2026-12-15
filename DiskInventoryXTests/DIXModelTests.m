@@ -241,8 +241,14 @@ extern BOOL g_testCancelLoadingPanel;
     XCTAssertNotNil(stat);
     XCTAssertGreaterThanOrEqual([stat fileCount], 2u);
     XCTAssertGreaterThanOrEqual([stat size], [a sizeValue] + [top sizeValue]);
-    XCTAssertTrue([[stat items] containsObject: a]);
-    XCTAssertTrue([[stat items] containsObject: top]);
+    NSSet *kindItems = [doc itemsForKind: kind];
+    XCTAssertEqual(kindItems, [doc itemsForKind: kind]);
+    XCTAssertTrue([kindItems containsObject: a]);
+    XCTAssertTrue([kindItems containsObject: top]);
+    NSSet *allItems = [doc allItemsForKindStatistics];
+    XCTAssertEqual(allItems, [doc allItemsForKindStatistics]);
+    XCTAssertTrue([allItems containsObject: a]);
+    XCTAssertFalse([allItems containsObject: root]);
 }
 
 - (void) testDeleteModelUpdate
@@ -258,6 +264,7 @@ extern BOOL g_testCancelLoadingPanel;
     FileKindStatistic *stat = [doc kindStatisticForKind: kind];
     unsigned beforeCount = [stat fileCount];
     unsigned long long beforeSize = [stat size];
+    NSSet *kindItems = [doc itemsForKind: kind];
 
     [sub retain];
     NSURL *originalURL = [[sub fileURL] retain];
@@ -269,7 +276,9 @@ extern BOOL g_testCancelLoadingPanel;
     unsigned afterCount = [stat fileCount];
     XCTAssertLessThan(afterCount, beforeCount);
     XCTAssertLessThan([stat size], beforeSize);
-    XCTAssertFalse([[stat items] containsObject: a]);
+    NSSet *remainingItems = [doc itemsForKind: kind];
+    XCTAssertNotEqual(remainingItems, kindItems);
+    XCTAssertFalse([remainingItems containsObject: a]);
 
     [sub release];
     [originalURL release];
@@ -289,7 +298,7 @@ extern BOOL g_testCancelLoadingPanel;
     for ( unsigned i = 0; i < [sub childCount]; i++ )
         [items addObject: [sub childAtIndex: i]];
 
-    FSItemIndex *index = [[[FSItemIndex alloc] initWithKindStatistics: [doc kindStatistics]] autorelease];
+    FSItemIndex *index = [[[FSItemIndex alloc] initWithKindStatistics: [doc kindStatistics] itemProvider: doc] autorelease];
     [index addItemsFromArray: items];
 
     NSArray *nameResults = [index searchItems: @"a.txt" inIndex: FSItemIndexName];
@@ -298,6 +307,12 @@ extern BOOL g_testCancelLoadingPanel;
     XCTAssertTrue([pathResults containsObject: [self findRelativePath: @"sub/b.txt" inItem: root]]);
     NSArray *allResults = [index searchItems: @"txt" inIndex: FSItemIndexAll];
     XCTAssertFalse([allResults count] == 0);
+    NSString *kind = [[self findRelativePath: @"sub/a.txt" inItem: root] kindName];
+    if ( [kind length] > 0 )
+    {
+        NSArray *kindResults = [index searchItems: kind inIndex: FSItemIndexKind];
+        XCTAssertTrue([kindResults containsObject: [self findRelativePath: @"sub/a.txt" inItem: root]]);
+    }
 }
 
 - (void) testDirectoryScannerProgressAndResult
@@ -398,7 +413,7 @@ extern BOOL g_testCancelLoadingPanel;
 
     FileKindStatistic *textStat = [doc kindStatisticForKind: [newFile kindName]];
     XCTAssertNotNil(textStat);
-    XCTAssertTrue([[textStat items] containsObject: newFile]);
+    XCTAssertTrue([[doc itemsForKind: [newFile kindName]] containsObject: newFile]);
 
     [oldSubPath release];
 }

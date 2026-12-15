@@ -7,12 +7,13 @@
 
 @class FSItem;
 
-//holds information about the count and size of the files of one kind (e.g. MP3 files)
+// Holds eager counts/sizes for files of one kind. Item collections are
+// materialized on demand by FileSystemDoc so scans do not retain every item.
 @interface FileKindStatistic : NSObject
 {
     NSString *_kindName;
 	unsigned long long _size;
-	NSMutableSet *_items;
+    NSUInteger _fileCount;
 }
 
 - (id) initWithItem: (FSItem*) item;
@@ -25,10 +26,6 @@
 
 - (unsigned) fileCount;		//# of files of this kind
 - (unsigned long long) size; //sum of sizes of files of this kind
-- (void) recalculateSize;
-
-- (NSSet*) items;
-- (NSEnumerator*) itemEnumerator;
 
 - (NSComparisonResult) compareSizeDescendingly: (FileKindStatistic*) other;
 

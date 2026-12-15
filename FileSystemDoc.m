@@ -112,6 +112,8 @@ NSString *ScanErrorsChangedNotification = @"ScanErrorsChangedNotification";
     [_activeScanner release];
     [_scanErrors release];
     [_scanSkippedPaths release];
+    [_lazyKindItems release];
+    [_lazyAllKindItems release];
 	
     [super dealloc];
 }
@@ -888,6 +890,64 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
     return [[self kindStatistics] objectForKey: kindName];
 }
 
+- (NSSet *) collectKindItemsMatchingKindName: (NSString *) kindName
+{
+    NSMutableSet *items = [NSMutableSet set];
+    FSItem *root = [self zoomedItem];
+    if ( root == nil )
+        return items;
+    
+    NSMutableArray *stack = [NSMutableArray arrayWithObject: root];
+    while ( [stack count] > 0 )
+    {
+        FSItem *item = [stack lastObject];
+        [stack removeLastObject];
+        if ( [self itemIsNode: item] )
+        {
+            for ( unsigned i = 0; i < [item childCount]; i++ )
+                [stack addObject: [item childAtIndex: i]];
+        }
+        else
+        {
+            NSString *itemKind = [item kindName];
+            if ( itemKind != nil && (kindName == nil || [itemKind isEqualToString: kindName]) )
+                [items addObject: item];
+        }
+    }
+    return items;
+}
+
+- (void) invalidateLazyKindItems
+{
+    [_lazyKindItems removeAllObjects];
+    [_lazyAllKindItems release];
+    _lazyAllKindItems = nil;
+}
+
+- (NSSet *) itemsForKind: (NSString *) kindName
+{
+    if ( kindName == nil )
+        return [NSSet set];
+    if ( _lazyKindItems == nil )
+        _lazyKindItems = [[NSMutableDictionary alloc] init];
+    NSSet *items = [_lazyKindItems objectForKey: kindName];
+    if ( items == nil )
+    {
+        items = [self collectKindItemsMatchingKindName: kindName];
+        if ( items == nil )
+            items = [NSSet set];
+        [_lazyKindItems setObject: items forKey: kindName];
+    }
+    return items;
+}
+
+- (NSSet *) allItemsForKindStatistics
+{
+    if ( _lazyAllKindItems == nil )
+        _lazyAllKindItems = [[self collectKindItemsMatchingKindName: nil] retain];
+    return _lazyAllKindItems;
+}
+
 - (FileTypeColors*) fileTypeColors
 {
 	if ( _kindColors == nil )
@@ -904,6 +964,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 - (void) refreshFileKindStatistics
 {
 	[self willChangeValueForKey: @"kindStatistics"];
+	[self invalidateLazyKindItems];
 	
 	//collect sizes and file count of all file kinds 
 	[self addItemToFileKindStatistic: nil includingChilds: YES];
@@ -1026,6 +1087,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 
 - (void) addItemToFileKindStatistic: (FSItem*) item includingChilds: (BOOL) includingChilds
 {
+    [self invalidateLazyKindItems];
     //if we are called with nil as item, we rebuild the statistic
     if ( item == nil )
     {
@@ -1074,6 +1136,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 - (void) removeItemFromFileKindStatistic: (FSItem*) item includingChilds: (BOOL) includingChilds
 {
 	NSParameterAssert( item != nil );
+    [self invalidateLazyKindItems];
 	
     NSMutableArray *stack = [NSMutableArray arrayWithObject: item];
     while ( [stack count] > 0 )
@@ -1099,14 +1162,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 
 - (void) recalculateFileKindStatisticSizes
 {
-	[self willChangeValueForKey: @"kindStatistics"];
-	
-	NSEnumerator *statisticEnum = [[self kindStatistics] objectEnumerator];
-	FileKindStatistic *statistic = nil;
-	while ( (statistic = [statisticEnum nextObject]) != nil )
-		[statistic recalculateSize];
-	
-	[self didChangeValueForKey: @"kindStatistics"];
+    [self refreshFileKindStatistics];
 }
 
 - (void) removePackagesFromFileKindStatistic: (FSItem*) item

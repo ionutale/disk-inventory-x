@@ -96,23 +96,9 @@
 		return kindStatistic;
 	
 	if ( [kindStatistic isAllFileKindsItem] )
-	{
-		NSMutableSet *allFSItems = [NSMutableSet set];
-		
-		NSEnumerator *statEnum = [(NSArray*) [_kindsPopupController arrangedObjects] objectEnumerator];
-		FileKindStatistic *stat;
-		while ( (stat = [statEnum nextObject]) != nil )
-		{
-			if ( [stat isKindOfClass: [FileKindStatistic class]] )
-				[allFSItems unionSet: [stat items]];
-		}
-		
-		return allFSItems;
-	}
+		return [[self document] allItemsForKindStatistics];
 	else
-	{
-		return [kindStatistic items];
-	}
+		return [[self document] itemsForKind: [kindStatistic kindName]];
 }
 
 - (NSString*) searchString
@@ -230,7 +216,7 @@
 		NSDictionary *kindStatistics = [kindStatistic isAllFileKindsItem] ? [[self document] kindStatistics] :
 										[NSDictionary dictionaryWithObject: [[self document] kindStatisticForKind: [kindStatistic kindName]]
 																	forKey: [kindStatistic kindName]];
-		index = [[[FSItemIndex alloc] initWithKindStatistics: kindStatistics] autorelease];
+		index = [[[FSItemIndex alloc] initWithKindStatistics: kindStatistics itemProvider: [self document]] autorelease];
 		[_indexes setObject: index forKey: indexKey];
 		
 		BOOL startStopPogrInd = ([items count] > 5000) && ![self progressAnimationIsRunning];
