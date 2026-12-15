@@ -63,6 +63,8 @@
 				 object: [_outlineView window]];
 	
 	[_outlineView setAllowsMultipleSelection: YES];
+    [_outlineView setAccessibilityLabel: NSLocalizedString(@"Files and folders outline", @"")];
+    [_outlineView setAccessibilityHelp: NSLocalizedString(@"Lists files and folders in the scanned location. Expand folders to see their contents.", @"")];
 	
 	//formatter for the view-based size column
 	[_sizeFormatter release];
@@ -142,6 +144,10 @@
         [[cell textField] setTextColor: [fsItem isInaccessible] ? [NSColor systemOrangeColor] : [NSColor labelColor]];
         [[cell textField] setToolTip: [fsItem path]];
         [[cell imageView] setToolTip: [fsItem path]];
+        NSString *header = [[tableColumn headerCell] stringValue];
+        [[cell textField] setAccessibilityLabel: header];
+        [[cell textField] setAccessibilityHelp: [fsItem path]];
+        [[cell imageView] setAccessibilityLabel: header];
         return cell;
     }
 
@@ -152,6 +158,7 @@
         NSString *formatted = value != nil ? [_sizeFormatter stringForObjectValue: value] : nil;
         [[cell textField] setStringValue: formatted ?: @""];
         [[cell textField] setTextColor: [NSColor labelColor]];
+        [[cell textField] setAccessibilityLabel: [[tableColumn headerCell] stringValue]];
         return cell;
     }
 

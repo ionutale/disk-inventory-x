@@ -58,6 +58,9 @@
 	//we have to set the template menu propgrammatically so our "validateMenuItem:" method is called
 	//(this is a known bug - see http://www.cocoabuilder.com/archive/message/cocoa/2004/4/21/104991)
 	[[_searchField cell] setSearchMenuTemplate:[[_searchField cell] searchMenuTemplate]];
+    [_searchField setAccessibilityLabel: NSLocalizedString(@"Search selection list", @"")];
+    [_searchField setAccessibilityHelp: NSLocalizedString(@"Filter files by name, kind, or path.", @"")];
+    [_progressIndicator setAccessibilityLabel: NSLocalizedString(@"Searching files", @"")];
 }
 
 - (void) dealloc

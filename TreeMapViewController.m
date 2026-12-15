@@ -99,6 +99,11 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
                              object: _treeMapView];
     [self setupLegendView];
     [self rebuildLegend];
+    [_treeMapView setAccessibilityLabel: NSLocalizedString(@"Treemap", @"")];
+    [_treeMapView setAccessibilityHelp: NSLocalizedString(@"Shows folder and file sizes as rectangles. Use arrow keys to select items and press Return to zoom into folders.", @"")];
+    [_treeMapView setAccessibilityRole: NSAccessibilityGroupRole];
+    [_fileNameTextField setAccessibilityLabel: NSLocalizedString(@"Selected item", @"")];
+    [_fileSizeTextField setAccessibilityLabel: NSLocalizedString(@"Selected item size", @"")];
 	
 	//create "free space" and "other space" items
 	//(don't use [self rootItem] as we want the root, not the zoomed item)
@@ -460,6 +465,10 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
 - (void) onDocumentSelectionChanged
 {
 	FSItem *item = [[self document] selectedItem];
+    if ( item != nil )
+        [_treeMapView setAccessibilityValue: [NSString stringWithFormat: NSLocalizedString(@"Selected: %@", @""), [item displayPath] ?: [item displayName] ?: @""]];
+    else
+        [_treeMapView setAccessibilityValue: @""];
 	
 	if ( item == (FSItem*) [_treeMapView selectedItem] )
 		return;
@@ -487,6 +496,7 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
     [_legendBackdrop setWantsLayer: YES];
     [[_legendBackdrop layer] setCornerRadius: 6.0];
     [_legendBackdrop setAccessibilityLabel: NSLocalizedString(@"File kind color legend", @"")];
+    [_legendBackdrop setAccessibilityRole: NSAccessibilityGroupRole];
 
     _legendStackView = [[NSView alloc] initWithFrame: NSInsetRect([_legendBackdrop bounds], 6.0, 4.0)];
     [_legendBackdrop addSubview: _legendStackView];
@@ -527,7 +537,7 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
         NSMutableAttributedString *title = [[[NSMutableAttributedString alloc] initWithString: @"\u25A0 "
                                                                                    attributes: textAttributes] autorelease];
         [title addAttribute: NSForegroundColorAttributeName value: color range: NSMakeRange(0, 1)];
-        NSString *label = [NSString stringWithFormat: @" %@ (%lu)", kind, (unsigned long)[stat fileCount]];
+        NSString *label = [NSString stringWithFormat: @" %@", [NSString stringWithFormat: NSLocalizedString(@"%@ (%lu)", @""), kind, (unsigned long)[stat fileCount]]];
         [title appendAttributedString: [[[NSAttributedString alloc] initWithString: label
                                                                          attributes: textAttributes] autorelease]];
         maxWidth = MAX(maxWidth, ceil([title size].width) + 6.0);
@@ -541,6 +551,7 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
         [button setRepresentedObject: kind];
         [button setState: (_highlightedKind != nil && [_highlightedKind isEqualToString: kind]) ? NSOnState : NSOffState];
         [button setAccessibilityLabel: [NSString stringWithFormat: NSLocalizedString(@"Highlight %@ blocks", @""), kind]];
+        [button setAccessibilityHelp: NSLocalizedString(@"Activate to highlight blocks of this kind.", @"")];
         [_legendStackView addSubview: button];
         [buttons addObject: button];
         [button release];

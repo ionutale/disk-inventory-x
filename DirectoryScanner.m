@@ -318,7 +318,7 @@ static NSString *DIXStringFromFSRep(const char *rep)
     {
         ScanResult *result = [[[ScanResult alloc] init] autorelease];
         result.failed = YES;
-        result.failureReason = @"Unable to initialize root item";
+        result.failureReason = NSLocalizedString(@"Unable to initialize root item", @"");
         result.elapsed = [NSDate timeIntervalSinceReferenceDate] - startTime;
         return result;
     }
@@ -342,7 +342,7 @@ static NSString *DIXStringFromFSRep(const char *rep)
         free(pathCopy);
         ScanResult *result = [[[ScanResult alloc] init] autorelease];
         result.failed = YES;
-        result.failureReason = @"Unable to start directory traversal";
+        result.failureReason = NSLocalizedString(@"Unable to start directory traversal", @"");
         result.elapsed = [NSDate timeIntervalSinceReferenceDate] - startTime;
         return result;
     }
@@ -366,7 +366,7 @@ static NSString *DIXStringFromFSRep(const char *rep)
             if ( info == FTS_DNR || info == FTS_ERR || info == FTS_NS )
             {
                 [errors addObject: [ScanErrorEntry entryWithPath: rootPath
-                                                          reason: (info == FTS_DNR) ? @"Folder could not be read" : @"Folder could not be accessed"]];
+                                                          reason: (info == FTS_DNR) ? NSLocalizedString(@"Folder could not be read", @"") : NSLocalizedString(@"Folder could not be accessed", @"")]];
                 progress.errorCount = [errors count];
             }
             continue;
@@ -386,11 +386,11 @@ static NSString *DIXStringFromFSRep(const char *rep)
         {
             NSString *reason = nil;
             if ( info == FTS_DNR )
-                reason = @"Folder could not be read";
+                reason = NSLocalizedString(@"Folder could not be read", @"");
             else if ( info == FTS_NS )
-                reason = @"Item attributes could not be read";
+                reason = NSLocalizedString(@"Item attributes could not be read", @"");
             else
-                reason = @"Directory traversal error";
+                reason = NSLocalizedString(@"Directory traversal error", @"");
             if ( info == FTS_DNR )
             {
                 // FTS may report FTS_D first and then FTS_DNR for the same unreadable directory.

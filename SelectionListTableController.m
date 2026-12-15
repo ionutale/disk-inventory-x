@@ -63,6 +63,8 @@
 	[_tableView setDataSource: self];
 	[_tableView setDelegate: self];
     [_tableView setAllowsColumnSelection: NO];
+    [_tableView setAccessibilityLabel: NSLocalizedString(@"Selection list table", @"")];
+    [_tableView setAccessibilityHelp: NSLocalizedString(@"Lists all files of the selected kind.", @"")];
 	for ( NSTableColumn *column in [_tableView tableColumns] )
 	{
 		if ( [column infoForBinding: NSValueBinding] != nil )
@@ -102,6 +104,7 @@
 
 	id item = [items objectAtIndex: row];
 	NSString *columnID = [tableColumn identifier];
+	NSString *header = [[tableColumn headerCell] stringValue];
 	NSFont *font = [tableView font] ?: [NSFont systemFontOfSize: [NSFont systemFontSize]];
 
 	if ( [columnID isEqualToString: @"displayName"] )
@@ -112,6 +115,8 @@
 		BOOL inaccessible = [item respondsToSelector: @selector(isInaccessible)] && [item isInaccessible];
 		[[cell textField] setTextColor: inaccessible ? [NSColor systemOrangeColor] : [NSColor labelColor]];
 		[[cell textField] setToolTip: [item path]];
+        [[cell textField] setAccessibilityLabel: header];
+        [[cell imageView] setAccessibilityLabel: header];
 		return cell;
 	}
 
@@ -121,6 +126,7 @@
 		id value = [item valueForKey: @"size"];
 		NSString *formatted = value != nil ? [_sizeFormatter stringForObjectValue: value] : nil;
 		[[cell textField] setStringValue: formatted ?: @""];
+        [[cell textField] setAccessibilityLabel: header];
 		return cell;
 	}
 
@@ -131,6 +137,7 @@
 		if ( value == nil )
 			value = [item valueForKey: @"displayPath"];
 		[[cell textField] setStringValue: [value description] ?: @""];
+        [[cell textField] setAccessibilityLabel: header];
 		return cell;
 	}
 

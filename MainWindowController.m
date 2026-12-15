@@ -301,6 +301,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 - (void) windowDidLoad
 {
     [super windowDidLoad];
+    [[self window] setAutorecalculatesKeyViewLoop: YES];
     [self setupScanIssuesAccessory];
     [[NSNotificationCenter defaultCenter] addObserver: self
                                              selector: @selector(scanErrorsChanged:)
@@ -443,6 +444,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
     [_scanIssuesButton setTitle: title];
     [_scanIssuesButton setHidden: NO];
     [_scanIssuesButton setToolTip: NSLocalizedString(@"Show folders that could not be read or were skipped", @"")];
+    [_scanIssuesButton setAccessibilityHelp: NSLocalizedString(@"Show folders that could not be read or were skipped", @"")];
     [_scanIssuesButton setAccessibilityLabel: [NSString stringWithFormat: NSLocalizedString(@"%lu folders could not be read, %lu skipped", @""), (unsigned long)count, (unsigned long)skipped]];
     [_scanIssuesButton sizeToFit];
 }
@@ -471,7 +473,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
             [details appendFormat: NSLocalizedString(@"\n... and %lu more", @""), (unsigned long)([errors count] + [skipped count] - shown)];
             break;
         }
-        [details appendFormat: @"%@ — %@\n", [entry path], [entry reason]];
+        [details appendFormat: NSLocalizedString(@"%@ — %@\n", @""), [entry path], [entry reason]];
         shown++;
     }
     for ( NSString *path in skipped )
@@ -481,7 +483,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
             [details appendFormat: NSLocalizedString(@"\n... and %lu more", @""), (unsigned long)([errors count] + [skipped count] - shown)];
             break;
         }
-        [details appendFormat: @"%@ — %@\n", path, NSLocalizedString(@"Excluded by pattern", @"")];
+        [details appendFormat: NSLocalizedString(@"%@ — %@\n", @""), path, NSLocalizedString(@"Excluded by pattern", @"")];
         shown++;
     }
     alert.informativeText = details;
@@ -1379,9 +1381,9 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
             if ( [reason length] == 0 )
                 reason = NSLocalizedString(@"Unknown error", @"");
             if ( failure.partialDeletion )
-                [details appendFormat: @"%@ — %lu item(s) deleted before stopping (%@)\n", [failure.item displayName], failure.deletedCount, reason];
+                [details appendFormat: NSLocalizedString(@"%@ — %lu item(s) deleted before stopping (%@)\n", @""), [failure.item displayName], failure.deletedCount, reason];
             else
-                [details appendFormat: @"%@ — %@\n", [failure.item displayName], reason];
+                [details appendFormat: NSLocalizedString(@"%@ — %@\n", @""), [failure.item displayName], reason];
         }
         if ( [successfulItems count] > 0 )
             [details appendFormat: NSLocalizedString(@"%lu item(s) succeeded.", @""), (unsigned long)[successfulItems count]];

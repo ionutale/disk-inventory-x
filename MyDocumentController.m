@@ -259,7 +259,7 @@ BOOL g_EnableLogging;
     }
     if ( fileMenu != nil && [fileMenu itemWithTitle: NSLocalizedString(@"Quick Look", @"")] == nil )
     {
-        NSMenuItem *quickLook = [[NSMenuItem alloc] initWithTitle: NSLocalizedString(@"Quick Look", @"") action: @selector(quickLookSelectedItem:) keyEquivalent: @""];
+        NSMenuItem *quickLook = [[NSMenuItem alloc] initWithTitle: NSLocalizedString(@"Quick Look", @"") action: @selector(quickLookSelectedItem:) keyEquivalent: @"y"];
         [quickLook setTarget: nil];
         NSInteger insertIndex = [fileMenu numberOfItems];
         NSMenuItem *recent = [fileMenu itemWithTitle: NSLocalizedString(@"Recent Locations", @"")];

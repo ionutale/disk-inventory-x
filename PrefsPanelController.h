@@ -16,6 +16,9 @@
 #import <Cocoa/Cocoa.h>
 
 @interface PrefsPanelController : NSWindowController
+{
+    NSButton *_firstPreferenceButton;
+}
 
 + (PrefsPanelController*) sharedPreferenceController;
 + (void)registerItemName:(NSString *)itemName bundle:(NSBundle *)bundle description:(NSDictionary *)description;

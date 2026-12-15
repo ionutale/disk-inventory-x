@@ -69,6 +69,8 @@ static NSMutableArray *g_clientRecords = nil;
     [panel setReleasedWhenClosed: NO];
     [panel center];
     [panel setAccessibilityLabel: NSLocalizedString(@"Preferences", @"")];
+    [panel setAccessibilityHelp: NSLocalizedString(@"Changes take effect immediately for open windows.", @"")];
+    [panel setAutorecalculatesKeyViewLoop: YES];
     [self setWindow: panel];
     [panel release];
 
@@ -94,7 +96,11 @@ static NSMutableArray *g_clientRecords = nil;
         @[ NSLocalizedString(@"Enable logging", @""), EnableLogging ]
     ];
     for ( NSArray *item in items )
-        [self addCheckBoxForTitle: [item objectAtIndex: 0] key: [item objectAtIndex: 1] toStack: stack];
+    {
+        NSButton *button = [self addCheckBoxForTitle: [item objectAtIndex: 0] key: [item objectAtIndex: 1] toStack: stack];
+        if ( _firstPreferenceButton == nil )
+            _firstPreferenceButton = button;
+    }
 
     NSButton *exclusionsButton = [[NSButton alloc] initWithFrame: NSMakeRect(0, 0, 200, 28)];
     [exclusionsButton setTitle: NSLocalizedString(@"Edit Scan Exclusions...", @"")];
@@ -114,6 +120,7 @@ static NSMutableArray *g_clientRecords = nil;
     [stack addView: restoreButton inGravity: NSStackViewGravityTop];
     [restoreButton release];
     [stack release];
+    [panel recalculateKeyViewLoop];
 }
 
 - (NSButton *) addCheckBoxForTitle: (NSString *) title key: (NSString *) key toStack: (NSStackView *) stack
@@ -123,6 +130,7 @@ static NSMutableArray *g_clientRecords = nil;
     [button setTitle: title];
     [button setFont: [NSFont systemFontOfSize: 12.0]];
     [button setAccessibilityLabel: title];
+    [button setAccessibilityHelp: NSLocalizedString(@"Changes take effect immediately for open windows.", @"")];
     NSUserDefaultsController *controller = [NSUserDefaultsController sharedUserDefaultsController];
     [button bind: NSValueBinding
         toObject: controller
@@ -139,6 +147,8 @@ static NSMutableArray *g_clientRecords = nil;
         [self buildPreferencesWindow];
     [self showWindow: nil];
     [[self window] makeKeyAndOrderFront: nil];
+    if ( _firstPreferenceButton != nil )
+        [[self window] makeFirstResponder: _firstPreferenceButton];
 }
 
 - (void) showPreferencesPanel: (id) sender
@@ -175,6 +185,8 @@ static NSMutableArray *g_clientRecords = nil;
     NSTextView *textView = [[NSTextView alloc] initWithFrame: NSMakeRect(0, 0, 380, 150)];
     [textView setFont: [NSFont systemFontOfSize: 12.0]];
     [textView setString: [[ScanSettings excludedPatterns] componentsJoinedByString: @"\n"]];
+    [textView setAccessibilityLabel: NSLocalizedString(@"Scan Exclusions", @"")];
+    [textView setAccessibilityHelp: NSLocalizedString(@"One pattern per line. Use absolute paths, tilde paths, names, or wildcards such as *.log.", @"")];
     [scrollView setDocumentView: textView];
     [alert setAccessoryView: scrollView];
     [scrollView release];

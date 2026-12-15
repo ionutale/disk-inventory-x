@@ -24,6 +24,7 @@ typedef TMVItem* TMVCellId;
     TMVItem *_touchedRenderer;
     NSBitmapImageRep *_cachedContent;
 	id _zoomer;
+    NSMutableArray *_accessibilityElements;
 }
 
 - (void) invalidateCanvasCache; //just delete the cached view content

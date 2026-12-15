@@ -14,7 +14,9 @@ fixes.
   queue with a progress sheet, so the app stays responsive during slow or
   network-volume deletes.
 - **Self-contained build:** no external OmniFrameworks checkout required.
-  TreeMapView.framework is bundled in `Frameworks/`.
+  TreeMapView is vendored as GPL-3.0 source in
+  `Frameworks/TreeMapViewSource/` and built reproducibly into
+  `Frameworks/TreeMapView.framework` (universal `arm64` + `x86_64`).
 - **Universal binary:** builds for Apple Silicon (`arm64`) and Intel (`x86_64`).
 - **Modern deployment target:** macOS 12.0 or later.
 
@@ -33,6 +35,14 @@ xattr -cr "Disk Inventory X.app"
 ## Building
 
 Requirements: macOS 12+ and Xcode.
+
+To rebuild the vendored TreeMapView framework from source:
+
+```sh
+./Frameworks/TreeMapViewSource/build.sh
+```
+
+Then build the app:
 
 ```sh
 xcodebuild \
@@ -56,6 +66,7 @@ build/DerivedData/Build/Products/Release/Disk Inventory X.app
 
 The workflow in `.github/workflows/build.yml`:
 
+- rebuilds TreeMapView.framework from the vendored source,
 - runs the model XCTest suite headlessly,
 - builds the universal Release app on every push and pull request,
 - verifies the architecture and code signature,

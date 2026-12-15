@@ -27,6 +27,7 @@ NSString *TMVTouchedItem = @"TreeMapViewTouchedItem"; //key for touched item in 
 - (void) performZoom: (ZoomInfo*) zoomInfo;
 - (void) drawLabelsForItem: (TMVItem*) item inDirtyRect: (NSRect) dirtyRect;
 - (NSString *) labelTitleForItem: (id) item;
+- (void) collectAccessibleLeavesForItem: (TMVItem*) item into: (NSMutableArray*) leaves;
 
 @end
 
@@ -39,6 +40,43 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
         return 0.5;
     return 0.2126 * [rgb redComponent] + 0.7152 * [rgb greenComponent] + 0.0722 * [rgb blueComponent];
 }
+
+@interface TMVAccessibilityElement : NSAccessibilityElement
+{
+    TreeMapView *_treeMapView;
+    TMVItem *_renderer;
+}
+- (id) initWithTreeMapView: (TreeMapView*) view renderer: (TMVItem*) renderer;
+@end
+
+@implementation TMVAccessibilityElement
+
+- (id) initWithTreeMapView: (TreeMapView*) view renderer: (TMVItem*) renderer
+{
+    self = [super init];
+    if ( self != nil )
+    {
+        _treeMapView = view;
+        _renderer = [renderer retain];
+    }
+    return self;
+}
+
+- (void) dealloc
+{
+    [_renderer release];
+    [super dealloc];
+}
+
+- (BOOL) accessibilityPerformPress
+{
+    if ( _treeMapView == nil || _renderer == nil )
+        return NO;
+    [_treeMapView selectItemByCellId: _renderer];
+    return YES;
+}
+
+@end
 
 //================ implementation TreeMapView ======================================================
 
@@ -100,6 +138,7 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
         [nc removeObserver: delegate name:nil object:self];
 
     [_rootItemRenderer release];
+    [_accessibilityElements release];
     [self deallocContentCache]; 
 
     [super dealloc];
@@ -233,6 +272,50 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
     [super viewDidChangeEffectiveAppearance];
     [self deallocContentCache];
     [self setNeedsDisplay: YES];
+}
+
+- (BOOL) isAccessibilityElement
+{
+    return YES;
+}
+
+- (NSString *) accessibilityRole
+{
+    return NSAccessibilityGroupRole;
+}
+
+- (NSArray *) accessibilityChildren
+{
+    if ( _accessibilityElements == nil )
+        _accessibilityElements = [[NSMutableArray alloc] init];
+    [_accessibilityElements removeAllObjects];
+    if ( _rootItemRenderer == nil || [self window] == nil )
+        return _accessibilityElements;
+
+    NSMutableArray *leaves = [NSMutableArray array];
+    [self collectAccessibleLeavesForItem: _rootItemRenderer into: leaves];
+    for ( TMVItem *leaf in leaves )
+    {
+        NSString *label = [self labelTitleForItem: [leaf item]];
+        if ( [label length] == 0 )
+            continue;
+        NSRect viewRect = [self convertRectFromBackingRespectingFlipped: [leaf rect]];
+        NSRect windowRect = [self convertRect: viewRect toView: nil];
+        NSRect screenRect = [[self window] convertRectToScreen: windowRect];
+        TMVAccessibilityElement *element = [[TMVAccessibilityElement alloc] initWithTreeMapView: self renderer: leaf];
+        [element setAccessibilityRole: NSAccessibilityButtonRole];
+        [element setAccessibilityLabel: label];
+        NSString *help = nil;
+        if ( delegate != nil && [delegate respondsToSelector: @selector(treeMapView:getToolTipByItem:)] )
+            help = [delegate treeMapView: self getToolTipByItem: [leaf item]];
+        if ( [help length] > 0 )
+            [element setAccessibilityHelp: help];
+        [element setAccessibilityParent: self];
+        [element setAccessibilityFrame: screenRect];
+        [_accessibilityElements addObject: element];
+        [element release];
+    }
+    return _accessibilityElements;
 }
 
 // To opt-in for the OS X 10.7 focus ring drawing model, a view simply overrides the -drawFocusRingMask method
@@ -830,6 +913,28 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
     [title drawWithRect: textRect
                 options: NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine
              attributes: attributes];
+}
+
+
+- (void) collectAccessibleLeavesForItem: (TMVItem*) item into: (NSMutableArray*) leaves
+{
+    if ( item == nil || [leaves count] >= 200 )
+        return;
+    if ( ![item isLeaf] )
+    {
+        NSEnumerator *childEnum = [item childEnumerator];
+        TMVItem *child;
+        while ( ( child = [childEnum nextObject] ) != nil )
+        {
+            [self collectAccessibleLeavesForItem: child into: leaves];
+            if ( [leaves count] >= 200 )
+                break;
+        }
+        return;
+    }
+    NSRect rect = [self convertRectFromBackingRespectingFlipped: [item rect]];
+    if ( NSWidth( rect ) >= 4.0 && NSHeight( rect ) >= 4.0 )
+        [leaves addObject: item];
 }
 
 @end

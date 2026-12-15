@@ -70,6 +70,8 @@
 	_sizeFormatter = [[FileSizeFormatter alloc] init];
 	[_tableView setDataSource: self];
 	[_tableView setDelegate: self];
+    [_tableView setAccessibilityLabel: NSLocalizedString(@"File kinds statistics table", @"")];
+    [_tableView setAccessibilityHelp: NSLocalizedString(@"Shows the size and file count for each file kind.", @"")];
 	for ( NSTableColumn *column in [_tableView tableColumns] )
 	{
 		if ( [column infoForBinding: NSValueBinding] != nil )
@@ -136,10 +138,12 @@
 	NSString *columnID = [tableColumn identifier];
 	NSFont *font = [tableView font] ?: [NSFont systemFontOfSize: [NSFont systemFontSize]];
 
+	NSString *header = [[tableColumn headerCell] stringValue];
 	if ( [columnID isEqualToString: @"color"] )
 	{
 		NSTableCellView *cell = DIXDequeueImageCellView( tableView, columnID );
 		[[cell imageView] setImage: [self colorImageForRow: (int)row column: tableColumn]];
+        [[cell imageView] setAccessibilityLabel: header];
 		return cell;
 	}
 
@@ -147,6 +151,7 @@
 	{
 		NSTableCellView *cell = DIXDequeueTextCellView( tableView, columnID, NSTextAlignmentLeft, font );
 		[[cell textField] setStringValue: [kindStatistic kindName] ?: @""];
+        [[cell textField] setAccessibilityLabel: header];
 		return cell;
 	}
 
@@ -156,6 +161,7 @@
 		id value = [kindStatistic valueForKey: @"size"];
 		NSString *formatted = value != nil ? [_sizeFormatter stringForObjectValue: value] : nil;
 		[[cell textField] setStringValue: formatted ?: @""];
+        [[cell textField] setAccessibilityLabel: header];
 		return cell;
 	}
 
@@ -163,6 +169,7 @@
 	{
 		NSTableCellView *cell = DIXDequeueTextCellView( tableView, columnID, NSTextAlignmentRight, font );
 		[[cell textField] setStringValue: [NSString stringWithFormat: @"%lu", (unsigned long)[kindStatistic fileCount]]];
+        [[cell textField] setAccessibilityLabel: header];
 		return cell;
 	}
 

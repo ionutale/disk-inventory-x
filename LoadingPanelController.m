@@ -16,6 +16,9 @@
 #import "LoadingPanelController.h"
 #import "Timing.h"
 
+@interface LoadingPanelController (Accessibility)
+- (void) configureAccessibility;
+@end
 
 @implementation LoadingPanelController
 
@@ -27,6 +30,7 @@
 	if ( ![NSBundle loadNibNamed: @"LoadingPanel" owner: self] )
 		NSAssert( NO, @"couldn't load LoadingPanel.nib" );
 	
+    [self configureAccessibility];
 	[_loadingProgressIndicator setUsesThreadedAnimation: NO];
     [_loadingProgressIndicator startAnimation: self];
 	
@@ -56,6 +60,7 @@
 		  contextInfo: NULL];
 	
 	[_loadingPanel setWorksWhenModal: YES];
+    [self configureAccessibility];
 	
 	[_loadingProgressIndicator setUsesThreadedAnimation: NO];
     [_loadingProgressIndicator startAnimation: self];
@@ -215,6 +220,18 @@
 	
 	[_loadingCancelButton setEnabled: NO];
 }
+
+- (void) configureAccessibility
+{
+    [_loadingPanel setAccessibilityLabel: NSLocalizedString(@"Scanning folder", @"")];
+    [_loadingTextField setAccessibilityLabel: NSLocalizedString(@"Scan progress", @"")];
+    [_loadingProgressIndicator setAccessibilityLabel: NSLocalizedString(@"Scan progress indicator", @"")];
+    [_loadingCancelButton setAccessibilityLabel: NSLocalizedString(@"Cancel scan", @"")];
+    [_loadingCancelButton setAccessibilityHelp: NSLocalizedString(@"Stop scanning and keep the items found so far.", @"")];
+    [_loadingCancelButton setKeyEquivalent: @"\e"];
+    [_loadingCancelButton setToolTip: NSLocalizedString(@"Stop scanning and keep the items found so far.", @"")];
+}
+
 
 @end
 

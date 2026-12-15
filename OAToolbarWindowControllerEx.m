@@ -177,6 +177,8 @@ static NSMutableDictionary *g_toolbatStateImages = nil;
         if ( [itemInfo objectForKey:@"label"] != nil )
             [itemInfo setObject: [itemInfo objectForKey:@"label"] forKey: @"paletteLabel"];
     }
+    if ( [itemInfo objectForKey:@"toolTip"] == nil && [itemInfo objectForKey:@"label"] != nil )
+        [itemInfo setObject: [itemInfo objectForKey:@"label"] forKey: @"toolTip"];
     
     return itemInfo;
 }

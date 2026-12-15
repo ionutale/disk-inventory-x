@@ -26,8 +26,7 @@ static NSError *DIXPOSIXError(int err)
         err = EIO;
     return [NSError errorWithDomain: NSPOSIXErrorDomain
                                code: err
-                           userInfo: [NSDictionary dictionaryWithObject: [NSString stringWithUTF8String: strerror(err)]
-                                                                 forKey: NSLocalizedDescriptionKey]];
+                           userInfo: nil];
 }
 
 @implementation DirectoryDeleter

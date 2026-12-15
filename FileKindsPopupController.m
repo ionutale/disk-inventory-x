@@ -47,6 +47,7 @@
 
 - (void) awakeFromNib
 {
+    [_kindsPopUpButton setAccessibilityLabel: NSLocalizedString(@"Show all files of kind", @"")];
 	NSNotificationCenter *notificationCenter = [NSNotificationCenter defaultCenter];
 	
     [notificationCenter addObserver: self
