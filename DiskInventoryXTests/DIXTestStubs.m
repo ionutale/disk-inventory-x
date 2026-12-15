@@ -5,6 +5,7 @@
 #import "LoadingPanelController.h"
 
 BOOL g_EnableLogging = NO;
+BOOL g_testCancelLoadingPanel = NO;
 
 // Minimal non-UI stand-ins for classes referenced by the model layer but not needed by tests.
 
@@ -23,13 +24,14 @@ BOOL g_EnableLogging = NO;
 - (void) close {}
 - (void) closeNoModalEnd {}
 - (void) enableCancelButton: (BOOL) enable {}
-- (BOOL) cancelPressed { return NO; }
+- (BOOL) cancelPressed { return g_testCancelLoadingPanel; }
 - (void) startAnimation {}
 - (void) stopAnimation {}
 - (void) setMessageText: (NSString *) msg {}
 - (void) setMessageTextImmediately: (NSString *) msg {}
 - (void) hideCancelButton {}
 - (void) runEventLoop {}
+- (void) processEvents {}
 - (IBAction) cancel: (id) sender {}
 @end
 

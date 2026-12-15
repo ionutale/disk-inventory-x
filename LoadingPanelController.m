@@ -156,6 +156,20 @@
     [_loadingCancelButton setEnabled: NO];
 }
 
+- (void) processEvents
+{
+    NSApplication *app = [NSApplication sharedApplication];
+    if ( _loadingPanelModalSession != 0 )
+    {
+        [app runModalSession: _loadingPanelModalSession];
+    }
+    else
+    {
+        [[NSRunLoop currentRunLoop] runMode: NSDefaultRunLoopMode
+                                 beforeDate: [NSDate dateWithTimeIntervalSinceNow: 0.01]];
+    }
+}
+
 - (void) runEventLoop
 {
 	//we only let the UI update itself every 0.2 second, otherwise running

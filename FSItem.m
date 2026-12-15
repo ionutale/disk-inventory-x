@@ -1000,6 +1000,20 @@ enum
 
 - (void) setParent: (FSItem*) parent
 {
+    // A standalone root item stores its full path in _name. If it is being
+    // inserted below a parent (e.g. after refreshing a subfolder), convert
+    // that to the item's own name so path/name calculations remain correct.
+    if ( parent != nil && _parent == nil && _name != nil && [_name isAbsolutePath] )
+    {
+        NSString *newName = [[_name lastPathComponent] copy];
+        [_name release];
+        _name = newName;
+        [_displayName release];
+        _displayName = nil;
+        [_fileURL release];
+        _fileURL = nil;
+    }
+    
 	_parent = parent; //weak reference (parents owns us)
 	
 	_delegate = nil; //we use our parent's delegate

@@ -44,6 +44,7 @@
 - (void) setMessageTextImmediately: (NSString*) msg;
 - (void) hideCancelButton;
 - (void) runEventLoop;
+- (void) processEvents;
 
 - (IBAction) cancel:(id)sender;
 

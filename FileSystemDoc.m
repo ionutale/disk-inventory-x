@@ -23,111 +23,11 @@
 #import "InfoPanelController.h"
 #import "FSItem-Utilities.h"
 #import "NSFileManager-Extensions.h"
+#import "DirectoryScanner.h"
+#import <unistd.h>
+#import <dispatch/dispatch.h>
 
 NSString *CollectFileKindStatisticsCanceledException = @"CollectFileKindStatisticsCanceledException";
-
-//============ implementation FileKindStatistic ==========================================================
-
-@implementation FileKindStatistic
-
-- (id) initWithItem: (FSItem*) item
-{
-    self = [super init];
-    
-    _kindName = [item kindName];
-	[_kindName retain];
-
-	_size = [item sizeValue];
-	
-	_items = [[NSMutableSet alloc] initWithObjects: item, nil];
-
-    return self;
-}
-
-- (void) dealloc
-{
-    [_kindName release];
-	[_items release];
-	
-	[super dealloc];
-}
-
-- (void) addItem: (FSItem* )item
-{
-	NSParameterAssert( ![_items containsObject: item] );
-	
-	[_items addObject: item];
-	
-	_size += [item sizeValue];
-}
-
-- (void) removeItem: (FSItem* )item
-{
-	NSParameterAssert( [_items containsObject: item] );
-	
-	_size -= [item sizeValue];
-	
-	[_items removeObject: item];
-}
-
-- (NSString*) description
-{
-    return [[self kindName] stringByAppendingFormat: @" {%u files; %.1f kB}", [self fileCount], (float) [self size]/1024]; 
-}
-
-- (NSString*) kindName
-{
-    return _kindName;
-}
-
-//# of files of this kind
-- (unsigned) fileCount
-{
-	return [_items count];
-}
-
-//sum of sizes of files of this kind
-- (unsigned long long) size
-{
-	return _size;
-}
-
-- (void) recalculateSize
-{
-	NSEnumerator *itemEnum = [self itemEnumerator];
-	FSItem *item = nil;
-	_size = 0;
-	while ( (item = [itemEnum nextObject]) != nil )
-		_size += [item sizeValue];
-}
-
-- (NSSet*) items
-{
-	return _items;
-}
-
-- (NSEnumerator*) itemEnumerator
-{
-	return [_items objectEnumerator];
-}
-
-//compare the size descendingly
-- (NSComparisonResult) compareSizeDescendingly: (FileKindStatistic*) other
-{
-	UInt64 mySize = [self size];
-	UInt64 otherSize = [other size];
-	
-	//we want the sorting to be descending
-	if ( mySize < otherSize )
-		return NSOrderedDescending;
-	if ( mySize > otherSize )
-		return NSOrderedAscending;
-	
-	//if both object have the same size, order by their names
-	return [[self kindName] compare: [other kindName] options: NSNumericSearch];
-}
-
-@end
 
 //============ interface FileSystemDoc(Private) ==========================================================
 
@@ -150,6 +50,8 @@ NSString *CollectFileKindStatisticsCanceledException = @"CollectFileKindStatisti
 
 - (void) postViewOptionChangedNotificationForOption: (NSString*) optionName;
 - (void) postNotificationName: (NSString*) name oldItem: (FSItem*) old newItem:  (FSItem*) new;
+
+- (ScanResult *) runScanOfURL: (NSURL *) rootURL progressWindow: (NSWindow *) window;
 
 @end
 
@@ -206,8 +108,15 @@ NSString *OldItem = @"OldItem";
 	[_directoryStack release];
 
 	[_kindColors release];
+    [_activeScanner release];
+    [_scanErrors release];
 	
     [super dealloc];
+}
+
+- (NSArray *) scanErrors
+{
+    return _scanErrors;
 }
 
 - (void) makeWindowControllers
@@ -232,89 +141,162 @@ NSString *OldItem = @"OldItem";
     // Add any code here that needs to be executed once the windowController has loaded the document's window.
 }
 
+static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
+{
+    if ( [path length] <= maxLength )
+        return path;
+    NSUInteger keep = (maxLength - 3) / 2;
+    return [NSString stringWithFormat: @"%@...%@",
+            [path substringToIndex: keep],
+            [path substringFromIndex: [path length] - keep]];
+}
+
+- (ScanResult *) runScanOfURL: (NSURL *) rootURL progressWindow: (NSWindow *) window
+{
+    NSAssert( _progressController == nil, @"progress panel wasn't destroyed after last use" );
+    if ( window != nil )
+        _progressController = [[LoadingPanelController alloc] initAsSheetForWindow: window];
+    else
+        _progressController = [[LoadingPanelController alloc] init];
+    [_progressController setMessageTextImmediately: NSLocalizedString(@"Preparing scan...", @"")];
+    
+    DirectoryScanner *scanner = [[DirectoryScanner alloc] initWithRootURL: rootURL
+                                                          usePhysicalSize: [self showPhysicalFileSize]
+                                                       showPackageContents: [self showPackageContents]];
+    [_activeScanner release];
+    _activeScanner = [scanner retain];
+    if ( [_progressController cancelPressed] )
+        [scanner requestCancel];
+    
+    NSCondition *condition = [[NSCondition alloc] init];
+    __block ScanResult *scanResult = nil;
+    __block BOOL finished = NO;
+    
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        @autoreleasepool
+        {
+            ScanResult *result = [[scanner scanWithProgressHandler: nil] retain];
+            [condition lock];
+            scanResult = result;
+            finished = YES;
+            [condition broadcast];
+            [condition unlock];
+        }
+    });
+    
+    FileSizeFormatter *sizeFormatter = [[FileSizeFormatter alloc] init];
+    NSString *rootPath = [rootURL path];
+    
+    for ( ;; )
+    {
+        [condition lock];
+        BOOL done = finished;
+        [condition unlock];
+        if ( done )
+            break;
+        
+        if ( [_progressController cancelPressed] )
+            [scanner requestCancel];
+        
+        ScanProgress *progress = [scanner latestProgress];
+        if ( progress != nil )
+        {
+            NSString *phase = nil;
+            switch ( progress.phase )
+            {
+                case ScanPhasePreparing: phase = NSLocalizedString(@"Preparing", @""); break;
+                case ScanPhaseEnumerating: phase = NSLocalizedString(@"Scanning", @""); break;
+                case ScanPhaseClassifying: phase = NSLocalizedString(@"Classifying files", @""); break;
+                case ScanPhaseFinished: phase = NSLocalizedString(@"Finishing", @""); break;
+                case ScanPhaseCancelled: phase = NSLocalizedString(@"Cancelling", @""); break;
+            }
+            unsigned long long totalSeconds = (unsigned long long)MAX(0, progress.elapsed);
+            NSString *sizeText = [sizeFormatter stringForObjectValue: [NSNumber numberWithUnsignedLongLong: progress.bytes]];
+            NSString *message = [NSString stringWithFormat:
+                                 @"%@: %@\n%llu files, %llu folders, %@ - %02llu:%02llu",
+                                 phase,
+                                 DIXShortenPath(progress.currentPath ?: rootPath, 90),
+                                 progress.files,
+                                 progress.folders,
+                                 sizeText ?: @"0 B",
+                                 totalSeconds / 60,
+                                 totalSeconds % 60];
+            [_progressController setMessageTextImmediately: message];
+        }
+        
+        [_progressController processEvents];
+        usleep(50000);
+    }
+    [sizeFormatter release];
+    
+    [_progressController close];
+    [_progressController release];
+    _progressController = nil;
+    
+    [condition lock];
+    ScanResult *finalResult = [[scanResult retain] autorelease];
+    scanResult = nil;
+    [condition unlock];
+    [condition release];
+    
+    [_activeScanner release];
+    _activeScanner = nil;
+    [scanner release];
+    
+    return finalResult;
+}
+
 - (BOOL) readFromFile: (NSString *) folder ofType: (NSString *) docType
 {
     [self checkForProtectedFolders:folder];
     
-    //now the real work: loading the folder contents
-    @try
+    NSURL *rootURL = [NSURL fileURLWithPath: folder];
+    if ( ![rootURL stillExists] )
     {
-        g_fileCount = g_folderCount = 0;
-        
-		_progressController = [[LoadingPanelController alloc] init];
-		[_progressController startAnimation];	
-		
-		uint64_t startTime = getTime();
-		
-        _rootItem = [[FSItem alloc] initWithPath: folder];
-		if ( ![[_rootItem fileURL] stillExists] )
-		{
-			[_rootItem release];
-			_rootItem = nil;
-			[_progressController release];
-			_progressController = nil;
-			LOG( @"readFromFile: path '%@' doesn't exits", folder );
-			return NO;
-		}
-		
-		[_rootItem setDelegate: self];
-		
-        [_rootItem loadChildren];
-        
- 		uint64_t doneLoadingTime = getTime();
-		LOG (@"loading time:  %.2f seconds", subtractTime(doneLoadingTime, startTime));
-		
-        LOG(@"************** Loading complete *******************" );
-        LOG(@"%u items created", g_fileCount + g_folderCount );
-        LOG(@"%u files", g_fileCount );
-        LOG(@"%u folders", g_folderCount );
-        
-		//ok, now we've got an FSItem for every file and directory in the given folder
-		//[_progressController setMessageText: NSLocalizedString( @"Classifying Files", @"")];
-				
-		//collect sizes and file count of all file kinds 
-		[self refreshFileKindStatistics];
-		
-		uint64_t doneFileKindStatsTime = getTime();
-		LOG (@"file kind statistics time:  %.2f seconds", subtractTime(doneFileKindStatsTime, doneLoadingTime));
-		
-		//the modal session must be ended in the same NS_DURING section (if no exception occured)
-		[_progressController release];
-		_progressController = nil;
-    }
-    @catch(NSException *localException)
-    {
-        LOG( @"exception '%@' occured during directory traversal: %@", [localException name], [localException reason] );
-		
-		// according to the docu, we should not end a modal session explicitly in the case of an exception
-        // but this seems to be no longer true at least on Mac OS 10.13 (even not when using NS_DURING, NS_HANDLER, ..)
-		//[_progressController closeNoModalEnd];
-		[_progressController release];
-		_progressController = nil;
-		
-		[_rootItem release];
-		_rootItem = nil;
-
-		if ( [[localException name] isEqualToString: FSItemLoadingCanceledException]
-			 || [[localException name] isEqualToString: CollectFileKindStatisticsCanceledException] )
-		{
-			//loading canceled by user
-		}
-		else
-		{
-			//error
-			NSRunInformationalAlertPanel( NSLocalizedString( @"The folder's content could not be loaded.", @""), @"%@", nil, nil, nil, [localException reason]);
-		}
-		
+        LOG( @"readFromFile: path '%@' doesn't exits", folder );
         return NO;
     }
-    @finally
+    
+    uint64_t startTime = getTime();
+    ScanResult *result = [self runScanOfURL: rootURL progressWindow: nil];
+    LOG (@"loading time:  %.2f seconds", subtractTime(getTime(), startTime));
+    
+    if ( result == nil || result.cancelled )
     {
-        [_directoryStack release];
-        _directoryStack = nil;
+        LOG( @"scan cancelled" );
+        return NO;
     }
-        
-   return YES;
+    
+    if ( result.failed && result.rootItem == nil )
+    {
+        NSRunInformationalAlertPanel( NSLocalizedString( @"The folder's content could not be loaded.", @""),
+                                      @"%@", nil, nil, nil,
+                                      result.failureReason ?: @"");
+        return NO;
+    }
+    
+    [_rootItem release];
+    _rootItem = [result.rootItem retain];
+    [_rootItem setDelegate: self];
+    
+    [_scanErrors release];
+    _scanErrors = [result.errors copy];
+    
+    [self willChangeValueForKey: @"kindStatistics"];
+    [_fileKindStatistics release];
+    _fileKindStatistics = [result.kindStatistics retain];
+    [self didChangeValueForKey: @"kindStatistics"];
+    [self reserveColorsForLargestKinds];
+    
+    g_fileCount = (unsigned)result.files;
+    g_folderCount = (unsigned)result.folders;
+    
+    LOG(@"************** Loading complete *******************" );
+    LOG(@"%u items created", g_fileCount + g_folderCount );
+    LOG(@"%u files", g_fileCount );
+    LOG(@"%u folders", g_folderCount );
+    
+    return YES;
 }
 
 - (IBAction) cancelScanningFolder:(id)sender
@@ -567,13 +549,10 @@ NSString *OldItem = @"OldItem";
 	if ( item == nil )
 		item = [self zoomedItem];
 	
-	//remember selection
+	//remember selection path without clearing the current selection until refresh succeeds
 	NSString *selectedItemPath = nil;
-	if ( [self selectedItem] != nil ) 
-	{
-		selectedItemPath = [[self selectedItem] path];
-		[self setSelectedItem: nil];
-	}
+	if ( [self selectedItem] != nil )
+		selectedItemPath = [[[self selectedItem] path] copy];
 	
 	//refresh item or one of it's ancestors (whichever is still valid)
 	BOOL zoomedItemIsInvalid = NO;
@@ -585,79 +564,74 @@ NSString *OldItem = @"OldItem";
 		item = [item parent];
 	}
 	
+	NSWindow *window = nil;
+	if ( [[self windowControllers] count] > 0 )
+		window = [[[self windowControllers] objectAtIndex: 0] window];
+	
 	if ( item == nil )
 	{
 		//the folder/volume which we are showing doesn't exist anymore!
+		[self setSelectedItem: nil];
         NSString *msg = [NSString stringWithFormat: @"\"%@\" does not exist any more.", [[self rootItem] displayPath]];
         NSString *subMsg = NSLocalizedString( @"The folder will remain visible in Disk Inventory X, but the files cannot be accessed (e.g. shown in the Finder).",@"");
         
         NSBeginInformationalAlertSheet( msg,
                                        NSLocalizedString(@"OK",@""),
                                        nil, nil,
-                                       [[[self windowControllers] objectAtIndex: 0] window],
+                                       window,
                                        nil, NULL, NULL, nil,
                                        @"%@",
                                        subMsg );
-
+		[selectedItemPath release];
 		return;
 	}
-	
-	FSItem *refreshedItem = nil;
-	
-	NS_DURING
-		//we only show a progress indicator if the item to refresh has "many" childs
-		//(of course this could have changed since the loading, but what criteria should
-		//we use instead?)
-		NSAssert( _progressController == nil, @"progress panel wasn't destroyed after last use" );
-		unsigned progressPanelLimit = ![[item fileURL] isLocalVolume] ? 200 : 500;
-		if ( [item deepFileCountIncludingPackages: YES] > progressPanelLimit )
-		{
-			//NSWindow *window = [[[self windowControllers] objectAtIndex: 0] window];
-			_progressController = [[LoadingPanelController alloc] init];
-			[_progressController startAnimation];
-		}
-		
-		refreshedItem = [[[FSItem alloc] initWithPath: [item path]] autorelease];
-		[refreshedItem setDelegate: self];
-		if ( [refreshedItem isFolder] )
-			 [refreshedItem loadChildren];
-		
-		[_progressController release];
-		_progressController = nil;
-	NS_HANDLER
-		[_progressController closeNoModalEnd];
-		[_progressController release];
-		_progressController = nil;
-		
-		if ( [[localException name] isEqualToString: FSItemLoadingCanceledException]
-			 || [[localException name] isEqualToString: CollectFileKindStatisticsCanceledException] )
-		{
-			//refreshing canceled by user
-		}
-		else
-		{
-			//error
-            NSBeginInformationalAlertSheet( NSLocalizedString( @"The folder's content could not be loaded.", @""),
-                                           NSLocalizedString(@"OK",@""),
-                                           nil, nil,
-                                           [[[self windowControllers] objectAtIndex: 0] window],
-                                           nil, NULL, NULL, nil,
-                                           @"%@",
-                                           [localException reason] );
-
-		}
-		NS_VOIDRETURN;
-	NS_ENDHANDLER
 	
 	//keep item valid till we are done
 	[[item retain] autorelease];
 	
+	uint64_t startTime = getTime();
+	ScanResult *result = [self runScanOfURL: [NSURL fileURLWithPath: [item path]] progressWindow: window];
+	LOG (@"refresh time:  %.2f seconds", subtractTime(getTime(), startTime));
+	
+	if ( result == nil || result.cancelled )
+	{
+		[selectedItemPath release];
+		return;
+	}
+	
+	if ( result.failed && result.rootItem == nil )
+	{
+		[selectedItemPath release];
+		NSBeginInformationalAlertSheet( NSLocalizedString( @"The folder's content could not be loaded.", @""),
+                                       NSLocalizedString(@"OK",@""),
+                                       nil, nil,
+                                       window,
+                                       nil, NULL, NULL, nil,
+                                       @"%@",
+                                       result.failureReason ?: @"" );
+		return;
+	}
+	
+	FSItem *refreshedItem = [result.rootItem retain];
+	[refreshedItem setDelegate: self];
+	
+	//invalidate selection before replacing the item tree
+	if ( [self selectedItem] != nil )
+		[self setSelectedItem: nil];
+	
 	if ( _rootItem == item )
 	{
 		[_rootItem release];
-		_rootItem = [refreshedItem retain];
-		//rebuild file kind statistics
-		[self refreshFileKindStatistics];
+		_rootItem = refreshedItem;
+		
+		[_scanErrors release];
+		_scanErrors = [result.errors copy];
+		
+		[self willChangeValueForKey: @"kindStatistics"];
+		[_fileKindStatistics release];
+		_fileKindStatistics = [result.kindStatistics retain];
+		[self didChangeValueForKey: @"kindStatistics"];
+		[self reserveColorsForLargestKinds];
 	}
 	else
 	{
@@ -683,7 +657,7 @@ NSString *OldItem = @"OldItem";
 		//zoom to an ancestor of "item" which is in the zoom stack
 		while ( [_zoomStack indexOfObjectIdenticalTo: newZoomItem] == NSNotFound && newZoomItem != nil )
 			newZoomItem = [newZoomItem parent];
-
+		
 		//will posts a notification about the change
 		[self zoomOutToItem: newZoomItem];
 	}
@@ -695,7 +669,7 @@ NSString *OldItem = @"OldItem";
 		//notify observers of the change
 		[[NSNotificationCenter defaultCenter] postNotificationName: FSItemsChangedNotification object: self];
 	}
-
+	
 	//set selection
 	if ( selectedItemPath != nil )
 	{
@@ -707,6 +681,8 @@ NSString *OldItem = @"OldItem";
 		if ( newSelection != nil && newSelection != zoomedItem )
 			[self setSelectedItem: newSelection];
 	}
+	[selectedItemPath release];
+	[refreshedItem release];
 }
 
 - (FSItem*) zoomedItem

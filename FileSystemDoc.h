@@ -20,33 +20,9 @@
 #import "Preferences.h"
 #import "LoadingPanelController.h"
 #import "FileTypeColors.h"
+#import "FileKindStatistic.h"
 
-//holds information about the count and size of the files of one kind (e.g. MP3 files)
-@interface FileKindStatistic : NSObject
-{
-    NSString *_kindName;
-	unsigned long long _size;
-	NSMutableSet *_items;
-}
-
-- (id) initWithItem: (FSItem*) item;
-
-- (void) addItem: (FSItem* )item;
-- (void) removeItem: (FSItem* )item;
-
-- (NSString*) kindName;
-- (NSString*) description;
-
-- (unsigned) fileCount;		//# of files of this kind
-- (unsigned long long) size; //sum of sizes of files of this kind
-- (void) recalculateSize;
-
-- (NSSet*) items;
-- (NSEnumerator*) itemEnumerator;
-
-- (NSComparisonResult) compareSizeDescendingly: (FileKindStatistic*) other;
-
-@end
+@class DirectoryScanner;
 
 @interface FileSystemDoc : NSDocument
 {
@@ -60,6 +36,8 @@
 	//these variables are used during the initial directory scan
 	LoadingPanelController *_progressController;
 	NSMutableArray *_directoryStack;
+    DirectoryScanner *_activeScanner;
+    NSArray *_scanErrors;
 }
 
 - (BOOL) showPhysicalFileSize;
@@ -109,6 +87,8 @@
 - (FileTypeColors*) fileTypeColors;
 
 - (void) refreshFileKindStatistics;
+
+- (NSArray *) scanErrors;
 
 @end
 

@@ -7,6 +7,10 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		CD1000000000000000000001 /* FileKindStatistic.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000002 /* FileKindStatistic.m */; };
+		CD1000000000000000000002 /* DirectoryScanner.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000004 /* DirectoryScanner.m */; };
+		CD1000000000000000000003 /* FileKindStatistic.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000002 /* FileKindStatistic.m */; };
+		CD1000000000000000000004 /* DirectoryScanner.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000004 /* DirectoryScanner.m */; };
 		BB2000000000000000000001 /* DIXModelTests.m in Sources */ = {isa = PBXBuildFile; fileRef = AA1000000000000000000001 /* DIXModelTests.m */; };
 		BB2000000000000000000002 /* DIXTestStubs.m in Sources */ = {isa = PBXBuildFile; fileRef = AA1000000000000000000003 /* DIXTestStubs.m */; };
 		BB2000000000000000000003 /* FSItem.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB2FE097FA42B009EA2B6 /* FSItem.m */; };
@@ -116,6 +120,10 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		CC1000000000000000000001 /* FileKindStatistic.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FileKindStatistic.h; sourceTree = "<group>"; };
+		CC1000000000000000000002 /* FileKindStatistic.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FileKindStatistic.m; sourceTree = "<group>"; };
+		CC1000000000000000000003 /* DirectoryScanner.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = DirectoryScanner.h; sourceTree = "<group>"; };
+		CC1000000000000000000004 /* DirectoryScanner.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DirectoryScanner.m; sourceTree = "<group>"; };
 		AA1000000000000000000001 /* DIXModelTests.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DiskInventoryXTests/DIXModelTests.m; sourceTree = SOURCE_ROOT; };
 		AA1000000000000000000003 /* DIXTestStubs.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DiskInventoryXTests/DIXTestStubs.m; sourceTree = SOURCE_ROOT; };
 		AA1000000000000000000002 /* DiskInventoryXTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = DiskInventoryXTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -357,6 +365,10 @@
 		2A37F4AAFDCFA73011CA2CEA /* Disk Inventory X */ = {
 			isa = PBXGroup;
 			children = (
+				CC1000000000000000000001 /* FileKindStatistic.h */,
+				CC1000000000000000000002 /* FileKindStatistic.m */,
+				CC1000000000000000000003 /* DirectoryScanner.h */,
+				CC1000000000000000000004 /* DirectoryScanner.m */,
 				AA7000000000000000000001 /* DiskInventoryXTests */,
 				FCB5709822CD2DE60014B794 /* BuildRelease.sh */,
 				FC2DB78221AF4E1100F24C1E /* Disk Inventory X.entitlements */,
@@ -829,7 +841,9 @@
 				BB200000000000000000000A /* OmniReplacements.m in Sources */,
 				BB200000000000000000000B /* NSFileManager-Extensions.m in Sources */,
 				BB200000000000000000000C /* Timing.c in Sources */,
-			);
+							CD1000000000000000000003 /* FileKindStatistic.m in Sources */,
+				CD1000000000000000000004 /* DirectoryScanner.m in Sources */,
+);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		8D15AC300486D014006FF6A4 /* Sources */ = {
@@ -879,7 +893,9 @@
 				FC7F77D71067C9500090E839 /* NTTitledInfoPair.m in Sources */,
 				FC7F77D81067C9500090E839 /* NTTitledInfoView.m in Sources */,
 				FC33B45A230C846F00133632 /* NSURL-Extensions.m in Sources */,
-			);
+							CD1000000000000000000001 /* FileKindStatistic.m in Sources */,
+				CD1000000000000000000002 /* DirectoryScanner.m in Sources */,
+);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
