@@ -573,6 +573,82 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 		[self setSelectedItem: parent];
 }
 
+- (void) itemsMovedToTrash: (NSArray *) items resultingURLs: (NSArray *) newFileURLs
+{
+    if ( [items count] == 0 )
+        return;
+    FSItem *selected = [self selectedItem];
+    BOOL selectedRemoved = (selected != nil && [items indexOfObjectIdenticalTo: selected] != NSNotFound);
+    if ( selectedRemoved )
+        [self setSelectedItem: nil];
+    
+    [self willChangeValueForKey: @"kindStatistics"];
+    [self invalidateLazyKindItems];
+    NSMutableArray *changes = [NSMutableArray array];
+    FSItem *newSelection = nil;
+    for ( NSUInteger i = 0; i < [items count]; i++ )
+    {
+        FSItem *item = [items objectAtIndex: i];
+        if ( item == nil || item == [self zoomedItem] || [item isSpecialItem] )
+            continue;
+        NSURL *newFileInTrash = nil;
+        if ( i < [newFileURLs count] )
+        {
+            id value = [newFileURLs objectAtIndex: i];
+            if ( value != [NSNull null] )
+                newFileInTrash = value;
+        }
+        FSItem *parent = [item parent];
+        if ( parent == nil )
+            continue;
+        [[item retain] autorelease];
+        NSUInteger oldIndex = [parent indexOfChild: item];
+        [parent removeChild: item updateParent: YES];
+        
+        FSItem *trashItem = nil;
+        if ( newFileInTrash != nil )
+        {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSURL *originalURL = [item fileURL];
+            NSURL *trashURL = [fm URLForDirectory: NSTrashDirectory
+                                          inDomain: NSUserDomainMask
+                                 appropriateForURL: originalURL
+                                              create: NO
+                                               error: nil];
+            if ( trashURL != nil )
+                trashItem = [[self rootItem] findItemByAbsolutePath: [trashURL path] allowAncestors: NO];
+        }
+        
+        if ( trashItem != nil && newFileInTrash != nil && trashItem != item && ![trashItem isDescendantOf: item] )
+        {
+            [item setFileURL: newFileInTrash];
+            [trashItem insertChild: item updateParent: YES];
+            NSUInteger newIndex = [trashItem indexOfChild: item];
+            [changes addObject: [FSItemChange moveChangeForItem: item
+                                                    fromParent: parent
+                                                         index: oldIndex
+                                                      toParent: trashItem
+                                                      newIndex: newIndex]];
+        }
+        else
+        {
+            [self removeItemFromFileKindStatistic: item includingChilds: YES];
+            [changes addObject: [FSItemChange removeChangeForItem: item parent: parent index: oldIndex]];
+        }
+        if ( newSelection == nil && parent != [self zoomedItem] )
+            newSelection = parent;
+    }
+    [self didChangeValueForKey: @"kindStatistics"];
+    
+    FSItemChange *batch = [FSItemChange batchChangeWithChanges: changes];
+    [[NSNotificationCenter defaultCenter] postNotificationName: FSItemsChangedNotification
+                                                        object: self
+                                                      userInfo: [NSDictionary dictionaryWithObject: batch forKey: FSItemChangeKey]];
+    
+    if ( selectedRemoved && newSelection != nil )
+        [self setSelectedItem: newSelection];
+}
+
 - (BOOL) moveItemToTrash: (FSItem*) item error:(NSError **)error
 {
 	NSParameterAssert( item != nil && item != [self zoomedItem] && ![item isSpecialItem] );

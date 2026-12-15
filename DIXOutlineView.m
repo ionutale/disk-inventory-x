@@ -24,6 +24,21 @@
     return row >= 0 ? [self itemAtRow: row] : nil;
 }
 
+- (NSArray *) selectedItems
+{
+    NSMutableArray *items = [NSMutableArray array];
+    NSIndexSet *indexes = [self selectedRowIndexes];
+    NSUInteger index = [indexes firstIndex];
+    while ( index != NSNotFound )
+    {
+        id item = [self itemAtRow: (NSInteger)index];
+        if ( item != nil )
+            [items addObject: item];
+        index = [indexes indexGreaterThanIndex: index];
+    }
+    return items;
+}
+
 // ask the delegate which menu to show
 -(NSMenu*) menuForEvent:(NSEvent*)evt
 {

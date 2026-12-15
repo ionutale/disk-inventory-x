@@ -21,6 +21,7 @@
 @interface DIXOutlineView: NSOutlineView
 
 - (id) selectedItem;
+- (NSArray *) selectedItems;
 
 @end
 

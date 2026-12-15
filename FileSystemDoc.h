@@ -73,6 +73,9 @@
               originalURL: (NSURL*) originalURL
            resultingURL: (NSURL* _Nullable) newFileInTrash;
 
+// Batch variant for successful filesystem operations; newFileURLs contains NSURL or NSNull per item.
+- (void) itemsMovedToTrash: (NSArray *) items resultingURLs: (NSArray *) newFileURLs;
+
 - (void) refreshItem: (FSItem*) item;//will post a "FSItemsChangedNotification"
 
 - (FSItem*) zoomedItem;

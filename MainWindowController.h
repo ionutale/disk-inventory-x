@@ -15,6 +15,7 @@
 	IBOutlet NSMenu *_openWithSubMenu;
     LoadingPanelController *_trashProgressController;
     BOOL _trashOperationInProgress;
+    NSArray *_pendingTrashItems;
     NSTitlebarAccessoryViewController *_scanIssuesAccessoryController;
     NSButton *_scanIssuesButton;
 }

@@ -15,7 +15,8 @@ typedef NS_ENUM(NSInteger, FSItemChangeType)
     FSItemChangeInsert,
     FSItemChangeReplace,
     FSItemChangeMove,
-    FSItemChangeReload
+    FSItemChangeReload,
+    FSItemChangeBatch
 };
 
 @interface FSItemChange : NSObject
@@ -29,6 +30,7 @@ typedef NS_ENUM(NSInteger, FSItemChangeType)
     FSItem *_newParent;
     NSUInteger _index;
     NSUInteger _newIndex;
+    NSArray *_changes;
 }
 
 @property (nonatomic, assign) FSItemChangeType type;
@@ -40,6 +42,7 @@ typedef NS_ENUM(NSInteger, FSItemChangeType)
 @property (nonatomic, retain) FSItem *newParent;
 @property (nonatomic, assign) NSUInteger index;
 @property (nonatomic, assign) NSUInteger newIndex;
+@property (nonatomic, retain) NSArray *changes;
 
 + (FSItemChange *) removeChangeForItem: (FSItem *) item
                                 parent: (FSItem *) parent
@@ -54,5 +57,6 @@ typedef NS_ENUM(NSInteger, FSItemChangeType)
                             toParent: (FSItem *) newParent
                             newIndex: (NSUInteger) newIndex;
 + (FSItemChange *) reloadChange;
++ (FSItemChange *) batchChangeWithChanges: (NSArray *) changes;
 
 @end

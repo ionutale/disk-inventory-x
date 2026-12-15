@@ -18,6 +18,7 @@ NSString * const FSItemChangeKey = @"FSItemChange";
 @synthesize newParent = _newParent;
 @synthesize index = _index;
 @synthesize newIndex = _newIndex;
+@synthesize changes = _changes;
 
 - (void) dealloc
 {
@@ -27,6 +28,7 @@ NSString * const FSItemChangeKey = @"FSItemChange";
     [_newItem release];
     [_oldParent release];
     [_newParent release];
+    [_changes release];
     [super dealloc];
 }
 
@@ -78,6 +80,14 @@ NSString * const FSItemChangeKey = @"FSItemChange";
 {
     FSItemChange *change = [[[FSItemChange alloc] init] autorelease];
     change.type = FSItemChangeReload;
+    return change;
+}
+
++ (FSItemChange *) batchChangeWithChanges: (NSArray *) changes
+{
+    FSItemChange *change = [[[FSItemChange alloc] init] autorelease];
+    change.type = FSItemChangeBatch;
+    change.changes = changes;
     return change;
 }
 

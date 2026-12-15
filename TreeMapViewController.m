@@ -274,6 +274,15 @@
 {
     if ( change == nil || change.type == FSItemChangeReload )
         return YES;
+    if ( change.type == FSItemChangeBatch )
+    {
+        for ( FSItemChange *subChange in change.changes )
+        {
+            if ( [self changeAffectsZoomedItem: subChange] )
+                return YES;
+        }
+        return NO;
+    }
     FSItem *zoomedItem = [self rootItem];
     if ( zoomedItem == nil )
         return YES;

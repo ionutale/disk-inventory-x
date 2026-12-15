@@ -63,6 +63,7 @@
 	
 	//set ImageAndTextCell as the data cell for the first (outline) column
     [[_outlineView outlineTableColumn] setDataCell: [ImageAndTextCell cell]];
+    [_outlineView setAllowsMultipleSelection: YES];
 	
 	//set FileSizeFormatter for the size column
 	FileSizeFormatter *sizeFormatter = [[[FileSizeFormatter alloc] init] autorelease];
@@ -340,6 +341,12 @@ objectValueForTableColumn: (NSTableColumn *) tableColumn
 
 - (void) applyItemChange: (FSItemChange *) change
 {
+    if ( change.type == FSItemChangeBatch )
+    {
+        for ( FSItemChange *subChange in change.changes )
+            [self applyItemChange: subChange];
+        return;
+    }
     if ( change.type == FSItemChangeReplace )
     {
         if ( change.parent == nil && change.oldItem != nil )

@@ -671,4 +671,44 @@ extern BOOL g_testCancelLoadingPanel;
 
 }
 
+- (void) testBatchMoveToTrashUpdatesModelOnce
+{
+    FSItem *root = [self scanFixture];
+    FileSystemDoc *doc = [self documentWithRoot: root];
+    [doc refreshFileKindStatistics];
+    FSItem *sub = [self findRelativePath: @"sub" inItem: root];
+    FSItem *top = [self findRelativePath: @"top.txt" inItem: root];
+    XCTAssertNotNil(sub);
+    XCTAssertNotNil(top);
+    NSString *kind = [top kindName];
+    FileKindStatistic *stat = [doc kindStatisticForKind: kind];
+    unsigned beforeCount = [stat fileCount];
+    NSUInteger beforeRootChildren = [root childCount];
+
+    __block NSUInteger notificationCount = 0;
+    __block FSItemChange *batch = nil;
+    id token = [[NSNotificationCenter defaultCenter] addObserverForName: FSItemsChangedNotification
+                                                                 object: doc
+                                                                  queue: nil
+                                                             usingBlock: ^(NSNotification *note) {
+        notificationCount++;
+        FSItemChange *c = [[note userInfo] objectForKey: FSItemChangeKey];
+        if ( c != nil )
+            batch = [c retain];
+    }];
+    [doc itemsMovedToTrash: @[ sub, top ] resultingURLs: @[ [NSNull null], [NSNull null] ]];
+    [[NSNotificationCenter defaultCenter] removeObserver: token];
+
+    XCTAssertEqual(notificationCount, 1u);
+    XCTAssertNotNil(batch);
+    XCTAssertEqual(batch.type, FSItemChangeBatch);
+    XCTAssertEqual([batch.changes count], 2u);
+    XCTAssertNil([self findRelativePath: @"sub" inItem: root]);
+    XCTAssertNil([self findRelativePath: @"top.txt" inItem: root]);
+    XCTAssertEqual([root childCount], beforeRootChildren - 2);
+    XCTAssertLessThan([stat fileCount], beforeCount);
+    XCTAssertEqual([[doc itemsForKind: kind] count], (NSUInteger)[stat fileCount]);
+    [batch release];
+}
+
 @end

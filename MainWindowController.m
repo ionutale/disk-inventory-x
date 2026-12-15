@@ -25,22 +25,61 @@
 #import <dispatch/dispatch.h>
 #import "DirectoryScanner.h"
 
+@interface DIXTrashOutcome : NSObject
+{
+    FSItem *_item;
+    BOOL _success;
+    NSURL *_newURL;
+    NSError *_error;
+}
+@property (nonatomic, retain) FSItem *item;
+@property (nonatomic, assign) BOOL success;
+@property (nonatomic, retain) NSURL *newURL;
+@property (nonatomic, retain) NSError *error;
+- (id) initWithItem: (FSItem *) item success: (BOOL) success newURL: (NSURL *) newURL error: (NSError *) error;
+@end
+
+@implementation DIXTrashOutcome
+@synthesize item = _item;
+@synthesize success = _success;
+@synthesize newURL = _newURL;
+@synthesize error = _error;
+
+- (id) initWithItem: (FSItem *) item success: (BOOL) success newURL: (NSURL *) newURL error: (NSError *) error
+{
+    self = [super init];
+    if ( self != nil )
+    {
+        _item = [item retain];
+        _success = success;
+        _newURL = [newURL retain];
+        _error = [error retain];
+    }
+    return self;
+}
+
+- (void) dealloc
+{
+    [_item release];
+    [_newURL release];
+    [_error release];
+    [super dealloc];
+}
+@end
+
 @interface MainWindowController ()
 - (void) setupScanIssuesAccessory;
 - (void) updateScanIssuesUI;
 - (void) showScanIssues: (id) sender;
 - (void) scanErrorsChanged: (NSNotification *) notification;
+- (NSArray *) selectedTrashableItemsInDocument: (FileSystemDoc *) doc;
+- (void) revealInTrashURL: (NSURL *) url;
+- (void) finishBulkMoveToTrashWithOutcomes: (NSArray *) outcomes inView: (NSView *) view rect: (NSRect) cellRect;
 @end
 
 @interface MainWindowController(Private)
 - (void) moveToTrashSheetDidDismiss: (NSWindow*) sheet returnCode: (int) returnCode contextInfo: (void*) contextInfo;
-- (void) finishMoveToTrash: (FSItem*) item
-              originalURL: (NSURL*) originalURL
-                succeeded: (BOOL) success
-             resultingURL: (NSURL*) newFileInTrash
-                    error: (NSError*) error
-                   inView: (NSView*) view
-                     rect: (NSRect) cellRect;
+
 @end
 
 @implementation MainWindowController
@@ -144,6 +183,7 @@
     [[NSNotificationCenter defaultCenter] removeObserver: self];
     [_scanIssuesAccessoryController release];
     [_scanIssuesButton release];
+    [_pendingTrashItems release];
     [super dealloc];
 }
 
@@ -357,21 +397,66 @@
 	[self synchronizeWindowTitleWithDocumentName];
 }	
 
+- (NSArray *) selectedTrashableItemsInDocument: (FileSystemDoc *) doc
+{
+    NSMutableArray *candidates = [NSMutableArray array];
+    NSWindow *window = [self window];
+    if ( window.firstResponder == _filesOutlineView )
+    {
+        for ( FSItem *item in [_filesOutlineView selectedItems] )
+            [candidates addObject: item];
+    }
+    if ( [candidates count] == 0 )
+    {
+        FSItem *selected = [doc selectedItem];
+        if ( selected != nil )
+            [candidates addObject: selected];
+    }
+    NSMutableArray *valid = [NSMutableArray array];
+    for ( FSItem *item in candidates )
+    {
+        if ( item != nil && item != [doc zoomedItem] && ![item isSpecialItem] )
+            [valid addObject: item];
+    }
+    return valid;
+}
+
 - (IBAction) moveToTrash:(id)sender
 {
 	FileSystemDoc *doc = [self document];
-    FSItem *selectedItem = [doc selectedItem];
-	
-	if ( selectedItem == nil || selectedItem == [doc zoomedItem] || [selectedItem isSpecialItem] )
+    NSArray *items = [self selectedTrashableItemsInDocument: doc];
+	if ( [items count] == 0 )
 		return;
+    
+    [_pendingTrashItems release];
+    _pendingTrashItems = [items copy];
+    
+    NSUInteger nonLocalCount = 0;
+    for ( FSItem *item in items )
+    {
+        if ( ![[item fileURL] isLocalVolume] )
+            nonLocalCount++;
+    }
 	
 	//if file/folder lies on a network volume, it will be deleted!
 	//So warn the user and ask to proceed.
 	//(only local items can be moved to trash)
-	if ( ![[selectedItem fileURL] isLocalVolume] )
+	if ( nonLocalCount > 0 )
 	{
-		NSString *msg = [NSString stringWithFormat: NSLocalizedString(@"The item \"%@\" could not be moved to the trash.",@""),
-													[selectedItem displayName]];
+        NSString *msg = nil;
+        NSString *subMsg = nil;
+        if ( [items count] == 1 )
+        {
+            FSItem *item = [items objectAtIndex: 0];
+            msg = [NSString stringWithFormat: NSLocalizedString(@"The item \"%@\" could not be moved to the trash.",@""),
+                                             [item displayName]];
+            subMsg = NSLocalizedString(@"Would you like to delete it immediately?",@"");
+        }
+        else
+        {
+            msg = NSLocalizedString(@"Some selected items cannot be moved to the trash.", @"");
+            subMsg = [NSString stringWithFormat: NSLocalizedString(@"%lu item(s) on network volumes will be deleted immediately instead of moved to the trash. Do you want to continue?", @""), (unsigned long)nonLocalCount];
+        }
 
 		NSBeginAlertSheet( msg,
                           NSLocalizedString(@"No",@""),
@@ -381,14 +466,14 @@
 						  self,
 						  nil,
 						  @selector(moveToTrashSheetDidDismiss: returnCode: contextInfo:),
-						  selectedItem,
-						  @"%@", NSLocalizedString(@"Would you like to delete it immediately?",@""));
+						  NULL,
+						  @"%@", subMsg);
 	}
 	else
 	{
 		[self moveToTrashSheetDidDismiss: nil
 							  returnCode: NSAlertAlternateReturn
-							 contextInfo: selectedItem];
+							 contextInfo: NULL];
 	}
 }
 
@@ -532,6 +617,7 @@
     {
 		//the trash folder and items residing in it can't be moved to trash
 		BOOL selectItemResidesInTrash = NO;
+        NSArray *items = [self selectedTrashableItemsInDocument: doc];
 		if ( selectedItem != nil )
 		{
             NSURL *selectedURL = [selectedItem fileURL];
@@ -543,7 +629,7 @@
                 selectItemResidesInTrash = [selectedURL isEqualToURL: trashURL] || [selectedURL residesInDirectoryURL:trashURL];
 			}
 		}
-        return !selectItemResidesInTrash && selectedItem != nil && selectedItem != [doc zoomedItem] && ![selectedItem isSpecialItem];
+        return !selectItemResidesInTrash && [items count] > 0;
     }
     else if ( menuAction == @selector(showPackageContents:) )
     {
@@ -741,6 +827,8 @@
 						 returnCode: (int) returnCode
 						contextInfo: (void*) contextInfo
 {
+    NSArray *items = [_pendingTrashItems autorelease];
+    _pendingTrashItems = nil;
 	if ( returnCode != NSAlertAlternateReturn )
 		return;
 	
@@ -748,28 +836,33 @@
 		return;
 	
 	FileSystemDoc *doc = [self document];
-	FSItem *selectedItem = (FSItem*) contextInfo;
-	
-	NSParameterAssert(	selectedItem != nil
-						&& selectedItem != [doc zoomedItem] 
-						&& ![selectedItem isSpecialItem] );
+    if ( [items count] == 0 )
+        return;
+    for ( FSItem *item in items )
+        NSParameterAssert( item != nil && item != [doc zoomedItem] && ![item isSpecialItem] );
 	
 	NSWindow *window = [self window];
 	if ( window == nil )
 		return;
 	
-	//before we move the file/folder to trash, we need to calculate the position of the poof effect
-	NSRect cellRect;
+	//before we move the files/folders to trash, we need to calculate the position of the poof effect
+	NSRect cellRect = NSZeroRect;
 	NSView *view = nil;
 	if ( window.firstResponder == _filesOutlineView )
 	{
 		view = _filesOutlineView;
-		cellRect = [_filesOutlineView frameOfCellAtColumn: 0 row: [_filesOutlineView selectedRow]];
+        NSInteger row = [_filesOutlineView selectedRow];
+        if ( row >= 0 )
+            cellRect = [_filesOutlineView frameOfCellAtColumn: 0 row: row];
 	}
 	else
 	{
 		view = _treeMapView;
-		cellRect = [_treeMapView itemRectByPathToItem: [selectedItem fsItemPathFromAncestor: [doc zoomedItem]]];
+        FSItem *primary = [doc selectedItem];
+        if ( primary == nil || [items indexOfObjectIdenticalTo: primary] == NSNotFound )
+            primary = [items objectAtIndex: 0];
+        if ( primary != [doc zoomedItem] )
+            cellRect = [_treeMapView itemRectByPathToItem: [primary fsItemPathFromAncestor: [doc zoomedItem]]];
 	}
 	
 	_trashOperationInProgress = YES;
@@ -778,48 +871,60 @@
 	// so run it on a background thread and keep the UI responsive
 	_trashProgressController = [[LoadingPanelController alloc] initAsSheetForWindow: window];
 	[_trashProgressController hideCancelButton];
-	[_trashProgressController setMessageTextImmediately: NSLocalizedString(@"Moving to Trash...", @"")];
+    NSString *message = [items count] == 1
+        ? NSLocalizedString(@"Moving to Trash...", @"")
+        : [NSString stringWithFormat: NSLocalizedString(@"Moving %lu items to Trash...", @""), (unsigned long)[items count]];
+	[_trashProgressController setMessageTextImmediately: message];
 	
-	NSURL *originalURL = [[selectedItem fileURL] retain];
+    NSMutableArray *urls = [NSMutableArray array];
+    for ( FSItem *item in items )
+        [urls addObject: [item fileURL]];
 	
 	dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool
 		{
-			NSURL *newFileInTrash = nil;
-			NSError *error = nil;
-			
-			BOOL success = [FileSystemDoc moveItemAtURLToTrash: originalURL
-			                                      resultingURL: &newFileInTrash
-			                                            error: &error];
-			
-			// keep objects alive until the main thread block has run
-			[error retain];
-			
+            NSMutableArray *outcomes = [[NSMutableArray alloc] init];
+            for ( NSUInteger i = 0; i < [items count]; i++ )
+            {
+                NSURL *itemURL = [urls objectAtIndex: i];
+                NSURL *newFileInTrash = nil;
+                NSError *error = nil;
+                BOOL success = [FileSystemDoc moveItemAtURLToTrash: itemURL
+                                                     resultingURL: &newFileInTrash
+                                                           error: &error];
+                DIXTrashOutcome *outcome = [[DIXTrashOutcome alloc] initWithItem: [items objectAtIndex: i]
+                                                                         success: success
+                                                                          newURL: newFileInTrash
+                                                                           error: error];
+                [outcomes addObject: outcome];
+                [outcome release];
+                [newFileInTrash release];
+            }
 			dispatch_async(dispatch_get_main_queue(), ^{
-				[self finishMoveToTrash: selectedItem
-				            originalURL: originalURL
-				              succeeded: success
-				           resultingURL: newFileInTrash
-				                  error: error
-				                 inView: view
-				                   rect: cellRect];
+				[self finishBulkMoveToTrashWithOutcomes: outcomes inView: view rect: cellRect];
 			});
-			
-			[newFileInTrash release];
-			[error release];
+            [outcomes release];
 		}
 	});
-	
-	[originalURL release];
 }
 
-- (void) finishMoveToTrash: (FSItem*) item
-              originalURL: (NSURL*) originalURL
-                succeeded: (BOOL) success
-             resultingURL: (NSURL*) newFileInTrash
-                    error: (NSError*) error
-                   inView: (NSView*) view
-                     rect: (NSRect) cellRect
+- (void) revealInTrashURL: (NSURL *) url
+{
+    if ( url != nil )
+        [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs: @[ url ]];
+    else
+    {
+        NSURL *trashURL = [[NSFileManager defaultManager] URLForDirectory: NSTrashDirectory
+                                                                 inDomain: NSUserDomainMask
+                                                        appropriateForURL: nil
+                                                                   create: NO
+                                                                    error: nil];
+        if ( trashURL != nil )
+            [[NSWorkspace sharedWorkspace] openURL: trashURL];
+    }
+}
+
+- (void) finishBulkMoveToTrashWithOutcomes: (NSArray *) outcomes inView: (NSView *) view rect: (NSRect) cellRect
 {
 	[_trashProgressController close];
 	[_trashProgressController release];
@@ -827,30 +932,77 @@
 	_trashOperationInProgress = NO;
 	
 	FileSystemDoc *doc = [self document];
-	
-    if ( success )
-	{
-		[doc itemMovedToTrash: item originalURL: originalURL resultingURL: newFileInTrash];
-		
-		if ( view != nil )
-			[[self class] poofEffectInView: view inRect: cellRect];
-		
+    NSMutableArray *successfulItems = [NSMutableArray array];
+    NSMutableArray *resultingURLs = [NSMutableArray array];
+    NSMutableArray *failures = [NSMutableArray array];
+    NSURL *revealURL = nil;
+    BOOL anyTrashedLocally = NO;
+    for ( DIXTrashOutcome *outcome in outcomes )
+    {
+        if ( outcome.success )
+        {
+            [successfulItems addObject: outcome.item];
+            [resultingURLs addObject: outcome.newURL ? (id)outcome.newURL : (id)[NSNull null]];
+            if ( outcome.newURL != nil )
+            {
+                anyTrashedLocally = YES;
+                if ( revealURL == nil )
+                    revealURL = outcome.newURL;
+            }
+        }
+        else
+            [failures addObject: outcome];
+    }
+    
+    if ( [successfulItems count] > 0 )
+    {
+        [doc itemsMovedToTrash: successfulItems resultingURLs: resultingURLs];
+        if ( view != nil && [successfulItems count] == 1 )
+            [[self class] poofEffectInView: view inRect: cellRect];
         [self synchronizeWindowTitleWithDocumentName];
-	}
-	else
-	{
-		//failed
-        NSString *msg = [NSString stringWithFormat: NSLocalizedString(@"\"%@\" cannot be moved to the trash by Disk Inventory X.",@""), [item displayName] ];
-        NSString *subMsg = error.localizedFailureReason; //NSLocalizedString( @"Maybe you do not have sufficient access privileges.", @"" );
-        
-        NSBeginInformationalAlertSheet( msg,
-                                       NSLocalizedString(@"OK",@""),
-                                       nil, nil,
-                                       [self window],
-                                       nil, NULL, NULL, nil,
-                                       @"%@",
-                                       subMsg );
- 	}
+    }
+    
+    NSWindow *window = [self window];
+    if ( window == nil )
+        return;
+    
+    NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+    if ( [failures count] > 0 )
+    {
+        alert.messageText = [NSString stringWithFormat: NSLocalizedString(@"%lu item(s) could not be moved to the trash.", @""), (unsigned long)[failures count]];
+        NSMutableString *details = [NSMutableString string];
+        for ( DIXTrashOutcome *failure in failures )
+        {
+            NSString *reason = [failure.error localizedFailureReason];
+            if ( [reason length] == 0 )
+                reason = [failure.error localizedDescription];
+            if ( [reason length] == 0 )
+                reason = NSLocalizedString(@"Unknown error", @"");
+            [details appendFormat: @"%@ — %@\n", [failure.item displayName], reason];
+        }
+        if ( [successfulItems count] > 0 )
+            [details appendFormat: NSLocalizedString(@"%lu item(s) succeeded.", @""), (unsigned long)[successfulItems count]];
+        alert.informativeText = details;
+        alert.alertStyle = NSAlertStyleWarning;
+    }
+    else if ( anyTrashedLocally )
+    {
+        alert.messageText = [NSString stringWithFormat: NSLocalizedString(@"Moved %lu item(s) to the Trash.", @""), (unsigned long)[successfulItems count]];
+        alert.informativeText = NSLocalizedString(@"You can restore the items from the Trash.", @"");
+    }
+    else
+    {
+        alert.messageText = [NSString stringWithFormat: NSLocalizedString(@"Deleted %lu item(s).", @""), (unsigned long)[successfulItems count]];
+        alert.informativeText = NSLocalizedString(@"Items on network volumes are deleted immediately.", @"");
+    }
+    [alert addButtonWithTitle: NSLocalizedString(@"OK", @"")];
+    if ( anyTrashedLocally && revealURL != nil )
+        [alert addButtonWithTitle: NSLocalizedString(@"Reveal in Trash", @"")];
+    
+    [alert beginSheetModalForWindow: window completionHandler: ^(NSModalResponse response) {
+        if ( anyTrashedLocally && revealURL != nil && response == NSAlertSecondButtonReturn )
+            [self revealInTrashURL: revealURL];
+    }];
 }
 
 @end
