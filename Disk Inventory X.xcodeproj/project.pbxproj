@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		CD1000000000000000000009 /* DirectoryDeleter.m in Sources */ = {isa = PBXBuildFile; fileRef = CC100000000000000000000A /* DirectoryDeleter.m */; };
+		CD100000000000000000000A /* DirectoryDeleter.m in Sources */ = {isa = PBXBuildFile; fileRef = CC100000000000000000000A /* DirectoryDeleter.m */; };
 		CD1000000000000000000007 /* FSItemChange.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000008 /* FSItemChange.m */; };
 		CD1000000000000000000008 /* FSItemChange.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000008 /* FSItemChange.m */; };
 		CD1000000000000000000005 /* ScanSettings.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000006 /* ScanSettings.m */; };
@@ -124,6 +126,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		CC1000000000000000000009 /* DirectoryDeleter.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = DirectoryDeleter.h; sourceTree = "<group>"; };
+		CC100000000000000000000A /* DirectoryDeleter.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DirectoryDeleter.m; sourceTree = "<group>"; };
 		CC1000000000000000000007 /* FSItemChange.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FSItemChange.h; sourceTree = "<group>"; };
 		CC1000000000000000000008 /* FSItemChange.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FSItemChange.m; sourceTree = "<group>"; };
 		CC1000000000000000000005 /* ScanSettings.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = ScanSettings.h; sourceTree = "<group>"; };
@@ -373,6 +377,8 @@
 		2A37F4AAFDCFA73011CA2CEA /* Disk Inventory X */ = {
 			isa = PBXGroup;
 			children = (
+				CC1000000000000000000009 /* DirectoryDeleter.h */,
+				CC100000000000000000000A /* DirectoryDeleter.m */,
 				CC1000000000000000000007 /* FSItemChange.h */,
 				CC1000000000000000000008 /* FSItemChange.m */,
 				CC1000000000000000000005 /* ScanSettings.h */,
@@ -857,6 +863,7 @@
 				CD1000000000000000000004 /* DirectoryScanner.m in Sources */,
 				CD1000000000000000000006 /* ScanSettings.m in Sources */,
 				CD1000000000000000000008 /* FSItemChange.m in Sources */,
+				CD100000000000000000000A /* DirectoryDeleter.m in Sources */,
 );
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -911,6 +918,7 @@
 				CD1000000000000000000002 /* DirectoryScanner.m in Sources */,
 				CD1000000000000000000005 /* ScanSettings.m in Sources */,
 				CD1000000000000000000007 /* FSItemChange.m in Sources */,
+				CD1000000000000000000009 /* DirectoryDeleter.m in Sources */,
 );
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -24,6 +24,7 @@
 #import "NSURL-Extensions.h"
 #import <dispatch/dispatch.h>
 #import "DirectoryScanner.h"
+#import "DirectoryDeleter.h"
 
 @interface DIXTrashOutcome : NSObject
 {
@@ -31,11 +32,15 @@
     BOOL _success;
     NSURL *_newURL;
     NSError *_error;
+    unsigned long long _deletedCount;
+    BOOL _partialDeletion;
 }
 @property (nonatomic, retain) FSItem *item;
 @property (nonatomic, assign) BOOL success;
 @property (nonatomic, retain) NSURL *newURL;
 @property (nonatomic, retain) NSError *error;
+@property (nonatomic, assign) unsigned long long deletedCount;
+@property (nonatomic, assign) BOOL partialDeletion;
 - (id) initWithItem: (FSItem *) item success: (BOOL) success newURL: (NSURL *) newURL error: (NSError *) error;
 @end
 
@@ -44,6 +49,8 @@
 @synthesize success = _success;
 @synthesize newURL = _newURL;
 @synthesize error = _error;
+@synthesize deletedCount = _deletedCount;
+@synthesize partialDeletion = _partialDeletion;
 
 - (id) initWithItem: (FSItem *) item success: (BOOL) success newURL: (NSURL *) newURL error: (NSError *) error
 {
@@ -75,6 +82,7 @@
 - (NSArray *) selectedTrashableItemsInDocument: (FileSystemDoc *) doc;
 - (void) revealInTrashURL: (NSURL *) url;
 - (void) finishBulkMoveToTrashWithOutcomes: (NSArray *) outcomes inView: (NSView *) view rect: (NSRect) cellRect;
+- (void) trashProgressTimerFired: (NSTimer *) timer;
 @end
 
 @interface MainWindowController(Private)
@@ -184,6 +192,9 @@
     [_scanIssuesAccessoryController release];
     [_scanIssuesButton release];
     [_pendingTrashItems release];
+    [_trashProgressTimer invalidate];
+    [_trashProgressTimer release];
+    [_activeTrashDeleter release];
     [super dealloc];
 }
 
@@ -866,19 +877,36 @@
 	}
 	
 	_trashOperationInProgress = YES;
+    __atomic_store_n(&_trashCancelRequested, 0, __ATOMIC_RELAXED);
 	
 	// the file system operation may take a long time (e.g. deleting on a network volume),
 	// so run it on a background thread and keep the UI responsive
 	_trashProgressController = [[LoadingPanelController alloc] initAsSheetForWindow: window];
-	[_trashProgressController hideCancelButton];
+    BOOL anyNonLocal = NO;
+    NSMutableArray *urls = [NSMutableArray array];
+    for ( FSItem *item in items )
+    {
+        NSURL *itemURL = [item fileURL];
+        [urls addObject: itemURL];
+        if ( ![itemURL isLocalVolume] )
+            anyNonLocal = YES;
+    }
+    if ( !anyNonLocal )
+        [_trashProgressController hideCancelButton];
+    else
+    {
+        _trashProgressTimer = [[NSTimer scheduledTimerWithTimeInterval: 0.1
+                                                                target: self
+                                                              selector: @selector(trashProgressTimerFired:)
+                                                              userInfo: nil
+                                                               repeats: YES] retain];
+    }
     NSString *message = [items count] == 1
         ? NSLocalizedString(@"Moving to Trash...", @"")
         : [NSString stringWithFormat: NSLocalizedString(@"Moving %lu items to Trash...", @""), (unsigned long)[items count]];
+    if ( anyNonLocal )
+        message = NSLocalizedString(@"Deleting...", @"");
 	[_trashProgressController setMessageTextImmediately: message];
-	
-    NSMutableArray *urls = [NSMutableArray array];
-    for ( FSItem *item in items )
-        [urls addObject: [item fileURL]];
 	
 	dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool
@@ -886,16 +914,43 @@
             NSMutableArray *outcomes = [[NSMutableArray alloc] init];
             for ( NSUInteger i = 0; i < [items count]; i++ )
             {
+                if ( __atomic_load_n(&_trashCancelRequested, __ATOMIC_RELAXED) != 0 )
+                    break;
+                FSItem *item = [items objectAtIndex: i];
                 NSURL *itemURL = [urls objectAtIndex: i];
                 NSURL *newFileInTrash = nil;
                 NSError *error = nil;
-                BOOL success = [FileSystemDoc moveItemAtURLToTrash: itemURL
-                                                     resultingURL: &newFileInTrash
-                                                           error: &error];
-                DIXTrashOutcome *outcome = [[DIXTrashOutcome alloc] initWithItem: [items objectAtIndex: i]
+                BOOL success = NO;
+                unsigned long long deletedCount = 0;
+                BOOL partialDeletion = NO;
+                if ( [itemURL isLocalVolume] )
+                {
+                    success = [FileSystemDoc moveItemAtURLToTrash: itemURL
+                                                   resultingURL: &newFileInTrash
+                                                         error: &error];
+                }
+                else
+                {
+                    DirectoryDeleter *deleter = [[DirectoryDeleter alloc] initWithURL: itemURL];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [_activeTrashDeleter release];
+                        _activeTrashDeleter = [deleter retain];
+                    });
+                    success = [deleter deleteItemWithError: &error];
+                    deletedCount = [deleter deletedCount];
+                    partialDeletion = !success && deletedCount > 0;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [_activeTrashDeleter release];
+                        _activeTrashDeleter = nil;
+                    });
+                    [deleter release];
+                }
+                DIXTrashOutcome *outcome = [[DIXTrashOutcome alloc] initWithItem: item
                                                                          success: success
                                                                           newURL: newFileInTrash
                                                                            error: error];
+                outcome.deletedCount = deletedCount;
+                outcome.partialDeletion = partialDeletion;
                 [outcomes addObject: outcome];
                 [outcome release];
                 [newFileInTrash release];
@@ -906,6 +961,32 @@
             [outcomes release];
 		}
 	});
+}
+
+- (void) trashProgressTimerFired: (NSTimer *) timer
+{
+    if ( !_trashOperationInProgress || _trashProgressController == nil )
+    {
+        [timer invalidate];
+        return;
+    }
+    DirectoryDeleter *deleter = _activeTrashDeleter;
+    if ( deleter != nil )
+    {
+        NSString *path = [deleter currentPath];
+        if ( [path length] > 0 )
+        {
+            NSString *message = [NSString stringWithFormat: NSLocalizedString(@"Deleting %llu items...\n%@", @""),
+                                 [deleter deletedCount],
+                                 [path lastPathComponent]];
+            [_trashProgressController setMessageTextImmediately: message];
+        }
+    }
+    if ( [_trashProgressController cancelPressed] )
+    {
+        __atomic_store_n(&_trashCancelRequested, 1, __ATOMIC_RELAXED);
+        [deleter requestCancel];
+    }
 }
 
 - (void) revealInTrashURL: (NSURL *) url
@@ -926,6 +1007,12 @@
 
 - (void) finishBulkMoveToTrashWithOutcomes: (NSArray *) outcomes inView: (NSView *) view rect: (NSRect) cellRect
 {
+	[_trashProgressTimer invalidate];
+    [_trashProgressTimer release];
+    _trashProgressTimer = nil;
+    [_activeTrashDeleter release];
+    _activeTrashDeleter = nil;
+    __atomic_store_n(&_trashCancelRequested, 0, __ATOMIC_RELAXED);
 	[_trashProgressController close];
 	[_trashProgressController release];
 	_trashProgressController = nil;
@@ -937,6 +1024,7 @@
     NSMutableArray *failures = [NSMutableArray array];
     NSURL *revealURL = nil;
     BOOL anyTrashedLocally = NO;
+    NSMutableArray *partialItems = [NSMutableArray array];
     for ( DIXTrashOutcome *outcome in outcomes )
     {
         if ( outcome.success )
@@ -951,7 +1039,11 @@
             }
         }
         else
+        {
             [failures addObject: outcome];
+            if ( outcome.partialDeletion && outcome.item != nil )
+                [partialItems addObject: outcome.item];
+        }
     }
     
     if ( [successfulItems count] > 0 )
@@ -961,6 +1053,9 @@
             [[self class] poofEffectInView: view inRect: cellRect];
         [self synchronizeWindowTitleWithDocumentName];
     }
+    // Rescan partially deleted items so the model reflects exactly what remains.
+    for ( FSItem *partialItem in partialItems )
+        [doc refreshItem: partialItem];
     
     NSWindow *window = [self window];
     if ( window == nil )
@@ -978,7 +1073,10 @@
                 reason = [failure.error localizedDescription];
             if ( [reason length] == 0 )
                 reason = NSLocalizedString(@"Unknown error", @"");
-            [details appendFormat: @"%@ — %@\n", [failure.item displayName], reason];
+            if ( failure.partialDeletion )
+                [details appendFormat: @"%@ — %lu item(s) deleted before stopping (%@)\n", [failure.item displayName], failure.deletedCount, reason];
+            else
+                [details appendFormat: @"%@ — %@\n", [failure.item displayName], reason];
         }
         if ( [successfulItems count] > 0 )
             [details appendFormat: NSLocalizedString(@"%lu item(s) succeeded.", @""), (unsigned long)[successfulItems count]];

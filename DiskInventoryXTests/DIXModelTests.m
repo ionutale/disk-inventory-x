@@ -8,6 +8,7 @@
 #import "NSURL-Extensions.h"
 #import "DirectoryScanner.h"
 #import "ScanSettings.h"
+#import "DirectoryDeleter.h"
 
 @interface FSItem (TestPrivate)
 - (id) initWithURL: (NSURL *) url parent: (FSItem *) parent setKindString: (BOOL) setKindString usePhysicalSize: (BOOL) usePhysicalSize;
@@ -709,6 +710,84 @@ extern BOOL g_testCancelLoadingPanel;
     XCTAssertLessThan([stat fileCount], beforeCount);
     XCTAssertEqual([[doc itemsForKind: kind] count], (NSUInteger)[stat fileCount]);
     [batch release];
+}
+
+- (void) testDirectoryDeleterProgressAndCancellation
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *fullDir = [_fixtureRoot stringByAppendingPathComponent: @"delete-full"];
+    NSString *partialDir = [_fixtureRoot stringByAppendingPathComponent: @"delete-partial"];
+    [fm createDirectoryAtPath: fullDir withIntermediateDirectories: YES attributes: nil error: NULL];
+    [fm createDirectoryAtPath: partialDir withIntermediateDirectories: YES attributes: nil error: NULL];
+    for ( int i = 0; i < 8; i++ )
+    {
+        NSString *name = [NSString stringWithFormat: @"f%d.txt", i];
+        [[@"content" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [fullDir stringByAppendingPathComponent: name] atomically: NO];
+        [[@"content" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [partialDir stringByAppendingPathComponent: name] atomically: NO];
+    }
+
+    DirectoryDeleter *fullDeleter = [[[DirectoryDeleter alloc] initWithURL: [NSURL fileURLWithPath: fullDir]] autorelease];
+    __block NSUInteger progressCalls = 0;
+    NSError *error = nil;
+    BOOL fullSuccess = [fullDeleter deleteItemWithError: &error progressHandler: ^(NSString *path, unsigned long long count) {
+        progressCalls++;
+    }];
+    XCTAssertTrue(fullSuccess);
+    XCTAssertNil(error);
+    XCTAssertTrue([fullDeleter fullyDeleted]);
+    XCTAssertFalse([fm fileExistsAtPath: fullDir]);
+    XCTAssertEqual([fullDeleter deletedCount], 9ULL); // 8 files + directory
+    XCTAssertGreaterThanOrEqual(progressCalls, 9u);
+
+    DirectoryDeleter *partialDeleter = [[[DirectoryDeleter alloc] initWithURL: [NSURL fileURLWithPath: partialDir]] autorelease];
+    __block BOOL cancelRequested = NO;
+    BOOL partialSuccess = [partialDeleter deleteItemWithError: &error progressHandler: ^(NSString *path, unsigned long long count) {
+        if ( !cancelRequested && count >= 2 )
+        {
+            cancelRequested = YES;
+            [partialDeleter requestCancel];
+        }
+    }];
+    XCTAssertFalse(partialSuccess);
+    XCTAssertTrue([partialDeleter isCancelled]);
+    XCTAssertFalse([partialDeleter fullyDeleted]);
+    XCTAssertGreaterThan([partialDeleter deletedCount], 0ULL);
+    XCTAssertLessThan([partialDeleter deletedCount], 9ULL);
+    XCTAssertTrue([fm fileExistsAtPath: partialDir]);
+    NSUInteger remaining = [[fm contentsOfDirectoryAtPath: partialDir error: NULL] count];
+    XCTAssertGreaterThan(remaining, 0u);
+    XCTAssertLessThan(remaining, 8u);
+
+    // partial model sync: refresh the partially deleted item after scanning the fixture
+    NSString *rootPath = _fixtureRoot;
+    DirectoryDeleter *cleanup = [[[DirectoryDeleter alloc] initWithURL: [NSURL fileURLWithPath: partialDir]] autorelease];
+    [cleanup deleteItemWithError: NULL];
+    [fm createDirectoryAtPath: fullDir withIntermediateDirectories: YES attributes: nil error: NULL];
+    for ( int i = 0; i < 8; i++ )
+    {
+        NSString *name = [NSString stringWithFormat: @"f%d.txt", i];
+        [[@"content" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [fullDir stringByAppendingPathComponent: name] atomically: NO];
+    }
+    DirectoryScanner *scanner = [[[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: rootPath]
+                                                           usePhysicalSize: NO
+                                                        showPackageContents: NO] autorelease];
+    ScanResult *preScan = [scanner scanWithProgressHandler: nil];
+    FileSystemDoc *doc = [self documentWithRoot: preScan.rootItem];
+    [doc refreshFileKindStatistics];
+    FSItem *partialItem = [self findRelativePath: @"delete-full" inItem: preScan.rootItem];
+    XCTAssertNotNil(partialItem);
+    // delete only files inside delete-full partially
+    DirectoryDeleter *partial2 = [[[DirectoryDeleter alloc] initWithURL: [NSURL fileURLWithPath: fullDir]] autorelease];
+    __block BOOL cancel2 = NO;
+    BOOL ok2 = [partial2 deleteItemWithError: NULL progressHandler: ^(NSString *path, unsigned long long count) {
+        if ( !cancel2 && count >= 3 ) { cancel2 = YES; [partial2 requestCancel]; }
+    }];
+    XCTAssertFalse(ok2);
+    [doc refreshItem: partialItem];
+    NSUInteger diskCount = [[fm contentsOfDirectoryAtPath: fullDir error: NULL] count];
+    FSItem *refreshedPartial = [self findRelativePath: @"delete-full" inItem: [doc rootItem]];
+    XCTAssertNotNil(refreshedPartial);
+    XCTAssertEqual([refreshedPartial childCount], (unsigned)diskCount);
 }
 
 @end

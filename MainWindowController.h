@@ -4,6 +4,7 @@
 #import "FileSystemDoc.h"
 #import <TreeMapView/TreeMapView.h>
 #import "OAToolbarWindowControllerEx.h"
+@class DirectoryDeleter;
 
 @interface MainWindowController : OAToolbarWindowControllerEx
 {
@@ -16,6 +17,9 @@
     LoadingPanelController *_trashProgressController;
     BOOL _trashOperationInProgress;
     NSArray *_pendingTrashItems;
+    DirectoryDeleter *_activeTrashDeleter;
+    NSTimer *_trashProgressTimer;
+    int32_t _trashCancelRequested;
     NSTitlebarAccessoryViewController *_scanIssuesAccessoryController;
     NSButton *_scanIssuesButton;
 }
