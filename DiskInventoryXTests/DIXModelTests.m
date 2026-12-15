@@ -1,5 +1,6 @@
 #import <XCTest/XCTest.h>
 #import <objc/runtime.h>
+#include <sys/stat.h>
 #import "FSItem.h"
 #import "FSItem-Utilities.h"
 #import "FileSystemDoc.h"
@@ -56,6 +57,11 @@ extern BOOL g_testCancelLoadingPanel;
 
 - (void) tearDown
 {
+    if ( _fixtureRoot != nil )
+    {
+        chmod([[_fixtureRoot stringByAppendingPathComponent: @"locked"] fileSystemRepresentation], 0755);
+        chmod([[_fixtureRoot stringByAppendingPathComponent: @"locked/deep"] fileSystemRepresentation], 0755);
+    }
     if ( _fixtureRoot != nil )
         [[NSFileManager defaultManager] removeItemAtPath: _fixtureRoot error: NULL];
     _fixtureRoot = nil;
@@ -457,6 +463,53 @@ extern BOOL g_testCancelLoadingPanel;
     NSDictionary *scanned = [self metadataByPathForTree: result.rootItem];
     XCTAssertEqualObjects(scanned, reference);
     XCTAssertEqual([scanned count], (NSUInteger)(result.files + result.folders + 1));
+}
+
+- (void) testUnreadableFolderErrorsAndSummary
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *lockedPath = [_fixtureRoot stringByAppendingPathComponent: @"locked"];
+    [fm createDirectoryAtPath: [lockedPath stringByAppendingPathComponent: @"deep"]
+  withIntermediateDirectories: YES attributes: nil error: NULL];
+    [[@"hidden" dataUsingEncoding: NSUTF8StringEncoding] writeToFile:
+     [lockedPath stringByAppendingPathComponent: @"deep/file.txt"] atomically: NO];
+    XCTAssertEqual(chmod([lockedPath fileSystemRepresentation], 0000), 0);
+
+    DirectoryScanner *scanner = [[[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: _fixtureRoot]
+                                                           usePhysicalSize: NO
+                                                        showPackageContents: NO] autorelease];
+    ScanResult *result = [scanner scanWithProgressHandler: nil];
+    XCTAssertNotNil(result.rootItem);
+    XCTAssertGreaterThanOrEqual([result.errors count], 1u);
+    ScanErrorEntry *entry = nil;
+    for ( ScanErrorEntry *candidate in result.errors )
+    {
+        if ( [[candidate path] isEqualToString: lockedPath] )
+            entry = candidate;
+    }
+    XCTAssertNotNil(entry);
+    XCTAssertTrue([[entry reason] length] > 0);
+    XCTAssertNotNil([self findRelativePath: @"sub/a.txt" inItem: result.rootItem]);
+
+    FSItem *locked = [self findRelativePath: @"locked" inItem: result.rootItem];
+    XCTAssertNotNil(locked);
+    XCTAssertTrue([locked isInaccessible]);
+
+    // document exposes the error summary and notification on refresh
+    FSItem *refRoot = [self scanFixture];
+    FileSystemDoc *doc = [self documentWithRoot: refRoot];
+    [doc refreshFileKindStatistics];
+    __block BOOL notified = NO;
+    id token = [[NSNotificationCenter defaultCenter] addObserverForName: ScanErrorsChangedNotification
+                                                                 object: doc
+                                                                  queue: nil
+                                                             usingBlock: ^(NSNotification *note) { notified = YES; }];
+    [doc refreshItem: nil];
+    [[NSNotificationCenter defaultCenter] removeObserver: token];
+    XCTAssertGreaterThanOrEqual([doc scanErrorCount], 1u);
+    XCTAssertTrue(notified);
+
+    chmod([lockedPath fileSystemRepresentation], 0755);
 }
 
 @end

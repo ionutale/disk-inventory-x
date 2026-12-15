@@ -71,6 +71,8 @@ typedef enum
 - (BOOL) isAlias;
 
 - (BOOL) exists;
+- (BOOL) isInaccessible;
+- (void) setInaccessible: (BOOL) inaccessible;
 
 - (BOOL) isRoot;
 - (FSItem*) parent;

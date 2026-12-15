@@ -33,7 +33,8 @@ NSString* FSItemLoadingFailedException = @"FSItemLoadingFailedException";
 enum
 {
     FSItemFlagDirectory = 1 << 0,
-    FSItemFlagPackage = 1 << 1
+    FSItemFlagPackage = 1 << 1,
+    FSItemFlagInaccessible = 1 << 2
 };
 
 
@@ -307,6 +308,19 @@ enum
 - (BOOL) exists
 {
 	return [[self fileURL] stillExists];
+}
+
+- (BOOL) isInaccessible
+{
+    return (_flags & FSItemFlagInaccessible) != 0;
+}
+
+- (void) setInaccessible: (BOOL) inaccessible
+{
+    if ( inaccessible )
+        _flags |= FSItemFlagInaccessible;
+    else
+        _flags &= ~FSItemFlagInaccessible;
 }
 
 - (NSImage*) iconWithSize: (unsigned) iconSize

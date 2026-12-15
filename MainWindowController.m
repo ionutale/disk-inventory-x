@@ -23,8 +23,13 @@
 #import "AppsForItem.h"
 #import "NSURL-Extensions.h"
 #import <dispatch/dispatch.h>
+#import "DirectoryScanner.h"
 
 @interface MainWindowController(Private)
+- (void) setupScanIssuesAccessory;
+- (void) updateScanIssuesUI;
+- (void) showScanIssues: (id) sender;
+- (void) scanErrorsChanged: (NSNotification *) notification;
 - (void) moveToTrashSheetDidDismiss: (NSWindow*) sheet returnCode: (int) returnCode contextInfo: (void*) contextInfo;
 - (void) finishMoveToTrash: (FSItem*) item
               originalURL: (NSURL*) originalURL
@@ -118,6 +123,106 @@
 	
     [_kindsDrawer toggle: self];
 	//[_selectionListDrawer toggle: self];
+}
+
+- (void) windowDidLoad
+{
+    [super windowDidLoad];
+    [self setupScanIssuesAccessory];
+    [[NSNotificationCenter defaultCenter] addObserver: self
+                                             selector: @selector(scanErrorsChanged:)
+                                                 name: ScanErrorsChangedNotification
+                                               object: nil];
+    [self updateScanIssuesUI];
+}
+
+- (void) dealloc
+{
+    [[NSNotificationCenter defaultCenter] removeObserver: self];
+    [_scanIssuesAccessoryController release];
+    [_scanIssuesButton release];
+    [super dealloc];
+}
+
+- (void) setupScanIssuesAccessory
+{
+    NSWindow *window = [self window];
+    if ( window == nil || _scanIssuesAccessoryController != nil )
+        return;
+    
+    NSButton *button = [[NSButton alloc] initWithFrame: NSMakeRect(0, 0, 250, 24)];
+    [button setBordered: NO];
+    [button setBezelStyle: NSBezelStyleRounded];
+    [button setFont: [NSFont systemFontOfSize: 11.0]];
+    [button setTarget: self];
+    [button setAction: @selector(showScanIssues:)];
+    [button setHidden: YES];
+    [button setAccessibilityLabel: NSLocalizedString(@"Scan issues", @"")];
+    _scanIssuesButton = [button retain];
+    
+    NSView *container = [[NSView alloc] initWithFrame: NSMakeRect(0, 0, 250, 28)];
+    [container addSubview: button];
+    [button setFrame: NSMakeRect(0, 2, 250, 24)];
+    [button release];
+    
+    NSTitlebarAccessoryViewController *accessory = [[NSTitlebarAccessoryViewController alloc] init];
+    [accessory setView: container];
+    [accessory setLayoutAttribute: NSLayoutAttributeRight];
+    _scanIssuesAccessoryController = [accessory retain];
+    [window addTitlebarAccessoryViewController: accessory];
+    [accessory release];
+    [container release];
+}
+
+- (void) updateScanIssuesUI
+{
+    FileSystemDoc *doc = [self document];
+    NSUInteger count = [doc scanErrorCount];
+    if ( count == 0 )
+    {
+        [_scanIssuesButton setHidden: YES];
+        [_scanIssuesButton setTitle: @""];
+        [_scanIssuesButton setToolTip: nil];
+        return;
+    }
+    
+    NSString *title = [NSString stringWithFormat: NSLocalizedString(@"\u26A0 %lu unreadable", @""), (unsigned long)count];
+    [_scanIssuesButton setTitle: title];
+    [_scanIssuesButton setHidden: NO];
+    [_scanIssuesButton setToolTip: NSLocalizedString(@"Show folders that could not be read", @"")];
+    [_scanIssuesButton setAccessibilityLabel: [NSString stringWithFormat: NSLocalizedString(@"%lu folders could not be read", @""), (unsigned long)count]];
+    [_scanIssuesButton sizeToFit];
+}
+
+- (void) scanErrorsChanged: (NSNotification *) notification
+{
+    [self updateScanIssuesUI];
+}
+
+- (void) showScanIssues: (id) sender
+{
+    FileSystemDoc *doc = [self document];
+    NSArray *errors = [doc scanErrors];
+    if ( [errors count] == 0 )
+        return;
+    
+    NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+    alert.messageText = [NSString stringWithFormat: NSLocalizedString(@"%lu folders or items could not be read", @""), (unsigned long)[errors count]];
+    NSMutableString *details = [NSMutableString string];
+    NSUInteger shown = 0;
+    for ( ScanErrorEntry *entry in errors )
+    {
+        if ( shown >= 25 )
+        {
+            [details appendFormat: NSLocalizedString(@"\n... and %lu more", @""), (unsigned long)([errors count] - shown)];
+            break;
+        }
+        [details appendFormat: @"%@ — %@\n", [entry path], [entry reason]];
+        shown++;
+    }
+    alert.informativeText = details;
+    [alert addButtonWithTitle: NSLocalizedString(@"OK", @"")];
+    [alert beginSheetModalForWindow: [self window] completionHandler: nil];
 }
 
 - (NSDrawer*) kindStatisticsDrawer
@@ -496,6 +601,9 @@
 
 - (void)windowWillClose:(NSNotification *)aNotification
 {
+	[[NSNotificationCenter defaultCenter] removeObserver: self
+	                                                name: ScanErrorsChangedNotification
+	                                              object: nil];
 	if ( [[aNotification object] isMainWindow]
 		&& [[InfoPanelController sharedController] panelIsVisible] )
 	{

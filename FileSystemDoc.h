@@ -89,6 +89,7 @@
 - (void) refreshFileKindStatistics;
 
 - (NSArray *) scanErrors;
+- (NSUInteger) scanErrorCount;
 
 @end
 
@@ -103,3 +104,4 @@ extern NSString *ViewOptionChangedNotification; //the name of the changed option
 extern NSString *ChangedViewOption;
 extern NSString *NewItem;
 extern NSString *OldItem;
+extern NSString *ScanErrorsChangedNotification;

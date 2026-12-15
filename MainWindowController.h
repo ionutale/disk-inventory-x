@@ -15,6 +15,8 @@
 	IBOutlet NSMenu *_openWithSubMenu;
     LoadingPanelController *_trashProgressController;
     BOOL _trashOperationInProgress;
+    NSTitlebarAccessoryViewController *_scanIssuesAccessoryController;
+    NSButton *_scanIssuesButton;
 }
 
 + (FileSystemDoc*) documentForView: (NSView*) view;

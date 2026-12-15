@@ -123,8 +123,10 @@ objectValueForTableColumn: (NSTableColumn *) tableColumn
 {
     NSString *columnTag = [tableColumn identifier];
     FSItem *fsItem = item;
-	
-	return [fsItem valueForKey: columnTag];
+    id value = [fsItem valueForKey: columnTag];
+    if ( [columnTag isEqualToString: @"displayName"] && [fsItem isInaccessible] )
+        return [NSString stringWithFormat: NSLocalizedString(@"%@ (unreadable)", @""), value];
+	return value;
 }
 
 - (BOOL) outlineView: (NSOutlineView *) outlineView
@@ -157,6 +159,10 @@ objectValueForTableColumn: (NSTableColumn *) tableColumn
 		//row height for default font is 17 pixels, so subtract 1
         NSImage *icon = [item iconWithSize: ( [outlineView rowHeight] -1 )];
         [cell setImage: icon];
+        if ( [item isInaccessible] )
+            [(NSTextFieldCell *)cell setTextColor: [NSColor systemOrangeColor]];
+        else
+            [(NSTextFieldCell *)cell setTextColor: [NSColor labelColor]];
     }
 }
 

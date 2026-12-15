@@ -397,7 +397,6 @@ static NSString *DIXStringFromFSRep(const char *rep)
 
         NSString *name = DIXStringFromFSRep(entry->fts_name);
         NSString *fullPath = DIXStringFromFSRep(entry->fts_path);
-
         if ( info == FTS_DNR || info == FTS_NS || info == FTS_ERR )
         {
             NSString *reason = nil;
@@ -407,21 +406,40 @@ static NSString *DIXStringFromFSRep(const char *rep)
                 reason = @"Item attributes could not be read";
             else
                 reason = @"Directory traversal error";
-            if ( info == FTS_DNR && entry->fts_statp != NULL )
+            if ( info == FTS_DNR )
             {
-                NSString *urlUTI = [[NSURL fileURLWithPath: fullPath] getStringValue: NSURLTypeIdentifierKey] ?: @"public.folder";
-                BOOL package = [[NSURL fileURLWithPath: fullPath] getBoolValue: NSURLIsPackageKey];
-                FSItem *item = [[FSItem alloc] initWithName: name
-                                                     parent: parent
-                                                   isFolder: YES
-                                                  isPackage: package
-                                                logicalSize: 0
-                                               physicalSize: 0
-                                                        uti: urlUTI
-                                             usePhysicalSize: _usePhysicalSize
-                                              setKindString: YES];
-                [item release];
-                progress.folders++;
+                // FTS may report FTS_D first and then FTS_DNR for the same unreadable directory.
+                FSItem *existing = nil;
+                for ( unsigned i = 0; i < [parent childCount]; i++ )
+                {
+                    FSItem *candidate = [parent childAtIndex: i];
+                    if ( [[candidate name] isEqualToString: name] )
+                    {
+                        existing = candidate;
+                        break;
+                    }
+                }
+                if ( existing != nil )
+                {
+                    [existing setInaccessible: YES];
+                }
+                else
+                {
+                    NSString *urlUTI = [[NSURL fileURLWithPath: fullPath] getStringValue: NSURLTypeIdentifierKey] ?: @"public.folder";
+                    BOOL package = [[NSURL fileURLWithPath: fullPath] getBoolValue: NSURLIsPackageKey];
+                    FSItem *item = [[FSItem alloc] initWithName: name
+                                                         parent: parent
+                                                       isFolder: YES
+                                                      isPackage: package
+                                                    logicalSize: 0
+                                                   physicalSize: 0
+                                                            uti: urlUTI
+                                                 usePhysicalSize: _usePhysicalSize
+                                                  setKindString: YES];
+                    [item setInaccessible: YES];
+                    [item release];
+                    progress.folders++;
+                }
             }
             [errors addObject: [ScanErrorEntry entryWithPath: fullPath reason: reason]];
             progress.errorCount = [errors count];

@@ -52,6 +52,7 @@ NSString *CollectFileKindStatisticsCanceledException = @"CollectFileKindStatisti
 - (void) postNotificationName: (NSString*) name oldItem: (FSItem*) old newItem:  (FSItem*) new;
 
 - (ScanResult *) runScanOfURL: (NSURL *) rootURL progressWindow: (NSWindow *) window;
+- (void) setScanErrors: (NSArray *) errors;
 
 @end
 
@@ -68,6 +69,7 @@ NSString *ViewOptionChangedNotification = @"ViewOptionsChangedNotification";
 NSString *ChangedViewOption = @"ChangedViewOption";
 NSString *NewItem = @"NewItem";
 NSString *OldItem = @"OldItem";
+NSString *ScanErrorsChangedNotification = @"ScanErrorsChangedNotification";
 
 @implementation FileSystemDoc
 
@@ -117,6 +119,20 @@ NSString *OldItem = @"OldItem";
 - (NSArray *) scanErrors
 {
     return _scanErrors;
+}
+
+- (NSUInteger) scanErrorCount
+{
+    return [_scanErrors count];
+}
+
+- (void) setScanErrors: (NSArray *) errors
+{
+    if ( _scanErrors == errors )
+        return;
+    [_scanErrors release];
+    _scanErrors = [errors copy];
+    [[NSNotificationCenter defaultCenter] postNotificationName: ScanErrorsChangedNotification object: self];
 }
 
 - (void) makeWindowControllers
@@ -279,8 +295,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
     _rootItem = [result.rootItem retain];
     [_rootItem setDelegate: self];
     
-    [_scanErrors release];
-    _scanErrors = [result.errors copy];
+    [self setScanErrors: result.errors];
     
     [self willChangeValueForKey: @"kindStatistics"];
     [_fileKindStatistics release];
@@ -624,8 +639,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 		[_rootItem release];
 		_rootItem = refreshedItem;
 		
-		[_scanErrors release];
-		_scanErrors = [result.errors copy];
+		[self setScanErrors: result.errors];
 		
 		[self willChangeValueForKey: @"kindStatistics"];
 		[_fileKindStatistics release];
@@ -648,6 +662,18 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 		
 		if ( !zoomedItemIsInvalid )
 			[self didChangeValueForKey: @"kindStatistics"];
+		
+		// replace error entries under the refreshed subtree
+		NSString *itemPath = [item path];
+		NSMutableArray *remainingErrors = [NSMutableArray array];
+		for ( ScanErrorEntry *entry in _scanErrors )
+		{
+			NSString *errorPath = [entry path];
+			if ( ![errorPath isEqualToString: itemPath] && ![errorPath hasPrefix: [itemPath stringByAppendingString: @"/"]] )
+				[remainingErrors addObject: entry];
+		}
+		[remainingErrors addObjectsFromArray: result.errors];
+		[self setScanErrors: remainingErrors];
 	}
 	
 	//if current zoomed item got invalid, zoom out as far as necessary
