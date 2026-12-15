@@ -9,6 +9,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <sys/mount.h>
 
 static NSString *DIXDeleteStringFromFSRep(const char *rep)
 {
@@ -16,7 +17,7 @@ static NSString *DIXDeleteStringFromFSRep(const char *rep)
         return @"";
     NSString *string = [[NSString alloc] initWithBytes: rep length: strlen(rep) encoding: NSUTF8StringEncoding];
     if ( string == nil )
-        string = [[NSFileManager defaultManager] stringWithFileSystemRepresentation: rep length: strlen(rep)];
+        return [[NSFileManager defaultManager] stringWithFileSystemRepresentation: rep length: strlen(rep)];
     return [string autorelease];
 }
 
@@ -112,7 +113,15 @@ static NSError *DIXPOSIXError(int err)
 
 - (BOOL) deleteItemWithError: (NSError **) error progressHandler: (DirectoryDeleterProgressBlock) handler
 {
-    NSString *rootPath = [_url path];
+    NSString *rootPath = [[_url path] stringByStandardizingPath];
+    if ( ![_url isFileURL] || rootPath.length == 0 || ![rootPath isAbsolutePath]
+         || [rootPath isEqualToString: @"/"] )
+    {
+        if ( error != NULL )
+            *error = DIXPOSIXError(EPERM);
+        return NO;
+    }
+
     const char *rootCString = [rootPath fileSystemRepresentation];
     struct stat rootStat;
     if ( rootCString == NULL || lstat(rootCString, &rootStat) != 0 )
@@ -125,9 +134,22 @@ static NSError *DIXPOSIXError(int err)
         return NO;
     }
 
+    struct statfs rootFS;
+    if ( statfs(rootCString, &rootFS) == 0 )
+    {
+        NSString *mountPoint = [[NSString stringWithFileSystemRepresentation: rootFS.f_mntonname
+                                                                     length: strlen(rootFS.f_mntonname)] stringByStandardizingPath];
+        if ( mountPoint.length > 0 && [rootPath isEqualToString: mountPoint] )
+        {
+            if ( error != NULL )
+                *error = DIXPOSIXError(EPERM);
+            return NO;
+        }
+    }
+
     char *pathCopy = strdup(rootCString);
     char *paths[2] = { pathCopy, NULL };
-    FTS *fts = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+    FTS *fts = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, NULL);
     if ( fts == NULL )
     {
         int err = errno;
@@ -144,6 +166,14 @@ static NSError *DIXPOSIXError(int err)
     {
         if ( [self isCancelled] )
         {
+            success = NO;
+            break;
+        }
+
+        if ( entry->fts_level > 0 && entry->fts_statp != NULL
+             && entry->fts_statp->st_dev != rootStat.st_dev )
+        {
+            firstError = DIXPOSIXError(EXDEV);
             success = NO;
             break;
         }
@@ -174,7 +204,7 @@ static NSError *DIXPOSIXError(int err)
             int err = (info == FTS_DNR) ? EACCES : entry->fts_errno;
             if ( err == 0 )
                 err = EIO;
-            firstError = [DIXPOSIXError(err) retain];
+            firstError = DIXPOSIXError(err);
             success = NO;
             break;
         }
@@ -192,7 +222,7 @@ static NSError *DIXPOSIXError(int err)
             int err = errno;
             if ( err != ENOENT )
             {
-                firstError = [DIXPOSIXError(err) retain];
+                firstError = DIXPOSIXError(err);
                 success = NO;
                 break;
             }
@@ -228,7 +258,13 @@ static NSError *DIXPOSIXError(int err)
             // something remains (e.g. a directory that could not be removed)
             success = NO;
             if ( firstError == nil )
-                firstError = [DIXPOSIXError(EIO) retain];
+                firstError = DIXPOSIXError(EIO);
+        }
+        else if ( errno != ENOENT && errno != ENOTDIR )
+        {
+            success = NO;
+            if ( firstError == nil )
+                firstError = DIXPOSIXError(errno);
         }
     }
 
@@ -243,14 +279,13 @@ static NSError *DIXPOSIXError(int err)
     else if ( error != NULL )
     {
         if ( firstError != nil )
-            *error = [firstError autorelease];
+            *error = firstError;
         else if ( [self isCancelled] )
             *error = [NSError errorWithDomain: NSCocoaErrorDomain code: NSUserCancelledError userInfo: nil];
         else
             *error = DIXPOSIXError(EIO);
     }
 
-    [firstError release];
     free(pathCopy);
     return success;
 }

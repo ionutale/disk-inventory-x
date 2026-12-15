@@ -41,6 +41,7 @@
     NSArray *_scanErrors;
     NSArray *_scanSkippedPaths;
     NSMutableDictionary *_lazyKindItems;
+    NSMutableDictionary *_lazyKindItemsByKind;
     NSSet *_lazyAllKindItems;
 }
 
@@ -116,3 +117,8 @@ extern NSString *ChangedViewOption;
 extern NSString *NewItem;
 extern NSString *OldItem;
 extern NSString *ScanErrorsChangedNotification;
+
+// Tracks cancellation of an initial document load so the document controller
+// can suppress error alerts for user-requested cancellation.
+BOOL DIXConsumeCancelledOpenFlag(void);
+void DIXClearCancelledOpenFlag(void);

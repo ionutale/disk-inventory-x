@@ -23,7 +23,7 @@ static NSCache *gAppsResultCache = nil;
 static NSOperationQueue *gAppsLookupQueue = nil;
 static NSMutableSet *gAppsPendingKeys = nil;
 
-@interface AppsForItem(Private)
+@interface AppsForItem ()
 
 + (NSString *) cacheKeyForURL: (NSURL *) url;
 + (NSDictionary *) performLookupForURL: (NSURL *) url;
@@ -60,31 +60,32 @@ static NSMutableSet *gAppsPendingKeys = nil;
     }
 }
 
-+ (NSString *) cacheKeyForURL: (NSURL *) url
++ (id) appsForItemURL: (NSURL*) url
+{
+    return [self appsForItemURL: url cacheKeyHint: nil];
+}
+
++ (id) appsForItemURL: (NSURL*) url cacheKeyHint: (NSString*) hint
 {
     if ( url == nil )
         return nil;
-    NSString *uti = [url getStringValue: NSURLTypeIdentifierKey];
-    BOOL isDirectory = [url isDirectory];
-    if ( [uti length] == 0 )
-        uti = [[url pathExtension] lowercaseString];
-    if ( [uti length] == 0 )
-        uti = [url path];
-    return [NSString stringWithFormat: @"%@|%d", uti ?: @"", isDirectory ? 1 : 0];
-}
-
-+ (id) appsForItemURL: (NSURL*) url
-{
-    NSString *key = [self cacheKeyForURL: url];
+    NSString *key = [hint length] > 0 ? [hint copy] : [[self cacheKeyForURL: url] copy];
     if ( key != nil )
     {
         AppsForItem *cached = [gAppsInstanceCache objectForKey: key];
         if ( cached != nil )
+        {
+            [key release];
             return cached;
+        }
     }
     AppsForItem *appsForFile = [[[self alloc] initWithItemURL: url] autorelease];
     if ( key != nil )
+    {
+        [appsForFile->_cacheKey release];
+        appsForFile->_cacheKey = key;
         [gAppsInstanceCache setObject: appsForFile forKey: key];
+    }
     return appsForFile;
 }
 
@@ -152,12 +153,25 @@ static NSMutableSet *gAppsPendingKeys = nil;
 
 + (void) openItemURL: (NSURL*) itemURL withAppURL: (NSURL*) appURL
 {
-	[[NSWorkspace sharedWorkspace] openFile: [itemURL path] withApplication: [appURL path]];
+    if ( itemURL == nil || appURL == nil )
+        return;
+    NSWorkspaceOpenConfiguration *configuration = [NSWorkspaceOpenConfiguration configuration];
+    [[NSWorkspace sharedWorkspace] openURLs: @[ itemURL ]
+                      withApplicationAtURL: appURL
+                             configuration: configuration
+                         completionHandler: nil];
 }
 
-@end
-
-@implementation AppsForItem(Private)
++ (NSString *) cacheKeyForURL: (NSURL *) url
+{
+    if ( url == nil )
+        return nil;
+    // Avoid resource-value I/O on the main thread: extension is a cheap stable key.
+    NSString *ext = [[url pathExtension] lowercaseString];
+    if ( [ext length] == 0 )
+        ext = @"__no_extension__";
+    return ext;
+}
 
 + (BOOL) appURLIsUsable: (NSURL *) appURL
 {
@@ -220,6 +234,8 @@ static NSMutableSet *gAppsPendingKeys = nil;
     @synchronized( gAppsPendingKeys )
     {
         if ( [gAppsPendingKeys containsObject: key] )
+            return;
+        if ( [gAppsPendingKeys count] >= 64 )
             return;
         [gAppsPendingKeys addObject: key];
     }

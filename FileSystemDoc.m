@@ -71,6 +71,20 @@ NSString *NewItem = @"NewItem";
 NSString *OldItem = @"OldItem";
 NSString *ScanErrorsChangedNotification = @"ScanErrorsChangedNotification";
 
+static BOOL g_cancelledOpenFlag = NO;
+
+BOOL DIXConsumeCancelledOpenFlag(void)
+{
+    BOOL value = g_cancelledOpenFlag;
+    g_cancelledOpenFlag = NO;
+    return value;
+}
+
+void DIXClearCancelledOpenFlag(void)
+{
+    g_cancelledOpenFlag = NO;
+}
+
 @implementation FileSystemDoc
 
 - (id)init
@@ -89,7 +103,14 @@ NSString *ScanErrorsChangedNotification = @"ScanErrorsChangedNotification";
 		[sharedDefsController addObserver: self
 							   forKeyPath: [@"values." stringByAppendingString: ShareKindColors]
 								  options: 0
-								  context: ShareKindColors];		
+								  context: ShareKindColors];
+        NSArray *optionKeys = @[ ShowPackageContents, ShowFreeSpace, ShowOtherSpace,
+                                 ShowPhysicalFileSize, IgnoreCreatorCode ];
+        for ( NSString *key in optionKeys )
+            [sharedDefsController addObserver: self
+                                   forKeyPath: [@"values." stringByAppendingString: key]
+                                      options: 0
+                                      context: (__bridge void *)key];
     }
     return self;
 }
@@ -100,6 +121,8 @@ NSString *ScanErrorsChangedNotification = @"ScanErrorsChangedNotification";
 	
 	NSUserDefaultsController *sharedDefsController = [NSUserDefaultsController sharedUserDefaultsController];
 	[sharedDefsController removeObserver: self forKeyPath: [@"values." stringByAppendingString: ShareKindColors]];
+    for ( NSString *key in @[ ShowPackageContents, ShowFreeSpace, ShowOtherSpace, ShowPhysicalFileSize, IgnoreCreatorCode ] )
+        [sharedDefsController removeObserver: self forKeyPath: [@"values." stringByAppendingString: key]];
 	
 	[_viewOptions release];
     [_fileKindStatistics release];
@@ -114,6 +137,7 @@ NSString *ScanErrorsChangedNotification = @"ScanErrorsChangedNotification";
     [_scanErrors release];
     [_scanSkippedPaths release];
     [_lazyKindItems release];
+    [_lazyKindItemsByKind release];
     [_lazyAllKindItems release];
 	
     [super dealloc];
@@ -179,19 +203,27 @@ NSString *ScanErrorsChangedNotification = @"ScanErrorsChangedNotification";
 
 static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 {
-    if ( [path length] <= maxLength )
+    if ( [path length] <= maxLength || maxLength < 4 )
         return path;
     NSUInteger keep = (maxLength - 3) / 2;
-    return [NSString stringWithFormat: NSLocalizedString(@"%@...%@", @""),
-            [path substringToIndex: keep],
-            [path substringFromIndex: [path length] - keep]];
+    NSRange headRange = [path rangeOfComposedCharacterSequencesForRange: NSMakeRange(0, keep)];
+    NSRange tailRange = [path rangeOfComposedCharacterSequencesForRange: NSMakeRange([path length] - keep, keep)];
+    NSString *head = [path substringToIndex: NSMaxRange(headRange) <= [path length] ? NSMaxRange(headRange) : keep];
+    NSUInteger tailStart = tailRange.location;
+    if ( tailStart > [path length] )
+        tailStart = [path length];
+    NSString *tail = [path substringFromIndex: tailStart];
+    return [NSString stringWithFormat: NSLocalizedString(@"%@...%@", @""), head, tail];
 }
 
 - (ScanResult *) runScanOfURL: (NSURL *) rootURL progressWindow: (NSWindow *) window
 {
     NSAssert( _progressController == nil, @"progress panel wasn't destroyed after last use" );
     if ( window != nil )
+    {
         _progressController = [[LoadingPanelController alloc] initAsSheetForWindow: window];
+        [_progressController setOperationMode: LoadingPanelOperationModeRefresh];
+    }
     else
         _progressController = [[LoadingPanelController alloc] init];
     [_progressController setMessageTextImmediately: NSLocalizedString(@"Preparing scan...", @"")];
@@ -271,7 +303,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
     _progressController = nil;
     
     [condition lock];
-    ScanResult *finalResult = [[scanResult retain] autorelease];
+    ScanResult *finalResult = scanResult;
     scanResult = nil;
     [condition unlock];
     [condition release];
@@ -280,7 +312,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
     _activeScanner = nil;
     [scanner release];
     
-    return finalResult;
+    return [finalResult autorelease];
 }
 
 - (BOOL) readFromFile: (NSString *) folder ofType: (NSString *) docType
@@ -301,6 +333,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
     if ( result == nil || result.cancelled )
     {
         LOG( @"scan cancelled" );
+        g_cancelledOpenFlag = YES;
         return NO;
     }
     
@@ -323,6 +356,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
     [_fileKindStatistics release];
     _fileKindStatistics = [result.kindStatistics retain];
     [self didChangeValueForKey: @"kindStatistics"];
+    [self invalidateLazyKindItems];
     [self reserveColorsForLargestKinds];
     
     g_fileCount = (unsigned)result.files;
@@ -447,15 +481,10 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 
 - (void) setIgnoreCreatorCode: (BOOL) ignoreIt
 {
-    /*
-	[[self viewOptions] setIgnoreCreatorCode: ignoreIt];
-	
-	[[self rootItem] setKindStringIgnoringCreatorCode: ignoreIt includeChilds: YES];
-	
-	[self refreshFileKindStatistics];
-	
-	[self postViewOptionChangedNotificationForOption: IgnoreCreatorCode];
-     */
+    if ( [[self viewOptions] ignoreCreatorCode] == ignoreIt )
+        return;
+    [[self viewOptions] setIgnoreCreatorCode: ignoreIt];
+    [self postViewOptionChangedNotificationForOption: IgnoreCreatorCode];
 }
 
 //helper method; returns YES/NO for packages in dependency of the showPackageContents-Flag
@@ -536,9 +565,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 	//in this case, we won't see the trashed item, as we are not showing the trash folder currently 
 	if ( newFileInTrash != nil )
 	{
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSURL *trashURL = [fm URLForDirectory:NSTrashDirectory inDomain:NSUserDomainMask appropriateForURL:originalURL create:NO error:nil];
-        
+        NSURL *trashURL = [newFileInTrash URLByDeletingLastPathComponent];
         if ( trashURL != nil )
             trashItem = [[self rootItem] findItemByAbsolutePath: [trashURL path] allowAncestors: NO];
 	}
@@ -611,13 +638,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
         FSItem *trashItem = nil;
         if ( newFileInTrash != nil )
         {
-            NSFileManager *fm = [NSFileManager defaultManager];
-            NSURL *originalURL = [item fileURL];
-            NSURL *trashURL = [fm URLForDirectory: NSTrashDirectory
-                                          inDomain: NSUserDomainMask
-                                 appropriateForURL: originalURL
-                                              create: NO
-                                               error: nil];
+            NSURL *trashURL = [newFileInTrash URLByDeletingLastPathComponent];
             if ( trashURL != nil )
                 trashItem = [[self rootItem] findItemByAbsolutePath: [trashURL path] allowAncestors: NO];
         }
@@ -698,7 +719,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 	{
 		//the folder/volume which we are showing doesn't exist anymore!
 		[self setSelectedItem: nil];
-        NSString *msg = [NSString stringWithFormat: @"\"%@\" does not exist any more.", [[self rootItem] displayPath]];
+        NSString *msg = [NSString stringWithFormat: NSLocalizedString(@"\"%@\" does not exist any more.", @""), [[self rootItem] displayPath]];
         NSString *subMsg = NSLocalizedString( @"The folder will remain visible in Disk Inventory X, but the files cannot be accessed (e.g. shown in the Finder).",@"");
         
         NSBeginInformationalAlertSheet( msg,
@@ -740,6 +761,15 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 	
 	FSItem *refreshedItem = [result.rootItem retain];
 	[refreshedItem setDelegate: self];
+
+    FSItem *oldZoomedItem = [[[self zoomedItem] retain] autorelease];
+    NSMutableArray *oldZoomPaths = [NSMutableArray array];
+    for ( FSItem *stackItem in _zoomStack )
+    {
+        NSString *stackPath = [stackItem path];
+        if ( stackPath != nil )
+            [oldZoomPaths addObject: stackPath];
+    }
 	
 	//invalidate selection before replacing the item tree
 	if ( [self selectedItem] != nil )
@@ -750,7 +780,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 	{
         FSItem *oldRoot = [[_rootItem retain] autorelease];
         [_rootItem release];
-		_rootItem = refreshedItem;
+		_rootItem = [refreshedItem retain];
         change = [FSItemChange replaceChangeForOldItem: oldRoot newItem: refreshedItem parent: nil index: 0];
 		
 		[self setScanErrors: result.errors];
@@ -760,25 +790,25 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 		[_fileKindStatistics release];
 		_fileKindStatistics = [result.kindStatistics retain];
 		[self didChangeValueForKey: @"kindStatistics"];
+        [self invalidateLazyKindItems];
 		[self reserveColorsForLargestKinds];
 	}
 	else
 	{
 		//update file kind statistics
-		if ( !zoomedItemIsInvalid )
-			[self willChangeValueForKey: @"kindStatistics"];
+		[self willChangeValueForKey: @"kindStatistics"];
 		
 		[self removeItemFromFileKindStatistic: item includingChilds: YES];
 		
 		FSItem *parent = [item parent];
 		[parent replaceChild: item withItem: refreshedItem updateParent: YES];
+        [self invalidateLazyKindItems];
         NSUInteger newIndex = [parent indexOfChild: refreshedItem];
         change = [FSItemChange replaceChangeForOldItem: item newItem: refreshedItem parent: parent index: newIndex];
 		
 		[self addItemToFileKindStatistic: refreshedItem includingChilds: YES];
 		
-		if ( !zoomedItemIsInvalid )
-			[self didChangeValueForKey: @"kindStatistics"];
+		[self didChangeValueForKey: @"kindStatistics"];
 		
 		// replace error entries under the refreshed subtree
 		NSString *itemPath = [item path];
@@ -802,30 +832,39 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 		[self setScanSkippedPaths: remainingSkipped];
 	}
 	
-	//if current zoomed item got invalid, zoom out as far as necessary
-	if ( zoomedItemIsInvalid )
-	{
-		FSItem *newZoomItem = item;
-		//zoom to an ancestor of "item" which is in the zoom stack
-		while ( [_zoomStack indexOfObjectIdenticalTo: newZoomItem] == NSNotFound && newZoomItem != nil )
-			newZoomItem = [newZoomItem parent];
-		
-		//will posts a notification about the change
-		[self zoomOutToItem: newZoomItem];
-        [[NSNotificationCenter defaultCenter] postNotificationName: FSItemsChangedNotification
-                                                            object: self
-                                                          userInfo: [NSDictionary dictionaryWithObject: [FSItemChange reloadChange] forKey: FSItemChangeKey]];
-	}
-	else
-	{
-		if ( [_zoomStack lastObject] == item )
-			[_zoomStack replaceObjectAtIndex: ([_zoomStack count]-1) withObject: refreshedItem];
-		
-		//notify observers of the change
-		[[NSNotificationCenter defaultCenter] postNotificationName: FSItemsChangedNotification
-                                                            object: self
-                                                          userInfo: [NSDictionary dictionaryWithObject: change forKey: FSItemChangeKey]];
-	}
+	// Remap the zoom stack into the refreshed tree. Paths that disappeared are dropped;
+	// the deepest surviving ancestor becomes the zoomed item.
+    NSMutableArray *mappedZoomStack = [NSMutableArray array];
+    FSItem *newRootItem = [self rootItem];
+    for ( NSString *zoomPath in oldZoomPaths )
+    {
+        FSItem *mappedItem = [newRootItem findItemByAbsolutePath: zoomPath allowAncestors: NO];
+        if ( mappedItem == nil || mappedItem == newRootItem )
+            break;
+        [mappedZoomStack addObject: mappedItem];
+    }
+    [_zoomStack removeAllObjects];
+    [_zoomStack addObjectsFromArray: mappedZoomStack];
+    FSItem *newZoomedItem = [self zoomedItem];
+    BOOL zoomChanged = (newZoomedItem != oldZoomedItem);
+
+    if ( zoomChanged )
+    {
+        // The zoomed subtree may have changed even when the old zoomed item was removed.
+        // A plain model-change notification makes TreeMapView reload instead of animating
+        // from a detached renderer path.
+        change = [FSItemChange replaceChangeForOldItem: oldZoomedItem
+                                              newItem: newZoomedItem
+                                               parent: nil
+                                                index: 0];
+    }
+
+	//notify observers of the change
+	[[NSNotificationCenter defaultCenter] postNotificationName: FSItemsChangedNotification
+                                                        object: self
+                                                      userInfo: [NSDictionary dictionaryWithObject: change forKey: FSItemChangeKey]];
+
+    (void)zoomedItemIsInvalid;
 	
 	//set selection
 	if ( selectedItemPath != nil )
@@ -1020,32 +1059,66 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 - (void) invalidateLazyKindItems
 {
     [_lazyKindItems removeAllObjects];
+    [_lazyKindItemsByKind release];
+    _lazyKindItemsByKind = nil;
     [_lazyAllKindItems release];
     _lazyAllKindItems = nil;
+}
+
+- (void) buildLazyKindItemCachesIfNeeded
+{
+    if ( _lazyAllKindItems != nil && _lazyKindItemsByKind != nil )
+        return;
+    NSMutableDictionary *byKind = [NSMutableDictionary dictionary];
+    NSMutableSet *allItems = [NSMutableSet set];
+    FSItem *root = [self zoomedItem];
+    if ( root != nil )
+    {
+        NSMutableArray *stack = [NSMutableArray arrayWithObject: root];
+        while ( [stack count] > 0 )
+        {
+            FSItem *item = [stack lastObject];
+            [stack removeLastObject];
+            if ( [self itemIsNode: item] )
+            {
+                for ( unsigned i = 0; i < [item childCount]; i++ )
+                    [stack addObject: [item childAtIndex: i]];
+            }
+            else
+            {
+                [allItems addObject: item];
+                NSString *itemKind = [item kindName];
+                if ( itemKind == nil )
+                    itemKind = @"";
+                NSMutableSet *kindSet = [byKind objectForKey: itemKind];
+                if ( kindSet == nil )
+                {
+                    kindSet = [NSMutableSet set];
+                    [byKind setObject: kindSet forKey: itemKind];
+                }
+                [kindSet addObject: item];
+            }
+        }
+    }
+    [_lazyKindItemsByKind release];
+    _lazyKindItemsByKind = [byKind mutableCopy];
+    [_lazyAllKindItems release];
+    _lazyAllKindItems = [allItems copy];
 }
 
 - (NSSet *) itemsForKind: (NSString *) kindName
 {
     if ( kindName == nil )
         return [NSSet set];
-    if ( _lazyKindItems == nil )
-        _lazyKindItems = [[NSMutableDictionary alloc] init];
-    NSSet *items = [_lazyKindItems objectForKey: kindName];
-    if ( items == nil )
-    {
-        items = [self collectKindItemsMatchingKindName: kindName];
-        if ( items == nil )
-            items = [NSSet set];
-        [_lazyKindItems setObject: items forKey: kindName];
-    }
-    return items;
+    [self buildLazyKindItemCachesIfNeeded];
+    NSSet *items = [_lazyKindItemsByKind objectForKey: kindName];
+    return items != nil ? items : [NSSet set];
 }
 
 - (NSSet *) allItemsForKindStatistics
 {
-    if ( _lazyAllKindItems == nil )
-        _lazyAllKindItems = [[self collectKindItemsMatchingKindName: nil] retain];
-    return _lazyAllKindItems;
+    [self buildLazyKindItemCachesIfNeeded];
+    return _lazyAllKindItems != nil ? _lazyAllKindItems : [NSSet set];
 }
 
 - (FileTypeColors*) fileTypeColors
@@ -1150,7 +1223,39 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 		_kindColors = nil;
 		
 		[self reserveColorsForLargestKinds];
+        return;
 	}
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if ( context == (__bridge void *)ShowPackageContents )
+    {
+        BOOL value = [defaults boolForKey: ShowPackageContents];
+        if ( [self showPackageContents] != value )
+            [self setShowPackageContents: value];
+    }
+    else if ( context == (__bridge void *)ShowFreeSpace )
+    {
+        BOOL value = [defaults boolForKey: ShowFreeSpace];
+        if ( [self showFreeSpace] != value )
+            [self setShowFreeSpace: value];
+    }
+    else if ( context == (__bridge void *)ShowOtherSpace )
+    {
+        BOOL value = [defaults boolForKey: ShowOtherSpace];
+        if ( [self showOtherSpace] != value )
+            [self setShowOtherSpace: value];
+    }
+    else if ( context == (__bridge void *)ShowPhysicalFileSize )
+    {
+        BOOL value = [defaults boolForKey: ShowPhysicalFileSize];
+        if ( [self showPhysicalFileSize] != value )
+            [self setShowPhysicalFileSize: value];
+    }
+    else if ( context == (__bridge void *)IgnoreCreatorCode )
+    {
+        BOOL value = [defaults boolForKey: IgnoreCreatorCode];
+        if ( [self ignoreCreatorCode] != value )
+            [self setIgnoreCreatorCode: value];
+    }
 }
 
 @end

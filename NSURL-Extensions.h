@@ -45,6 +45,7 @@ FOUNDATION_EXPORT NSNumber * _Nullable DIXSelectNumberValue(NSNumber * _Nullable
 
 - (BOOL) stillExists; //works only for file URLs
 - (BOOL) residesInDirectoryURL: (NSURL*_Nonnull) parentDir;
+- (BOOL) isDescendantOfDirectoryURL: (NSURL*_Nonnull) ancestorDir;
 
 // volume info
 - (BOOL) isLocalVolume;

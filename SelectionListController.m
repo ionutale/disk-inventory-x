@@ -30,6 +30,9 @@
 - (void) startProgressAnimation;
 - (void) stopProgressAnimation;
 - (BOOL) progressAnimationIsRunning;
+- (void) notifySearchResultsChanged;
+- (void) clearDisplayedSearchResults;
+- (void) documentItemsChanged: (NSNotification *) notification;
 
 @end
 
@@ -46,6 +49,10 @@
                            selector: @selector(windowWillClose:)
                                name: NSWindowWillCloseNotification
                              object: [_windowController window]];
+    [notificationCenter addObserver: self
+                           selector: @selector(documentItemsChanged:)
+                               name: FSItemsChangedNotification
+                             object: [self document]];
 
     _searchQueue = [[NSOperationQueue alloc] init];
     [_searchQueue setMaxConcurrentOperationCount: 1];
@@ -97,7 +104,26 @@
 {
     [super rearrangeObjects];
     if ( ![NSString isEmptyString: [self searchString]] )
+    {
+        [self clearDisplayedSearchResults];
         [self scheduleSearchAfterDelay: 0.0];
+    }
+}
+
+- (void) notifySearchResultsChanged
+{
+    [self willChangeValueForKey: @"arrangedObjects"];
+    [self didChangeValueForKey: @"arrangedObjects"];
+}
+
+- (void) clearDisplayedSearchResults
+{
+    if ( _searchResults == nil )
+        return;
+    [_searchResults release];
+    _searchResults = nil;
+    _searchActive = NO;
+    [self notifySearchResultsChanged];
 }
 
 - (id) collectionModel
@@ -120,10 +146,13 @@
 
 - (void) setSearchString: (NSString*) newSearchString
 {
-    if ( _serachString != newSearchString )
+    BOOL changed = ( _serachString != newSearchString )
+        && !( _serachString != nil && newSearchString != nil && [_serachString isEqualToString: newSearchString] );
+    if ( changed )
 	{
         [_serachString autorelease];
         _serachString = [newSearchString copy];
+        [self clearDisplayedSearchResults];
     }
     if ( ![NSString isEmptyString: _serachString] )
         [self scheduleSearchAfterDelay: 0.2];
@@ -153,6 +182,7 @@
             [_lastSearchSourceItems release];
             _lastSearchSourceItems = nil;
             _searchSourceVersion++;
+            [self clearDisplayedSearchResults];
             if ( ![NSString isEmptyString: [self searchString]] )
                 [self scheduleSearchAfterDelay: 0.0];
         }
@@ -162,6 +192,7 @@
 - (IBAction) searchInAll: (id) sender
 {
 	_indexToSearch = FSItemIndexAll;
+	[self clearDisplayedSearchResults];
 	if ( ![NSString isEmptyString: [self searchString]] )
 		[self scheduleSearchAfterDelay: 0.0];
 }
@@ -169,6 +200,7 @@
 - (IBAction) searchInNames: (id) sender
 {
 	_indexToSearch = FSItemIndexName;
+	[self clearDisplayedSearchResults];
 	if ( ![NSString isEmptyString: [self searchString]] )
 		[self scheduleSearchAfterDelay: 0.0];
 }
@@ -176,6 +208,7 @@
 - (IBAction) searchInKindNames: (id) sender
 {
 	_indexToSearch = FSItemIndexKind;
+	[self clearDisplayedSearchResults];
 	if ( ![NSString isEmptyString: [self searchString]] )
 		[self scheduleSearchAfterDelay: 0.0];
 }
@@ -183,6 +216,7 @@
 - (IBAction) searchInPaths: (id) sender
 {
 	_indexToSearch = FSItemIndexPath;
+	[self clearDisplayedSearchResults];
 	if ( ![NSString isEmptyString: [self searchString]] )
 		[self scheduleSearchAfterDelay: 0.0];
 }
@@ -282,14 +316,29 @@
         [_lastCollectionModel release];
         _lastCollectionModel = [collection retain];
         [_lastSearchSourceItems release];
+        NSArray *objects = nil;
         if ( [collection isKindOfClass: [NSArray class]] )
-            _lastSearchSourceItems = [collection copy];
+            objects = collection;
         else if ( [collection respondsToSelector: @selector(allObjects)] )
-            _lastSearchSourceItems = [[collection allObjects] copy];
+            objects = [collection allObjects];
         else if ( [collection respondsToSelector: @selector(allValues)] )
-            _lastSearchSourceItems = [[[collection allValues] allObjects] copy];
+            objects = [[collection allValues] allObjects];
         else
-            _lastSearchSourceItems = [[[collection objectEnumerator] allObjects] copy];
+            objects = [[collection objectEnumerator] allObjects];
+        NSMutableArray *entries = [NSMutableArray arrayWithCapacity: [objects count]];
+        for ( id object in objects )
+        {
+            if ( ![object isKindOfClass: [FSItem class]] )
+                continue;
+            FSItem *item = (FSItem *)object;
+            if ( [item isSpecialItem] )
+                continue;
+            [entries addObject: [FSItemIndexEntry entryWithItem: item
+                                                    displayName: [item searchDisplayName]
+                                                    displayPath: [item path]
+                                                       kindName: [item kindName]]];
+        }
+        _lastSearchSourceItems = [entries copy];
         _searchSourceVersion++;
     }
     
@@ -315,13 +364,14 @@
             
             if ( _backgroundIndex == nil || _backgroundIndexVersion != version )
             {
+                // Build/resume the source-version index independently of query tokens so
+                // typing does not cancel and restart the full index build.
                 [_backgroundIndex release];
                 _backgroundIndex = [[FSItemIndex alloc] initWithKindStatistics: kindStatistics itemProvider: nil];
-                _backgroundIndexVersion = version;
-                [_backgroundIndex addItemsFromArray: items cancelChecker: ^BOOL{
-                    return token != __atomic_load_n(&_searchToken, __ATOMIC_RELAXED);
+                [_backgroundIndex addEntriesFromArray: items cancelChecker: ^BOOL{
+                    return version != __atomic_load_n(&_searchSourceVersion, __ATOMIC_RELAXED);
                 }];
-                if ( token != __atomic_load_n(&_searchToken, __ATOMIC_RELAXED) )
+                if ( version != __atomic_load_n(&_searchSourceVersion, __ATOMIC_RELAXED) )
                 {
                     [_backgroundIndex release];
                     _backgroundIndex = nil;
@@ -331,6 +381,14 @@
                     [query release];
                     return;
                 }
+                _backgroundIndexVersion = version;
+            }
+            if ( token != __atomic_load_n(&_searchToken, __ATOMIC_RELAXED) )
+            {
+                [items release];
+                [kindStatistics release];
+                [query release];
+                return;
             }
             
             NSArray *results = [[_backgroundIndex searchItems: query inIndex: scope] retain];
@@ -355,9 +413,28 @@
     }];
 }
 
+- (void) documentItemsChanged: (NSNotification *) notification
+{
+    __atomic_store_n(&_searchToken, ++_searchToken, __ATOMIC_RELAXED);
+    _searchSourceVersion++;
+    [_lastCollectionModel release];
+    _lastCollectionModel = nil;
+    [_lastSearchSourceItems release];
+    _lastSearchSourceItems = nil;
+    [_searchResults release];
+    _searchResults = nil;
+    _searchActive = NO;
+    _searchPending = NO;
+    [self stopProgressAnimation];
+    [self notifySearchResultsChanged];
+    if ( ![NSString isEmptyString: [self searchString]] )
+        [self scheduleSearchAfterDelay: 0.0];
+}
+
 - (void) windowWillClose: (NSNotification*) notification
 {
     [self cancelPendingSearchTimer];
+    _searchSourceVersion++;
     __atomic_store_n(&_searchToken, INT64_MAX, __ATOMIC_RELAXED);
     [_searchQueue cancelAllOperations];
     [_kindsPopupController removeObserver: self forKeyPath: @"arrangedObjects"];

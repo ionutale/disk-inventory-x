@@ -206,3 +206,22 @@
 "Treemap" = "Carte arborescente";
 
 "%@...%@" = "%@...%@";
+
+/* cancel/delete progress strings */
+"%lu folders could not be read" = "Impossible de lire %lu dossiers";
+"%lu item(s) moved to the Trash, %lu permanently deleted." = "%lu élément(s) déplacé(s) dans la corbeille, %lu supprimé(s) définitivement.";
+"%lu items were skipped" = "%lu éléments ignorés";
+"%lu moved to the Trash, %lu permanently deleted, %lu remaining." = "%lu déplacé(s) dans la corbeille, %lu supprimé(s) définitivement, %lu restant(s).";
+"Cancel delete" = "Annuler la suppression";
+"Cancel refresh" = "Annuler l'actualisation";
+"Delete progress" = "Progression de la suppression";
+"Delete progress indicator" = "Indicateur de progression de la suppression";
+"Deleting items" = "Suppression des éléments";
+"Move to Trash cancelled." = "Déplacement dans la corbeille annulé.";
+"Refresh progress" = "Progression de l'actualisation";
+"Refresh progress indicator" = "Indicateur de progression de l'actualisation";
+"Refreshing folder" = "Actualisation du dossier";
+"Stop deleting items." = "Arrêter la suppression des éléments.";
+"Stop refreshing and keep the current view." = "Arrêter l'actualisation et conserver la vue actuelle.";
+"Stop scanning." = "Arrêter l'analyse.";
+"You can restore the Trash items. Items on network volumes are deleted immediately." = "Vous pouvez restaurer les éléments de la corbeille. Les éléments sur les volumes réseau sont supprimés immédiatement.";

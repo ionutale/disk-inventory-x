@@ -22,6 +22,7 @@ BOOL g_testCancelLoadingPanel = NO;
 - (id) init { return [super init]; }
 - (id) initAsSheetForWindow: (NSWindow *) window { return [super init]; }
 - (void) close {}
+- (void) setOperationMode: (LoadingPanelOperationMode) mode {}
 - (void) closeNoModalEnd {}
 - (void) enableCancelButton: (BOOL) enable {}
 - (BOOL) cancelPressed { return g_testCancelLoadingPanel; }

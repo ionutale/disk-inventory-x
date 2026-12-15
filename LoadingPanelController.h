@@ -15,9 +15,16 @@
 
 #import <Cocoa/Cocoa.h>
 
+typedef NS_ENUM(NSInteger, LoadingPanelOperationMode)
+{
+    LoadingPanelOperationModeScan = 0,
+    LoadingPanelOperationModeRefresh,
+    LoadingPanelOperationModeDelete
+};
 
 @interface LoadingPanelController : NSObject
 {
+    LoadingPanelOperationMode _operationMode;
 	NSModalSession _loadingPanelModalSession;
 	uint64_t _lastEventLoopRun;
 	BOOL _cancelPressed;
@@ -32,6 +39,7 @@
 - (id) initAsSheetForWindow: (NSWindow*) window; //will start modal session immediately
 
 - (void) close;
+- (void) setOperationMode: (LoadingPanelOperationMode) mode;
 - (void) closeNoModalEnd;
 
 - (void) enableCancelButton: (BOOL) enable; //button is enabled by default

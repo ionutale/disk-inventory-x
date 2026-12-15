@@ -19,29 +19,18 @@ static const NSUInteger kMaxRecentLocations = 10;
     if ( stored == nil )
         return @[];
 
-    NSFileManager *fm = [NSFileManager defaultManager];
+    // Do not touch the file system or mutate defaults while reading: offline volumes
+    // must stay in history, and menu building must not block on stale network mounts.
     NSMutableArray *valid = [NSMutableArray array];
-    BOOL pruned = NO;
     for ( id entry in stored )
     {
-        if ( ![entry isKindOfClass: [NSString class]] )
-        {
-            pruned = YES;
+        if ( ![entry isKindOfClass: [NSString class]] || [(NSString *)entry length] == 0 )
             continue;
-        }
-        BOOL isDirectory = NO;
-        if ( ![fm fileExistsAtPath: entry isDirectory: &isDirectory] || !isDirectory )
-        {
-            pruned = YES;
-            continue;
-        }
         if ( ![valid containsObject: entry] )
             [valid addObject: entry];
         if ( [valid count] >= kMaxRecentLocations )
             break;
     }
-    if ( pruned )
-        [defaults setObject: valid forKey: DIXRecentLocationsDefaultsKey];
     return valid;
 }
 

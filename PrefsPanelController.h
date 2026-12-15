@@ -24,6 +24,7 @@
 + (void)registerItemName:(NSString *)itemName bundle:(NSBundle *)bundle description:(NSDictionary *)description;
 + (NSArray *) allClientRecords;
 
++ (void) presentScanExclusionsEditor;
 - (void) showPreferencesPanel;
 - (void) showPreferencesPanel: (id) sender;
 - (IBAction) editScanExclusions: (id) sender;

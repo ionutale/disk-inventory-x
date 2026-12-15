@@ -23,6 +23,7 @@
 - (void) onDocumentSelectionChanged;
 - (void) onSelectionListSelectionChanged;
 - (void) syncTableSelectionFromArrayController;
+- (void) iconCacheDidUpdate: (NSNotification *) notification;
 
 @end
 
@@ -48,6 +49,10 @@
 						   selector: @selector(windowWillClose:)
 							   name: NSWindowWillCloseNotification
 							 object: [_windowController window]];
+    [notificationCenter addObserver: self
+                           selector: @selector(iconCacheDidUpdate:)
+                               name: FSItemIconCacheDidUpdateNotification
+                             object: nil];
 	
 	//set up KVO
 	[[NSUserDefaultsController sharedUserDefaultsController] addObserver: self
@@ -111,11 +116,15 @@
 	{
 		NSTableCellView *cell = DIXDequeueImageTextCellView( tableView, columnID, font );
 		[[cell imageView] setImage: [item iconWithSize: MAX(1.0, [tableView rowHeight] - 1.0)]];
-		[[cell textField] setStringValue: [item displayName] ?: @""];
-		BOOL inaccessible = [item respondsToSelector: @selector(isInaccessible)] && [item isInaccessible];
+        NSString *name = [item displayName] ?: @"";
+        BOOL inaccessible = [item respondsToSelector: @selector(isInaccessible)] && [item isInaccessible];
+        if ( inaccessible && [name length] > 0 )
+            name = [NSString stringWithFormat: NSLocalizedString(@"%@ (unreadable)", @""), name];
+		[[cell textField] setStringValue: name];
 		[[cell textField] setTextColor: inaccessible ? [NSColor systemOrangeColor] : [NSColor labelColor]];
 		[[cell textField] setToolTip: [item path]];
         [[cell textField] setAccessibilityLabel: header];
+        [[cell textField] setAccessibilityHelp: [item path]];
         [[cell imageView] setAccessibilityLabel: header];
 		return cell;
 	}
@@ -322,6 +331,16 @@ writeRowsWithIndexes:(NSIndexSet *)rowIndexes
 	if ( selectionListSelection != [doc selectedItem] )
 		[doc setSelectedItem: selectionListSelection];
 	[self syncTableSelectionFromArrayController];
+}
+
+- (void) iconCacheDidUpdate: (NSNotification *) notification
+{
+    NSRange rowRange = [_tableView rowsInRect: [_tableView visibleRect]];
+    if ( rowRange.length == 0 )
+        return;
+    NSIndexSet *rows = [NSIndexSet indexSetWithIndexesInRange: rowRange];
+    NSIndexSet *columns = [NSIndexSet indexSetWithIndexesInRange: NSMakeRange(0, [[_tableView tableColumns] count])];
+    [_tableView reloadDataForRowIndexes: rows columnIndexes: columns];
 }
 
 - (void) syncTableSelectionFromArrayController

@@ -27,16 +27,16 @@ static NSMutableDictionary *_cushionTextAttributes;
 - (void) drawCushionInBitmap: (NSBitmapImageRep*) bitmap parentCushion: (TMVCushionRenderer*) parentCushion cushionHeightFactor: (float) heightFactor;
 
 - (void) layoutChilds;
-- (void) arrangeChildsOnRows: (NSMutableArray*) rows
-                childsPerRow: (NSMutableArray*) childsPerRow
-                 childWidths: (NSMutableArray*) childWidths
-                rowsAreHoriz: (BOOL*) horizontal;
-- (double) calculateRow: (NSUInteger) startChildIndex
-               rowWidth: (double) rowWidth
-            childsUsed : (NSUInteger*) childsUsed
-            childWidths: (NSMutableArray*) childWidths;
-
-- (void) createChildRenderers;
+- (void) arrangeWeights: (NSArray *) weights
+                    rows: (NSMutableArray *) rows
+            childsPerRow: (NSMutableArray *) childsPerRow
+             childWidths: (NSMutableArray *) childWidths
+            rowsAreHoriz: (BOOL *) horizontal;
+- (double) calculateRowForWeights: (NSArray *) weights
+                      startAtIndex: (NSUInteger) startChildIndex
+                           rowWidth: (double) rowWidth
+                         childsUsed: (NSUInteger *) childsUsed
+                        childWidths: (NSMutableArray *) childWidths;
 @end
 
 //============================ implementation TMVItem =============================================
@@ -72,9 +72,6 @@ static NSMutableDictionary *_cushionTextAttributes;
 
     _cushionRenderer = [[TMVCushionRenderer alloc] init];
 
-    if ( ![self isLeaf] )
-        [self createChildRenderers];
-
     return self;
 }
 
@@ -93,13 +90,8 @@ static NSMutableDictionary *_cushionTextAttributes;
 	
 	[_cushionRenderer setRect: NSZeroRect];
 	
-    if ( ![self isLeaf] )
-		[self createChildRenderers];
-	else
-	{
-		[_childRenderers release];
-		_childRenderers = nil;
-	}
+    [_childRenderers release];
+    _childRenderers = nil;
 }
 
 - (void) setCushionColor: (NSColor*) color
@@ -215,7 +207,7 @@ static NSMutableDictionary *_cushionTextAttributes;
 {
     NSAssert( _childRenderers != nil, @"method 'childEnumerator' can only be invoked for nodes, not for leafs");
 
-    return [_childRenderers objectEnumerator];
+    return _childRenderers != nil ? [_childRenderers objectEnumerator] : [[NSArray array] objectEnumerator];
 }
 
 - (TMVItem*) childAtIndex: (unsigned) childIndex
@@ -308,45 +300,57 @@ static NSMutableDictionary *_cushionTextAttributes;
 
 - (void) layoutChilds
 {
-//	NSAutoreleasePool *localAutorelasePool = [[NSAutoreleasePool alloc] init];
-	
-    NSMutableArray *rows = [[NSMutableArray alloc] init];   //doubles, fraction of total height for each row
-    NSMutableArray *childsPerRow = [[NSMutableArray alloc] init]; //ints, number of childs per row
-    NSMutableArray *childWidths = [[NSMutableArray alloc] initWithCapacity: [_childRenderers count]]; //doubles, fraction of total width for each child
+    [_childRenderers release];
+    _childRenderers = [[NSMutableArray alloc] init];
 
-    BOOL horizontalRows;
+    NSUInteger childCount = [_dataSource treeMapView: _view numberOfChildrenOfItem: _item];
+    if ( childCount == 0 )
+        return;
 
-    [self arrangeChildsOnRows: rows
-                 childsPerRow: childsPerRow
-                  childWidths: childWidths
-                 rowsAreHoriz: &horizontalRows];
+    NSMutableArray *childItems = [NSMutableArray arrayWithCapacity: childCount];
+    NSMutableArray *weights = [NSMutableArray arrayWithCapacity: childCount];
+    for ( NSUInteger i = 0; i < childCount; i++ )
+    {
+        id childItem = [_dataSource treeMapView: _view child: i ofItem: _item];
+        NSAssert( childItem != nil, @"data source returned nil as child item" );
+        unsigned long long childWeight = [_dataSource treeMapView: _view weightByItem: childItem];
+        [childItems addObject: childItem];
+        [weights addObject: [NSNumber numberWithUnsignedLongLong: childWeight]];
+    }
 
-    const int parentWidth = (int) /*roundf*/( horizontalRows ? NSWidth(_rect) : NSHeight(_rect) );
-    const int parentHeight = (int) /*roundf*/( horizontalRows ? NSHeight(_rect) : NSWidth(_rect) );
+    NSMutableArray *rows = [[NSMutableArray alloc] init];
+    NSMutableArray *childsPerRow = [[NSMutableArray alloc] init];
+    NSMutableArray *childWidths = [[NSMutableArray alloc] initWithCapacity: childCount];
+    BOOL horizontalRows = YES;
 
-    const int parentBottom = (int) /*roundf*/( horizontalRows ? NSMaxY(_rect) : NSMaxX(_rect) );
-    const int parentRight = (int) /*roundf*/( horizontalRows ? NSMaxX(_rect) : NSMaxY(_rect) );
-    const int parentLeft = (int) /*roundf*/( horizontalRows ? NSMinX(_rect) : NSMinY(_rect) );
+    [self arrangeWeights: weights
+                    rows: rows
+            childsPerRow: childsPerRow
+             childWidths: childWidths
+            rowsAreHoriz: &horizontalRows];
+
+    const int parentWidth = (int)( horizontalRows ? NSWidth(_rect) : NSHeight(_rect) );
+    const int parentHeight = (int)( horizontalRows ? NSHeight(_rect) : NSWidth(_rect) );
+    const int parentBottom = (int)( horizontalRows ? NSMaxY(_rect) : NSMaxX(_rect) );
+    const int parentRight = (int)( horizontalRows ? NSMaxX(_rect) : NSMaxY(_rect) );
+    const int parentLeft = (int)( horizontalRows ? NSMinX(_rect) : NSMinY(_rect) );
 
     unsigned childIndex = 0;
-    unsigned row = 0;
-
     int top = horizontalRows ? NSMinY(_rect) : NSMinX(_rect);
+    const NSUInteger maxRenderers = 100000;
 
-    for ( row = 0; row < [rows count]; row++ )
+    for ( unsigned row = 0; row < [rows count]; row++ )
     {
         int bottom = top + roundf( [[rows objectAtIndex: row] doubleValue] * parentHeight );
-        //if this is the last row, make sure it's bottom is the same as our bottom (get rid of rounding errors)
         if ( bottom > parentBottom || row == [rows count] - 1 )
             bottom = parentBottom;
 
         int left = parentLeft;
-
-        for ( unsigned column = 0; column < [[childsPerRow objectAtIndex: row] unsignedIntValue]; column++, childIndex++)
+        unsigned columns = [[childsPerRow objectAtIndex: row] unsignedIntValue];
+        for ( unsigned column = 0; column < columns; column++, childIndex++ )
         {
             int right = left + roundf( [[childWidths objectAtIndex: childIndex] doubleValue] * parentWidth );
-            //if this is last child in the current row, make sure it's rect ends with our rect
-            if ( right > parentRight || column == [[childsPerRow objectAtIndex: row] unsignedIntValue] - 1)
+            if ( right > parentRight || column == columns - 1 )
                 right = parentRight;
 
             NSRect rcChild;
@@ -365,201 +369,128 @@ static NSMutableDictionary *_cushionTextAttributes;
                 rcChild.size.height = right - left;
             }
 
-            TMVItem *childRenderer= [_childRenderers objectAtIndex: childIndex];
-
-            [childRenderer calcLayout: rcChild];
-
+            // Do not allocate renderers for blocks smaller than one point.
+            if ( childIndex < [childItems count]
+                 && NSWidth( rcChild ) >= 1.0 && NSHeight( rcChild ) >= 1.0
+                 && [_childRenderers count] < maxRenderers )
+            {
+                TMVItem *childRenderer = [[TMVItem alloc] initWithDataSource: _dataSource
+                                                                     delegate: _delegate
+                                                                 renderedItem: [childItems objectAtIndex: childIndex]
+                                                                  treeMapView: _view];
+                [childRenderer calcLayout: rcChild];
+                [_childRenderers addObject: childRenderer];
+                [childRenderer release];
+            }
             left = right;
         }
-
         top = bottom;
     }
 
     [rows release];
     [childsPerRow release];
     [childWidths release];
-	
-//	[localAutorelasePool release];
 }
 
-- (void) arrangeChildsOnRows: (NSMutableArray*) rows
-                childsPerRow: (NSMutableArray*) childsPerRow
-                 childWidths: (NSMutableArray*) childWidths
-                rowsAreHoriz: (BOOL*) horizontal
+- (void) arrangeWeights: (NSArray *) weights
+                    rows: (NSMutableArray *) rows
+            childsPerRow: (NSMutableArray *) childsPerRow
+             childWidths: (NSMutableArray *) childWidths
+            rowsAreHoriz: (BOOL *) horizontal
 {
-    NSUInteger childCount = [_childRenderers count];
-    NSUInteger i;
-	NSNumber *num = nil;
-	
-    if ( [self weight] == 0 )
+    NSUInteger childCount = [weights count];
+    if ( childCount == 0 )
     {
-		num = [[NSNumber alloc] initWithUnsignedInt: 1];
-        [rows addObject: num/*[NSNumber numberWithUnsignedInt: 1]*/];
-		[num release];
-		
-		num = [[NSNumber alloc] initWithUnsignedInteger: childCount];
-        [childsPerRow addObject: num/*[NSNumber numberWithUnsignedInt: childCount]*/];
-		[num release];
-
-        id standardWidth = [NSNumber numberWithDouble: 1.0/childCount];
-        for ( i = 0; i < childCount; i++ )
+        *horizontal = YES;
+        return;
+    }
+    double mySize = (double)[self weight];
+    if ( mySize == 0 )
+    {
+        *horizontal = YES;
+        [rows addObject: [NSNumber numberWithDouble: 1.0]];
+        [childsPerRow addObject: [NSNumber numberWithUnsignedInteger: childCount]];
+        NSNumber *standardWidth = [NSNumber numberWithDouble: 1.0 / childCount];
+        for ( NSUInteger i = 0; i < childCount; i++ )
             [childWidths addObject: standardWidth];
+        return;
+    }
 
-        *horizontal = TRUE;
+    *horizontal = _rect.size.width >= _rect.size.height;
+    double width = 1;
+    if ( *horizontal )
+    {
+        if ( _rect.size.height > 0 )
+            width = (double)_rect.size.width / _rect.size.height;
     }
     else
     {
-        *horizontal = _rect.size.width >= _rect.size.height;
+        if ( _rect.size.width > 0 )
+            width = (double)_rect.size.height / _rect.size.width;
+    }
 
-        double width = 1;
-        if ( *horizontal )
-        {
-            if ( _rect.size.height > 0 )
-                width = (double) _rect.size.width / _rect.size.height;
-        }
-        else
-        {
-            if ( _rect.size.width > 0 )
-                width = (double) _rect.size.height / _rect.size.width;
-        }
-
-        for ( i = 0; i < childCount; )
-        {
-            NSUInteger childsUsed = 0;
-            double rowHeight = [self calculateRow: i
-                                         rowWidth: width
-                                       childsUsed: &childsUsed
-                                      childWidths: childWidths];
-
-			num = [[NSNumber alloc] initWithDouble: rowHeight];
-            [rows addObject: num/*[NSNumber numberWithDouble: rowHeight]*/];
-			[num release];
-			
-			num = [[NSNumber alloc] initWithUnsignedInteger: childsUsed];
-            [childsPerRow addObject: num/*[NSNumber numberWithUnsignedInt: childsUsed]*/];
-			[num release];
-
-            i += childsUsed;
-        }
+    NSUInteger i = 0;
+    while ( i < childCount )
+    {
+        NSUInteger childsUsed = 0;
+        double rowHeight = [self calculateRowForWeights: weights
+                                          startAtIndex: i
+                                               rowWidth: width
+                                             childsUsed: &childsUsed
+                                            childWidths: childWidths];
+        if ( childsUsed == 0 )
+            break;
+        [rows addObject: [NSNumber numberWithDouble: rowHeight]];
+        [childsPerRow addObject: [NSNumber numberWithUnsignedInteger: childsUsed]];
+        i += childsUsed;
     }
 }
 
-- (double) calculateRow: (NSUInteger) startChildIndex
-               rowWidth: (double) rowWidth
-            childsUsed : (NSUInteger*) childsUsed
-            childWidths: (NSMutableArray*) childWidths
+- (double) calculateRowForWeights: (NSArray *) weights
+                      startAtIndex: (NSUInteger) startChildIndex
+                           rowWidth: (double) rowWidth
+                         childsUsed: (NSUInteger *) childsUsed
+                        childWidths: (NSMutableArray *) childWidths
 {
     static const double minProportion = 0.4;
-    const double mySize= [self weight];
+    double mySize = (double)[self weight];
+    NSUInteger childCount = [weights count];
     NSUInteger i;
-    double sizeUsed= 0;
-    double rowHeight= 0;
-    NSUInteger childCount = [_childRenderers count];
-
+    double sizeUsed = 0;
+    double rowHeight = 0;
     *childsUsed = 0;
 
-    for  ( i = startChildIndex; i < childCount; i++ )
+    for ( i = startChildIndex; i < childCount; i++ )
     {
-        double  childSize = [[_childRenderers objectAtIndex: i] weight];
-        if ( childSize == 0)
+        double childSize = (double)[[weights objectAtIndex: i] unsignedLongLongValue];
+        if ( childSize == 0 )
         {
             NSAssert( i > startChildIndex, @"first child must not have size of 0" );
             break;
         }
-
         sizeUsed += childSize;
         double virtualRowHeight = sizeUsed / mySize;
         NSAssert( virtualRowHeight > 0 && virtualRowHeight <= 1, @"incorrect calculated parent size ( sum(childs) > parent )" );
-
-        // Rectangle(mySize)    = width * 1.0
-        // Rectangle(childSize) = childWidth * virtualRowHeight
-        // Rectangle(childSize) = childSize / mySize * width
-
-        double childWidth= childSize / mySize * rowWidth / virtualRowHeight;
-
-        if (childWidth / virtualRowHeight < minProportion)
+        double childWidth = childSize / mySize * rowWidth / virtualRowHeight;
+        if ( childWidth / virtualRowHeight < minProportion )
         {
-            NSAssert(i > startChildIndex, @"" ); // because width >= 1 and _minProportion < 1.
-                                                 // For the first child we have:
-                                                 // childWidth / rowHeight
-                                                 // = childSize / mySize * width / rowHeight / rowHeight
-                                                 // = childSize * width / sizeUsed / sizeUsed * mySize
-                                                 // > childSize * mySize / sizeUsed / sizeUsed
-                                                 // > childSize * childSize / childSize / childSize
-                                                 // = 1 > _minProportion.
+            NSAssert( i > startChildIndex, @"" );
             break;
         }
         rowHeight = virtualRowHeight;
     }
-    NSAssert(i > startChildIndex, @"row calculation aborted" );
-
-    // Now i-1 is the last child used
-    // and rowHeight is the height of the row.
-
-    // We add the rest of the zero-sized childs
-    while ( i < childCount && [[_childRenderers objectAtIndex: i] weight] == 0 )
+    NSAssert( i > startChildIndex, @"row calculation aborted" );
+    while ( i < childCount && [[weights objectAtIndex: i] unsignedLongLongValue] == 0 )
         i++;
-
     *childsUsed = i - startChildIndex;
-
-	// Rectangle(1.0 * 1.0) = mySize
-	double rowSize = mySize * rowHeight;
-	
-    // Now as we know the rowHeight, we compute the widths of our children.
+    double rowSize = mySize * rowHeight;
     for ( i = 0; i < *childsUsed; i++ )
     {
-		double childSize = [[_childRenderers objectAtIndex: startChildIndex + i] weight];
+        double childSize = (double)[[weights objectAtIndex: startChildIndex + i] unsignedLongLongValue];
         double cw = childSize / rowSize;
-        //NSAssert(cw >= 0);
-
-		NSNumber *num = [[NSNumber alloc] initWithDouble: cw];
-        [childWidths addObject: num/*[NSNumber numberWithDouble: cw]*/];
-		[num release];
+        [childWidths addObject: [NSNumber numberWithDouble: cw]];
     }
-
     return rowHeight;
-}
-
-- (void) createChildRenderers
-{
-    unsigned childCount = [_dataSource treeMapView: _view numberOfChildrenOfItem: _item];
-	
-	if ( _childRenderers == nil )
-		_childRenderers = [[NSMutableArray alloc] initWithCapacity: childCount];
-	
-	NSUInteger existingRendererCount = [_childRenderers count];
-	
-	//delete supernumerary renderers
-	if ( existingRendererCount > childCount )
-	{
-		[_childRenderers removeObjectsInRange: NSMakeRange( childCount, existingRendererCount - childCount)];
-		existingRendererCount = childCount;
-	}
-	
-	//init renderers
-    NSUInteger i;
-    for ( i = 0; i < childCount; i++ )
-    {
-        id childItem = [_dataSource treeMapView: _view child: i ofItem: _item];
-        NSAssert( childItem != nil, @"data source returned nil as child item" );
-		
-		//recycle existing renderer
-		if ( i < existingRendererCount )
-		{
-			[[_childRenderers objectAtIndex: i] refreshWithItem: childItem];
-		}
-		else
-		{
-			TMVItem *childRenderer = [[TMVItem alloc] initWithDataSource: _dataSource
-																delegate: _delegate
-															renderedItem: childItem
-															 treeMapView: _view];
-			
-			[_childRenderers addObject: childRenderer];
-			
-			[childRenderer release];
-		}
-    }
 }
 
 @end

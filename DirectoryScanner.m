@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <string.h>
 #include <stdlib.h>
+#include <sys/mount.h>
 
 static NSString *DIXStringFromFSRep(const char *rep)
 {
@@ -19,8 +20,31 @@ static NSString *DIXStringFromFSRep(const char *rep)
         return @"";
     NSString *string = [[NSString alloc] initWithBytes: rep length: strlen(rep) encoding: NSUTF8StringEncoding];
     if ( string == nil )
-        string = [[NSFileManager defaultManager] stringWithFileSystemRepresentation: rep length: strlen(rep)];
+        return [[NSFileManager defaultManager] stringWithFileSystemRepresentation: rep length: strlen(rep)];
     return [string autorelease];
+}
+
+static NSSet *DIXMountedVolumePaths(void)
+{
+    NSMutableSet *paths = [NSMutableSet set];
+    int count = getfsstat(NULL, 0, MNT_NOWAIT);
+    if ( count <= 0 )
+        return paths;
+    struct statfs *mounts = malloc(sizeof(struct statfs) * (size_t)count);
+    if ( mounts == NULL )
+        return paths;
+    int actual = getfsstat(mounts, (int)(sizeof(struct statfs) * (size_t)count), MNT_NOWAIT);
+    for ( int i = 0; i < actual; i++ )
+    {
+        if ( mounts[i].f_mntonname[0] == '\0' )
+            continue;
+        NSString *path = [[NSString stringWithFileSystemRepresentation: mounts[i].f_mntonname
+                                                                 length: strlen(mounts[i].f_mntonname)] stringByStandardizingPath];
+        if ( [path length] > 0 )
+            [paths addObject: path];
+    }
+    free(mounts);
+    return paths;
 }
 
 @interface FSItem (ScannerInitializer)
@@ -290,13 +314,15 @@ static NSString *DIXStringFromFSRep(const char *rep)
         NSString *candidate = (NSString *)cfUTI;
         if ( ![candidate hasPrefix: @"dyn."] )
             uti = candidate;
+        if ( uti != nil )
+            [_utiCache setObject: uti forKey: key];
+        else
+            [_utiCache setObject: [NSNull null] forKey: key];
         CFRelease(cfUTI);
+        return uti;
     }
-    if ( uti != nil )
-        [_utiCache setObject: uti forKey: key];
-    else
-        [_utiCache setObject: [NSNull null] forKey: key];
-    return uti;
+    [_utiCache setObject: [NSNull null] forKey: key];
+    return nil;
 }
 
 - (ScanResult *) scanWithProgressHandler: (DirectoryScannerProgressBlock) handler
@@ -347,10 +373,14 @@ static NSString *DIXStringFromFSRep(const char *rep)
         return result;
     }
 
+    NSSet *mountedVolumePaths = DIXMountedVolumePaths();
+    NSString *standardizedRootPath = [rootPath stringByStandardizingPath];
     BOOL cancelled = NO;
     BOOL firstItem = YES;
     progress.phase = ScanPhaseEnumerating;
     FTSENT *entry = NULL;
+    NSAutoreleasePool *batchPool = [[NSAutoreleasePool alloc] init];
+    NSUInteger batchCount = 0;
 
     while ( (entry = fts_read(fts)) != NULL )
     {
@@ -365,6 +395,7 @@ static NSString *DIXStringFromFSRep(const char *rep)
         {
             if ( info == FTS_DNR || info == FTS_ERR || info == FTS_NS )
             {
+                [rootItem setInaccessible: YES];
                 [errors addObject: [ScanErrorEntry entryWithPath: rootPath
                                                           reason: (info == FTS_DNR) ? NSLocalizedString(@"Folder could not be read", @"") : NSLocalizedString(@"Folder could not be accessed", @"")]];
                 progress.errorCount = [errors count];
@@ -511,18 +542,20 @@ static NSString *DIXStringFromFSRep(const char *rep)
         BOOL skipDescendants = NO;
         if ( isFolder )
         {
-            if ( entry->fts_statp != NULL && rootDevice != 0 && entry->fts_statp->st_dev != rootDevice )
+            NSString *standardizedFullPath = [fullPath stringByStandardizingPath];
+            BOOL isMountPoint = entry->fts_level > 0
+                && standardizedFullPath != nil
+                && ![standardizedFullPath isEqualToString: standardizedRootPath]
+                && [mountedVolumePaths containsObject: standardizedFullPath];
+            BOOL isForeignDevice = entry->fts_statp != NULL && rootDevice != 0 && entry->fts_statp->st_dev != rootDevice;
+            if ( isMountPoint || (isForeignDevice && ![[NSURL fileURLWithPath: fullPath] isFirmlink]) )
             {
-                BOOL isFirmlink = [[NSURL fileURLWithPath: fullPath] isFirmlink];
-                if ( !isFirmlink )
-                {
-                    // Volume mount point: include the folder itself, but do not descend.
-                    skipDescendants = YES;
-                    fts_set(fts, entry, FTS_SKIP);
-                    NSString *urlUTI = [[NSURL fileURLWithPath: fullPath] getStringValue: NSURLTypeIdentifierKey];
-                    if ( urlUTI != nil )
-                        [item setKindStringFromUTI: urlUTI fallbackURL: nil];
-                }
+                // Volume mount point: include the folder itself, but do not descend.
+                skipDescendants = YES;
+                fts_set(fts, entry, FTS_SKIP);
+                NSString *urlUTI = [[NSURL fileURLWithPath: fullPath] getStringValue: NSURLTypeIdentifierKey];
+                if ( urlUTI != nil )
+                    [item setKindStringFromUTI: urlUTI fallbackURL: nil];
             }
             if ( !skipDescendants )
                 [itemStack addObject: item];
@@ -539,7 +572,15 @@ static NSString *DIXStringFromFSRep(const char *rep)
 
         [self publishProgress: progress withHandler: handler force: firstItem];
         firstItem = NO;
+        batchCount++;
+        if ( batchCount >= 512 )
+        {
+            batchCount = 0;
+            [batchPool release];
+            batchPool = [[NSAutoreleasePool alloc] init];
+        }
     }
+    [batchPool release];
 
     fts_close(fts);
     free(pathCopy);

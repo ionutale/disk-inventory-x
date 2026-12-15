@@ -17,6 +17,8 @@
     LoadingPanelController *_trashProgressController;
     BOOL _trashOperationInProgress;
     NSArray *_pendingTrashItems;
+    NSArray *_pendingTrashURLs;
+    NSArray *_pendingTrashLocalFlags;
     NSArray *_quickLookItems;
     id _treeMapDoubleClickMonitor;
     DirectoryDeleter *_activeTrashDeleter;

@@ -15,6 +15,7 @@
 //
 
 #import "FSItem.h"
+#import <dispatch/dispatch.h>
 #import "NSURL-Extensions.h"
 #import "NTFilePasteboardSource.h"
 
@@ -27,6 +28,7 @@ static unsigned g_packageCheckCount = 0;
 NSMutableDictionary *g_kindNameDictionary = nil;
 //bounded shared cache for standard icons keyed by kind + icon size
 static NSCache *g_sharedIconCache = nil;
+NSString * const FSItemIconCacheDidUpdateNotification = @"FSItemIconCacheDidUpdate";
 
 //exceptions
 NSString* FSItemLoadingCanceledException = @"FSItemLoadingCanceledException";
@@ -76,6 +78,7 @@ enum
 @interface FSItem ()
 - (void) setKindStringFromUTI: (NSString*) uti fallbackURL: (NSURL*) url;
 - (void) setKindNameString: (NSString*) kindName;
+- (void) invalidateCachedPathsRecursively;
 @end
 
 //================ implementation FSItem ======================================================
@@ -185,6 +188,7 @@ enum
     [_fileURL release];
 	[_size release];
 	[_icons release];
+	[_customIcon release];
     
     //_parent and _delegate no release!
 	
@@ -225,6 +229,39 @@ enum
 	_fileURL = url;
 	[_displayName release];
 	_displayName = nil;
+    if ( _name != nil && ![_name isAbsolutePath] && [url path] != nil )
+    {
+        NSString *newName = [[[url path] lastPathComponent] copy];
+        if ( newName != nil )
+        {
+            [_name release];
+            _name = newName;
+        }
+    }
+    @synchronized( self )
+    {
+        [_customIcon release];
+        _customIcon = nil;
+        _flags &= ~(1 << 3);
+    }
+    if ( _childs != nil )
+    {
+        for ( FSItem *child in _childs )
+            [child invalidateCachedPathsRecursively];
+    }
+}
+
+- (void) invalidateCachedPathsRecursively
+{
+    [_fileURL release];
+    _fileURL = nil;
+    [_displayName release];
+    _displayName = nil;
+    if ( _childs != nil )
+    {
+        for ( FSItem *child in _childs )
+            [child invalidateCachedPathsRecursively];
+    }
 }
 
 /*- (unsigned) hash
@@ -333,50 +370,61 @@ enum
 	//items for free space and other space don't have an icon
 	if ( [self isSpecialItem] )
 		return nil;
-	
+
     NSNumber *sizeKey = [NSNumber numberWithUnsignedInt: iconSize];
-    
-    // custom icons are only cached per item when the file actually has one
-    if ( _icons != nil )
+    @synchronized( self )
     {
-        id cached = [_icons objectForKey: sizeKey];
-        if ( cached != nil )
-            return (cached == [NSNull null]) ? nil : cached;
-    }
-    
-    NSURL *url = [NSURL fileURLWithPath: [self path]];
-    id customIcon = nil;
-    [url getResourceValue: &customIcon forKey: NSURLCustomIconKey error: NULL];
-    NSImage *icon = nil;
-    if ( [customIcon isKindOfClass: [NSImage class]] )
-    {
-        icon = customIcon;
-        if ( icon != nil )
+        if ( _customIcon != nil )
+            return _customIcon;
+        if ( (_flags & (1 << 3)) == 0 ) // custom-icon check started
         {
-            if ( _icons == nil )
-                _icons = [[NSMutableDictionary alloc] init];
-            [_icons setObject: icon forKey: sizeKey];
+            _flags |= (1 << 3);
+            NSString *pathCopy = [[self path] copy];
+            dispatch_async( dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                @autoreleasepool
+                {
+                    NSURL *url = [NSURL fileURLWithPath: pathCopy];
+                    id customIcon = nil;
+                    [url getResourceValue: &customIcon forKey: NSURLCustomIconKey error: NULL];
+                    BOOL found = [customIcon isKindOfClass: [NSImage class]];
+                    if ( found )
+                    {
+                        @synchronized( self )
+                        {
+                            if ( _customIcon == nil )
+                            {
+                                _customIcon = [customIcon retain];
+                                if ( _icons == nil )
+                                    _icons = [[NSMutableDictionary alloc] init];
+                                [_icons setObject: _customIcon forKey: sizeKey];
+                            }
+                        }
+                        dispatch_async( dispatch_get_main_queue(), ^{
+                            [[NSNotificationCenter defaultCenter] postNotificationName: FSItemIconCacheDidUpdateNotification
+                                                                                object: self];
+                        });
+                    }
+                    [pathCopy release];
+                }
+            });
         }
     }
-    else
+
+    NSString *kind = [self kindName];
+    if ( kind == nil )
+        kind = [self isFolder] ? @"folder" : @"document";
+    NSString *cacheKey = [NSString stringWithFormat: @"%@|%u", kind, iconSize];
+    NSImage *icon = [g_sharedIconCache objectForKey: cacheKey];
+    if ( icon != nil )
+        return icon;
+
+    NSImage *workspaceIcon = [[NSWorkspace sharedWorkspace] iconForFile: [self path]];
+    if ( workspaceIcon != nil )
     {
-        NSString *kind = [self kindName];
-        if ( kind == nil )
-            kind = [self isFolder] ? @"folder" : @"document";
-        NSString *cacheKey = [NSString stringWithFormat: @"%@|%u", kind, iconSize];
-        icon = [g_sharedIconCache objectForKey: cacheKey];
-        if ( icon == nil )
-        {
-            NSImage *workspaceIcon = [[NSWorkspace sharedWorkspace] iconForFile: [self path]];
-            if ( workspaceIcon != nil )
-            {
-                icon = [[workspaceIcon copy] autorelease];
-                [icon setSize: NSMakeSize(iconSize, iconSize)];
-                [g_sharedIconCache setObject: icon forKey: cacheKey];
-            }
-        }
+        icon = [[workspaceIcon copy] autorelease];
+        [icon setSize: NSMakeSize(iconSize, iconSize)];
+        [g_sharedIconCache setObject: icon forKey: cacheKey];
     }
-    
     return icon;
 }
 
@@ -426,6 +474,8 @@ enum
 		[self setSizeValue: myNewSize];
 		
 		[_childs removeObjectAtIndex: index];
+        child->_parent = nil;
+        child->_delegate = nil;
 		
 		if ( updateParent && ![self isRoot] )
 			[[self parent] childChanged: self oldSize: myOldSize newSize: myNewSize];
@@ -607,17 +657,25 @@ enum
 {
     if ( uti != nil )
     {
-        NSString *cachedKindName = [g_kindNameDictionary objectForKey: uti];
+        NSString *cachedKindName = nil;
+        @synchronized( g_kindNameDictionary )
+        {
+            cachedKindName = [[g_kindNameDictionary objectForKey: uti] retain];
+        }
         if ( cachedKindName != nil )
         {
             [self setKindNameString: cachedKindName];
+            [cachedKindName release];
             return;
         }
         
         NSString *kindName = (NSString*) UTTypeCopyDescription((CFStringRef)uti); // retained (+1)
         if ( kindName != nil )
         {
-            [g_kindNameDictionary setObject: kindName forKey: uti];
+            @synchronized( g_kindNameDictionary )
+            {
+                [g_kindNameDictionary setObject: kindName forKey: uti];
+            }
             [self setKindNameString: kindName];
             [kindName release];
             return;
@@ -780,6 +838,13 @@ enum
 }
 
 //display string for name (with or without extension; localized file names)
+- (NSString *) searchDisplayName
+{
+    if ( _displayName != nil )
+        return _displayName;
+    return _name != nil ? _name : @"";
+}
+
 - (NSString *) displayName
 {
 	switch ( [self type] )
@@ -1042,9 +1107,9 @@ enum
         [self setKindStringFromUTI: uti fallbackURL: nil];
     
     if ( isFolder )
-        g_folderCount++;
+        __atomic_add_fetch( &g_folderCount, 1, __ATOMIC_RELAXED );
     else
-        g_fileCount++;
+        __atomic_add_fetch( &g_fileCount, 1, __ATOMIC_RELAXED );
     
     return self;
 }

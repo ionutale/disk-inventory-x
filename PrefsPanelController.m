@@ -88,7 +88,6 @@ static NSMutableArray *g_clientRecords = nil;
         @[ NSLocalizedString(@"Split main window horizontally", @""), SplitWindowHorizontally ],
         @[ NSLocalizedString(@"Show package contents", @""), ShowPackageContents ],
         @[ NSLocalizedString(@"Show physical file sizes", @""), ShowPhysicalFileSize ],
-        @[ NSLocalizedString(@"Ignore creator code when determining file kinds", @""), IgnoreCreatorCode ],
         @[ NSLocalizedString(@"Use small font in Files view", @""), UseSmallFontInFilesView ],
         @[ NSLocalizedString(@"Use small font in kind statistics", @""), UseSmallFontInKindStatistic ],
         @[ NSLocalizedString(@"Use small font in selection list", @""), UseSmallFontInSelectionList ],
@@ -171,7 +170,7 @@ static NSMutableArray *g_clientRecords = nil;
     [[NSUserDefaultsController sharedUserDefaultsController] revert: nil];
 }
 
-- (IBAction) editScanExclusions: (id) sender
++ (void) presentScanExclusionsEditor
 {
     NSAlert *alert = [[[NSAlert alloc] init] autorelease];
     alert.messageText = NSLocalizedString(@"Scan Exclusions", @"");
@@ -189,15 +188,23 @@ static NSMutableArray *g_clientRecords = nil;
     [textView setAccessibilityHelp: NSLocalizedString(@"One pattern per line. Use absolute paths, tilde paths, names, or wildcards such as *.log.", @"")];
     [scrollView setDocumentView: textView];
     [alert setAccessoryView: scrollView];
-    [scrollView release];
-    NSString *editedText = [[textView string] copy];
-    [textView release];
+
     NSModalResponse response = [alert runModal];
     if ( response == NSAlertFirstButtonReturn )
-        [ScanSettings setExcludedPatterns: [editedText componentsSeparatedByCharactersInSet: [NSCharacterSet newlineCharacterSet]]];
+    {
+        NSArray *lines = [[textView string] componentsSeparatedByCharactersInSet: [NSCharacterSet newlineCharacterSet]];
+        [ScanSettings setExcludedPatterns: lines];
+    }
     else if ( response == NSAlertThirdButtonReturn )
+    {
         [ScanSettings setExcludedPatterns: [ScanSettings defaultExcludedPatterns]];
-    [editedText release];
+    }
+    [textView release];
+    [scrollView release];
 }
 
+- (IBAction) editScanExclusions: (id) sender
+{
+    [PrefsPanelController presentScanExclusionsEditor];
+}
 @end

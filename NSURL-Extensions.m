@@ -13,6 +13,7 @@
 //
 
 #import "NSURL-Extensions.h"
+#import <dispatch/dispatch.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -21,40 +22,34 @@ NSNumber * _Nullable DIXSelectNumberValue(NSNumber * _Nullable primary, NSNumber
     return primary != nil ? primary : fallback;
 }
 
-NSMutableDictionary<NSURL*, NSURL*> * g_Firmlinks = nil;
+static NSDictionary<NSURL*, NSURL*> * g_Firmlinks = nil;
 NSString *firmlinkListFile = @"/usr/share/firmlinks";
 
 void LoadFirmlinks()
 {
-    if ( g_Firmlinks != nil )
-        return;
-    
-    g_Firmlinks = [[NSMutableDictionary<NSURL*, NSURL*> alloc] init];
-    
-    // read everything from file
-    NSString* fileContents = [NSString stringWithContentsOfFile: firmlinkListFile
-                                                       encoding: NSASCIIStringEncoding
-                                                          error: nil];
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSMutableDictionary<NSURL*, NSURL*> *firmlinks = [NSMutableDictionary dictionary];
+        NSString* fileContents = [NSString stringWithContentsOfFile: firmlinkListFile
+                                                           encoding: NSASCIIStringEncoding
+                                                              error: nil];
+        NSArray<NSString*>* allLines =
+              [fileContents componentsSeparatedByCharactersInSet:
+              [NSCharacterSet newlineCharacterSet]];
 
-    // separate by new line
-    NSArray<NSString*>* allLines =
-          [fileContents componentsSeparatedByCharactersInSet:
-          [NSCharacterSet newlineCharacterSet]];
-
-    for ( NSString * line in allLines )
-    {
-        NSArray<NSString*> *LinkFromTo = [line componentsSeparatedByCharactersInSet: [NSCharacterSet characterSetWithCharactersInString:@"\t"]];
-        
-        if ( [LinkFromTo count] >= 2)
+        for ( NSString * line in allLines )
         {
-            NSString *firmlinkSrcPath = [LinkFromTo objectAtIndex:0];
-            
-            NSURL *firmlinkSrcURL = [NSURL fileURLWithPath:firmlinkSrcPath];
-            
-            if ( [firmlinkSrcURL stillExists])
-                [g_Firmlinks setObject:firmlinkSrcURL forKey:firmlinkSrcURL];
+            NSArray<NSString*> *LinkFromTo = [line componentsSeparatedByCharactersInSet: [NSCharacterSet characterSetWithCharactersInString:@"\t"]];
+            if ( [LinkFromTo count] >= 2)
+            {
+                NSString *firmlinkSrcPath = [LinkFromTo objectAtIndex:0];
+                NSURL *firmlinkSrcURL = [NSURL fileURLWithPath:firmlinkSrcPath];
+                if ( [firmlinkSrcURL stillExists])
+                    [firmlinks setObject:firmlinkSrcURL forKey:firmlinkSrcURL];
+            }
         }
-    }
+        g_Firmlinks = [firmlinks copy];
+    });
 }
 
 
@@ -164,6 +159,20 @@ void LoadFirmlinks()
     return [myParentURL isEqualToURL: parentDir];
 }
 
+- (BOOL) isDescendantOfDirectoryURL: (NSURL*) ancestorDir
+{
+    if ( self == nil || ancestorDir == nil || ![self isFileURL] || ![ancestorDir isFileURL] )
+        return NO;
+    NSString *path = [[self path] stringByStandardizingPath];
+    NSString *ancestorPath = [[ancestorDir path] stringByStandardizingPath];
+    if ( [path length] == 0 || [ancestorPath length] == 0 || [path isEqualToString: ancestorPath] )
+        return NO;
+    if ( [ancestorPath isEqualToString: @"/"] )
+        return [path hasPrefix: @"/"] && [path length] > 1;
+    NSString *prefix = [ancestorPath hasSuffix: @"/"] ? ancestorPath : [ancestorPath stringByAppendingString: @"/"];
+    return [path hasPrefix: prefix];
+}
+
 - (BOOL) isEqualToURL: (NSURL*) url
 {
     return [[self scheme] isEqualToString:[url scheme]]
@@ -175,7 +184,13 @@ void LoadFirmlinks()
 - (BOOL) isLocalVolume
 {
     // NSURLVolumeIsLocalKey: true if the volume is stored on a local device. (Read-only, value type boolean NSNumber)
-    return [self getBoolValue: NSURLVolumeIsLocalKey];
+    NSNumber *val = nil;
+    NSError *error = nil;
+    if ( [self getResourceValue: &val forKey: NSURLVolumeIsLocalKey error: &error]
+         && [val isKindOfClass: [NSNumber class]] )
+        return [val boolValue];
+    // Unknown locality: take the safe Trash path rather than permanent deletion.
+    return YES;
 }
 
 - (NSNumber*_Nullable) volumeTotalCapacity

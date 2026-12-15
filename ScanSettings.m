@@ -36,28 +36,49 @@ NSString * const DIXExcludedScanPatternsDefaultsKey = @"ExcludedScanPatterns";
             [cleaned addObject: trimmed];
     }
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    if ( [cleaned count] == 0 )
-        [defaults removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
-    else
-        [defaults setObject: cleaned forKey: DIXExcludedScanPatternsDefaultsKey];
+    [defaults setObject: cleaned forKey: DIXExcludedScanPatternsDefaultsKey];
 }
 
 + (NSString *) normalizedPattern: (NSString *) pattern
 {
+    if ( pattern == nil )
+        return nil;
+    static NSMutableDictionary *cache = nil;
+    NSString *cached = nil;
+    @synchronized( [ScanSettings class] )
+    {
+        cached = [[[cache objectForKey: pattern] retain] autorelease];
+    }
+    if ( cached != nil )
+        return cached;
     NSString *trimmed = [pattern stringByTrimmingCharactersInSet: [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if ( [trimmed hasPrefix: @"~"] )
         trimmed = [trimmed stringByExpandingTildeInPath];
     while ( [trimmed length] > 1 && [trimmed hasSuffix: @"/"] )
         trimmed = [trimmed substringToIndex: [trimmed length] - 1];
-    return [trimmed stringByStandardizingPath];
+    NSString *normalized = [trimmed stringByStandardizingPath];
+    @synchronized( [ScanSettings class] )
+    {
+        if ( cache == nil )
+            cache = [[NSMutableDictionary alloc] init];
+        if ( pattern != nil && normalized != nil )
+            [cache setObject: normalized forKey: pattern];
+    }
+    return normalized;
 }
 
 + (BOOL) path: (NSString *) path matchesPattern: (NSString *) pattern
 {
     if ( [path length] == 0 || [pattern length] == 0 )
         return NO;
+    return [self path: path matchesPattern: pattern normalizedPath: [path stringByStandardizingPath]];
+}
 
-    NSString *normalizedPath = [path stringByStandardizingPath];
++ (BOOL) path: (NSString *) path matchesPattern: (NSString *) pattern normalizedPath: (NSString *) normalizedPath
+{
+    if ( [path length] == 0 || [pattern length] == 0 || normalizedPath == nil )
+        return NO;
+
     NSString *rawPattern = [pattern stringByTrimmingCharactersInSet: [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if ( [rawPattern length] == 0 )
         return NO;
@@ -90,6 +111,8 @@ NSString * const DIXExcludedScanPatternsDefaultsKey = @"ExcludedScanPatterns";
     {
         for ( NSString *component in components )
         {
+            if ( [component length] == 0 || [component isEqualToString: @"/"] )
+                continue;
             if ( fnmatch([rawPattern fileSystemRepresentation], [component fileSystemRepresentation], 0) == 0 )
                 return YES;
         }
@@ -110,9 +133,12 @@ NSString * const DIXExcludedScanPatternsDefaultsKey = @"ExcludedScanPatterns";
 
 + (BOOL) path: (NSString *) path matchesAnyPattern: (NSArray<NSString *> *) patterns;
 {
+    if ( [path length] == 0 || [patterns count] == 0 )
+        return NO;
+    NSString *normalizedPath = [path stringByStandardizingPath];
     for ( NSString *pattern in patterns )
     {
-        if ( [self path: path matchesPattern: pattern] )
+        if ( [self path: path matchesPattern: pattern normalizedPath: normalizedPath] )
             return YES;
     }
     return NO;

@@ -30,6 +30,7 @@
 	if ( ![NSBundle loadNibNamed: @"LoadingPanel" owner: self] )
 		NSAssert( NO, @"couldn't load LoadingPanel.nib" );
 	
+    _operationMode = LoadingPanelOperationModeScan;
     [self configureAccessibility];
 	[_loadingProgressIndicator setUsesThreadedAnimation: NO];
     [_loadingProgressIndicator startAnimation: self];
@@ -52,6 +53,7 @@
     //load Nib with progress panel
 	if ( ![NSBundle loadNibNamed: @"LoadingPanel" owner: self] )
 		NSAssert( NO, @"couldn't load LoadingPanel.nib" );
+    _operationMode = LoadingPanelOperationModeScan;
 	
 	[NSApp beginSheet: _loadingPanel
 	   modalForWindow: window
@@ -221,17 +223,51 @@
 	[_loadingCancelButton setEnabled: NO];
 }
 
-- (void) configureAccessibility
+- (void) setOperationMode: (LoadingPanelOperationMode) mode
 {
-    [_loadingPanel setAccessibilityLabel: NSLocalizedString(@"Scanning folder", @"")];
-    [_loadingTextField setAccessibilityLabel: NSLocalizedString(@"Scan progress", @"")];
-    [_loadingProgressIndicator setAccessibilityLabel: NSLocalizedString(@"Scan progress indicator", @"")];
-    [_loadingCancelButton setAccessibilityLabel: NSLocalizedString(@"Cancel scan", @"")];
-    [_loadingCancelButton setAccessibilityHelp: NSLocalizedString(@"Stop scanning and keep the items found so far.", @"")];
-    [_loadingCancelButton setKeyEquivalent: @"\e"];
-    [_loadingCancelButton setToolTip: NSLocalizedString(@"Stop scanning and keep the items found so far.", @"")];
+    _operationMode = mode;
+    [self configureAccessibility];
 }
 
+- (void) configureAccessibility
+{
+    NSString *panelLabel = nil;
+    NSString *progressLabel = nil;
+    NSString *indicatorLabel = nil;
+    NSString *cancelLabel = nil;
+    NSString *cancelHelp = nil;
+    if ( _operationMode == LoadingPanelOperationModeDelete )
+    {
+        panelLabel = NSLocalizedString(@"Deleting items", @"");
+        progressLabel = NSLocalizedString(@"Delete progress", @"");
+        indicatorLabel = NSLocalizedString(@"Delete progress indicator", @"");
+        cancelLabel = NSLocalizedString(@"Cancel delete", @"");
+        cancelHelp = NSLocalizedString(@"Stop deleting items.", @"");
+    }
+    else if ( _operationMode == LoadingPanelOperationModeRefresh )
+    {
+        panelLabel = NSLocalizedString(@"Refreshing folder", @"");
+        progressLabel = NSLocalizedString(@"Refresh progress", @"");
+        indicatorLabel = NSLocalizedString(@"Refresh progress indicator", @"");
+        cancelLabel = NSLocalizedString(@"Cancel refresh", @"");
+        cancelHelp = NSLocalizedString(@"Stop refreshing and keep the current view.", @"");
+    }
+    else
+    {
+        panelLabel = NSLocalizedString(@"Scanning folder", @"");
+        progressLabel = NSLocalizedString(@"Scan progress", @"");
+        indicatorLabel = NSLocalizedString(@"Scan progress indicator", @"");
+        cancelLabel = NSLocalizedString(@"Cancel scan", @"");
+        cancelHelp = NSLocalizedString(@"Stop scanning.", @"");
+    }
+    [_loadingPanel setAccessibilityLabel: panelLabel];
+    [_loadingTextField setAccessibilityLabel: progressLabel];
+    [_loadingProgressIndicator setAccessibilityLabel: indicatorLabel];
+    [_loadingCancelButton setAccessibilityLabel: cancelLabel];
+    [_loadingCancelButton setAccessibilityHelp: cancelHelp];
+    [_loadingCancelButton setKeyEquivalent: @"\e"];
+    [_loadingCancelButton setToolTip: cancelHelp];
+}
 
 @end
 

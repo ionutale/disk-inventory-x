@@ -25,8 +25,10 @@ typedef TMVItem* TMVCellId;
     NSBitmapImageRep *_cachedContent;
 	id _zoomer;
     NSMutableArray *_accessibilityElements;
+    BOOL _accessibilityNeedsRebuild;
 }
 
+- (id) delegate;
 - (void) invalidateCanvasCache; //just delete the cached view content
 - (void) reloadData;
 - (void) reloadAndPerformZoomIntoItem: (NSArray*) path;
@@ -91,6 +93,10 @@ typedef TMVItem* TMVCellId;
 - (NSString*) treeMapView: (TreeMapView*) view labelForItem: (id) item;
 - (BOOL) treeMapView: (TreeMapView*) view shouldSelectItem: (id) item;
 - (void) treeMapView: (TreeMapView*) view willShowMenuForEvent: (NSEvent*) event;
+/* Optional: activate (select/zoom) an item from keyboard or accessibility. */
+- (void) treeMapView: (TreeMapView*) view activateItem: (id) item;
+/* Optional: zoom out one level (Escape). */
+- (void) treeMapViewZoomOut: (TreeMapView*) view;
 @end
 
 /* Notifications */

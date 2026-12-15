@@ -818,7 +818,7 @@ extern BOOL g_testCancelLoadingPanel;
     NSString *removed = [recent objectAtIndex: 2];
     [fm removeItemAtPath: removed error: NULL];
     recent = [RecentLocations recentLocations];
-    XCTAssertFalse([recent containsObject: removed]);
+    XCTAssertTrue([recent containsObject: removed]); // offline paths are preserved
     [RecentLocations clearRecentLocations];
     XCTAssertEqual([[RecentLocations recentLocations] count], 0u);
     [defaults removeObjectForKey: DIXRecentLocationsDefaultsKey];
@@ -864,6 +864,112 @@ extern BOOL g_testCancelLoadingPanel;
     XCTAssertTrue([defaults boolForKey: AnimatedZooming]);
     XCTAssertFalse([defaults boolForKey: ShowPackageContents]);
     XCTAssertTrue([defaults boolForKey: ShareKindColors]);
+}
+
+- (void) testRootRefreshRetainsRootAndInvalidatesLazyKindItems
+{
+    FSItem *root = [self scanFixture];
+    FileSystemDoc *doc = [self documentWithRoot: root];
+    [doc refreshFileKindStatistics];
+    FSItem *oldTop = [self findRelativePath: @"top.txt" inItem: root];
+    XCTAssertNotNil(oldTop);
+    NSString *kind = [oldTop kindName];
+    XCTAssertEqual([[doc itemsForKind: kind] count] > 0, YES);
+
+    NSString *addedPath = [_fixtureRoot stringByAppendingPathComponent: @"added.txt"];
+    [[@"new" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: addedPath atomically: NO];
+
+    NSAutoreleasePool *innerPool = [[NSAutoreleasePool alloc] init];
+    [doc refreshItem: nil];
+    [innerPool drain];
+
+    FSItem *newRoot = [doc rootItem];
+    XCTAssertNotNil(newRoot);
+    FSItem *newTop = [self findRelativePath: @"top.txt" inItem: newRoot];
+    XCTAssertNotNil(newTop);
+    XCTAssertNotEqual(newTop, oldTop);
+    XCTAssertNotNil([self findRelativePath: @"added.txt" inItem: newRoot]);
+    NSSet *refreshedItems = [doc itemsForKind: kind];
+    XCTAssertTrue([refreshedItems containsObject: newTop]);
+}
+
+- (void) testDirectoryDeleterRejectsRootAndReturnsUsableFailureError
+{
+    NSError *error = nil;
+    DirectoryDeleter *rootDeleter = [[[DirectoryDeleter alloc] initWithURL: [NSURL fileURLWithPath: @"/"]] autorelease];
+    XCTAssertFalse([rootDeleter deleteItemWithError: &error]);
+    XCTAssertNotNil(error);
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *lockedDir = [_fixtureRoot stringByAppendingPathComponent: @"locked"];
+    [fm createDirectoryAtPath: lockedDir withIntermediateDirectories: YES attributes: nil error: NULL];
+    NSString *inside = [lockedDir stringByAppendingPathComponent: @"file.txt"];
+    [[@"x" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: inside atomically: NO];
+    chmod([lockedDir fileSystemRepresentation], 0555);
+
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    NSError *deleteError = nil;
+    DirectoryDeleter *deleter = [[[DirectoryDeleter alloc] initWithURL: [NSURL fileURLWithPath: lockedDir]] autorelease];
+    BOOL success = [deleter deleteItemWithError: &deleteError];
+    XCTAssertFalse(success);
+    XCTAssertNotNil(deleteError);
+    NSError *heldError = [deleteError retain];
+    [pool drain];
+    XCTAssertNotNil([heldError localizedDescription]);
+    [heldError release];
+    chmod([lockedDir fileSystemRepresentation], 0755);
+}
+
+- (void) testScanSettingsEmptyExclusionsAndRelativeQuestionMark
+{
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
+    XCTAssertEqual([[ScanSettings excludedPatterns] count], [ScanSettings defaultExcludedPatterns].count);
+    [ScanSettings setExcludedPatterns: @[]];
+    XCTAssertEqual([[ScanSettings excludedPatterns] count], 0u);
+    XCTAssertFalse([ScanSettings path: @"/foo/bar" matchesPattern: @"?"]);
+    XCTAssertTrue([ScanSettings path: @"/foo/a" matchesPattern: @"?"]);
+    [defaults removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
+}
+
+- (void) testSetFileURLUpdatesNameAndDescendantPaths
+{
+    FSItem *root = [self scanFixture];
+    FSItem *sub = [self findRelativePath: @"sub" inItem: root];
+    FSItem *a = [self findRelativePath: @"sub/a.txt" inItem: root];
+    XCTAssertNotNil(sub);
+    XCTAssertNotNil(a);
+    XCTAssertNotNil([a fileURL]);
+
+    NSURL *newChildURL = [NSURL fileURLWithPath: [_fixtureRoot stringByAppendingPathComponent: @"sub/renamed.txt"]];
+    [a setFileURL: newChildURL];
+    XCTAssertEqualObjects([a name], @"renamed.txt");
+    XCTAssertEqualObjects([a path], [newChildURL path]);
+
+    NSURL *newFolderURL = [NSURL fileURLWithPath: [_fixtureRoot stringByAppendingPathComponent: @"sub-renamed"]];
+    [sub setFileURL: newFolderURL];
+    XCTAssertEqualObjects([sub name], @"sub-renamed");
+    XCTAssertEqualObjects([a path], [newFolderURL.path stringByAppendingPathComponent: @"renamed.txt"]);
+}
+
+- (void) testPreferenceChangePropagatesToOpenDocument
+{
+    FSItem *root = [self scanFixture];
+    FileSystemDoc *doc = [self documentWithRoot: root];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    BOOL oldFree = [defaults boolForKey: ShowFreeSpace];
+    BOOL oldOther = [defaults boolForKey: ShowOtherSpace];
+    BOOL oldPhysical = [defaults boolForKey: ShowPhysicalFileSize];
+    NSUserDefaultsController *controller = [NSUserDefaultsController sharedUserDefaultsController];
+    [controller setValue: [NSNumber numberWithBool: !oldFree] forKeyPath: @"values.ShowFreeSpace"];
+    XCTAssertEqual([doc showFreeSpace], !oldFree);
+    [controller setValue: [NSNumber numberWithBool: !oldOther] forKeyPath: @"values.ShowOtherSpace"];
+    XCTAssertEqual([doc showOtherSpace], !oldOther);
+    [controller setValue: [NSNumber numberWithBool: !oldPhysical] forKeyPath: @"values.ShowPhysicalFileSize"];
+    XCTAssertEqual([doc showPhysicalFileSize], !oldPhysical);
+    [controller setValue: [NSNumber numberWithBool: oldFree] forKeyPath: @"values.ShowFreeSpace"];
+    [controller setValue: [NSNumber numberWithBool: oldOther] forKeyPath: @"values.ShowOtherSpace"];
+    [controller setValue: [NSNumber numberWithBool: oldPhysical] forKeyPath: @"values.ShowPhysicalFileSize"];
 }
 
 @end

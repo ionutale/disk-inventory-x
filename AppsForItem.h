@@ -22,6 +22,7 @@ extern NSString * const AppsForItemCacheDidUpdateNotification;
 }
 
 + (id) appsForItemURL: (NSURL*) url;
++ (id) appsForItemURL: (NSURL*) url cacheKeyHint: (NSString*) hint;
 - (id) initWithItemURL: (NSURL*) url;
 
 // These are non-blocking: they return cached results, or start a background

@@ -16,6 +16,7 @@
 
 extern unsigned g_fileCount;
 extern unsigned g_folderCount;
+extern NSString * const FSItemIconCacheDidUpdateNotification;
 
 @interface NSString (ComparisonAdditions)
 - (NSComparisonResult) compareAsFilesystemName: (NSString*) other;
@@ -37,6 +38,7 @@ typedef enum
 	NSURL *_fileURL;
     FSItem *_parent;	//only valid for non-root items
 	NSMutableDictionary *_icons; //holds icons in various sizes (see iconWithSize:)
+	NSImage *_customIcon;
 	FSItemType _type;
     NSNumber *_size;
 	UInt64 _sizeValue;
@@ -103,6 +105,7 @@ typedef enum
 - (NSString *) folderName;
 
 - (NSString *) displayName;
+- (NSString *) searchDisplayName; // cached/raw display name without triggering filesystem I/O
 - (NSString *) displayFolderName; //folder name relative to root item, not "/"
 - (NSString *) displayPath; //path relative to root item, not "/"
 - (NSString *) kindName;

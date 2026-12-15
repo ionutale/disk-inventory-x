@@ -206,3 +206,22 @@
 "Treemap" = "Treemap";
 
 "%@...%@" = "%@...%@";
+
+/* cancel/delete progress strings */
+"%lu folders could not be read" = "%lu folders could not be read";
+"%lu item(s) moved to the Trash, %lu permanently deleted." = "%lu item(s) moved to the Trash, %lu permanently deleted.";
+"%lu items were skipped" = "%lu items were skipped";
+"%lu moved to the Trash, %lu permanently deleted, %lu remaining." = "%lu moved to the Trash, %lu permanently deleted, %lu remaining.";
+"Cancel delete" = "Cancel delete";
+"Cancel refresh" = "Cancel refresh";
+"Delete progress" = "Delete progress";
+"Delete progress indicator" = "Delete progress indicator";
+"Deleting items" = "Deleting items";
+"Move to Trash cancelled." = "Move to Trash cancelled.";
+"Refresh progress" = "Refresh progress";
+"Refresh progress indicator" = "Refresh progress indicator";
+"Refreshing folder" = "Refreshing folder";
+"Stop deleting items." = "Stop deleting items.";
+"Stop refreshing and keep the current view." = "Stop refreshing and keep the current view.";
+"Stop scanning." = "Stop scanning.";
+"You can restore the Trash items. Items on network volumes are deleted immediately." = "You can restore the Trash items. Items on network volumes are deleted immediately.";

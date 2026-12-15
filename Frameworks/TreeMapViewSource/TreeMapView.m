@@ -27,7 +27,10 @@ NSString *TMVTouchedItem = @"TreeMapViewTouchedItem"; //key for touched item in 
 - (void) performZoom: (ZoomInfo*) zoomInfo;
 - (void) drawLabelsForItem: (TMVItem*) item inDirtyRect: (NSRect) dirtyRect;
 - (NSString *) labelTitleForItem: (id) item;
-- (void) collectAccessibleLeavesForItem: (TMVItem*) item into: (NSMutableArray*) leaves;
+- (void) collectAccessibleItemsForItem: (TMVItem*) item into: (NSMutableArray*) items;
+- (NSString *) accessibilityLabelForItem: (id) item;
+- (void) activateSelectedRenderer;
+- (void) invalidateAccessibilityElements;
 
 @end
 
@@ -72,7 +75,12 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
 {
     if ( _treeMapView == nil || _renderer == nil )
         return NO;
-    [_treeMapView selectItemByCellId: _renderer];
+    id item = [_renderer item];
+    id delegate = [_treeMapView delegate];
+    if ( item != nil && [delegate respondsToSelector: @selector(treeMapView:activateItem:)] )
+        [delegate treeMapView: _treeMapView activateItem: item];
+    else
+        [_treeMapView selectItemByCellId: _renderer];
     return YES;
 }
 
@@ -85,6 +93,7 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
 - (id)initWithFrame:(NSRect)frameRect
 {
     [super initWithFrame:frameRect];
+    _accessibilityNeedsRebuild = YES;
 	
     if ([[self superclass] instancesRespondToSelector:@selector(awakeFromNib)])
         [super awakeFromNib];
@@ -200,7 +209,7 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
 - (void) drawRect: (NSRect) rect
 {
     // anything to draw?
-    if ( _rootItemRenderer == nil || [_rootItemRenderer childCount] == 0 )
+    if ( _rootItemRenderer == nil )
         return;
     
 	//If the window is being resized, we just scale the image we have
@@ -241,9 +250,12 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
         if ( updateLayout )
         {
             [_rootItemRenderer calcLayout: viewBounds];
+            _accessibilityNeedsRebuild = YES;
      
             [self deallocContentCache];
         }
+        if ( [_rootItemRenderer childCount] == 0 )
+            return;
         
         // this does nothing if the cached image already exists
         [self drawInCache];
@@ -270,6 +282,7 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
 - (void) viewDidChangeEffectiveAppearance
 {
     [super viewDidChangeEffectiveAppearance];
+    _accessibilityNeedsRebuild = YES;
     [self deallocContentCache];
     [self setNeedsDisplay: YES];
 }
@@ -288,26 +301,32 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
 {
     if ( _accessibilityElements == nil )
         _accessibilityElements = [[NSMutableArray alloc] init];
+    if ( !_accessibilityNeedsRebuild && [_accessibilityElements count] > 0 )
+        return _accessibilityElements;
     [_accessibilityElements removeAllObjects];
+    _accessibilityNeedsRebuild = NO;
     if ( _rootItemRenderer == nil || [self window] == nil )
         return _accessibilityElements;
 
-    NSMutableArray *leaves = [NSMutableArray array];
-    [self collectAccessibleLeavesForItem: _rootItemRenderer into: leaves];
-    for ( TMVItem *leaf in leaves )
+    NSMutableArray *items = [NSMutableArray array];
+    [self collectAccessibleItemsForItem: _rootItemRenderer into: items];
+    for ( TMVItem *renderer in items )
     {
-        NSString *label = [self labelTitleForItem: [leaf item]];
+        id item = [renderer item];
+        if ( item == nil )
+            continue;
+        NSString *label = [self accessibilityLabelForItem: item];
         if ( [label length] == 0 )
             continue;
-        NSRect viewRect = [self convertRectFromBackingRespectingFlipped: [leaf rect]];
+        NSRect viewRect = [self convertRectFromBackingRespectingFlipped: [renderer rect]];
         NSRect windowRect = [self convertRect: viewRect toView: nil];
         NSRect screenRect = [[self window] convertRectToScreen: windowRect];
-        TMVAccessibilityElement *element = [[TMVAccessibilityElement alloc] initWithTreeMapView: self renderer: leaf];
+        TMVAccessibilityElement *element = [[TMVAccessibilityElement alloc] initWithTreeMapView: self renderer: renderer];
         [element setAccessibilityRole: NSAccessibilityButtonRole];
         [element setAccessibilityLabel: label];
         NSString *help = nil;
         if ( delegate != nil && [delegate respondsToSelector: @selector(treeMapView:getToolTipByItem:)] )
-            help = [delegate treeMapView: self getToolTipByItem: [leaf item]];
+            help = [delegate treeMapView: self getToolTipByItem: item];
         if ( [help length] > 0 )
             [element setAccessibilityHelp: help];
         [element setAccessibilityParent: self];
@@ -315,8 +334,54 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
         [_accessibilityElements addObject: element];
         [element release];
     }
+    for ( NSView *subview in [self subviews] )
+    {
+        if ( ![subview isHiddenOrHasHiddenAncestor] )
+            [_accessibilityElements addObject: subview];
+    }
     return _accessibilityElements;
 }
+
+
+
+- (void) keyDown: (NSEvent *) event
+{
+    NSString *chars = [event charactersIgnoringModifiers];
+    unichar character = [chars length] > 0 ? [chars characterAtIndex: 0] : 0;
+    BOOL next = (character == NSRightArrowFunctionKey || character == NSDownArrowFunctionKey);
+    BOOL previous = (character == NSLeftArrowFunctionKey || character == NSUpArrowFunctionKey);
+    if ( next || previous )
+    {
+        NSMutableArray *items = [NSMutableArray array];
+        [self collectAccessibleItemsForItem: _rootItemRenderer into: items];
+        if ( [items count] == 0 )
+            return;
+        NSUInteger index = _selectedRenderer != nil ? [items indexOfObjectIdenticalTo: _selectedRenderer] : NSNotFound;
+        if ( index == NSNotFound )
+            index = next ? 0 : [items count] - 1;
+        else if ( next )
+            index = MIN( index + 1, [items count] - 1 );
+        else
+            index = index > 0 ? index - 1 : 0;
+        TMVItem *target = [items objectAtIndex: index];
+        [self selectItemByCellId: target];
+        [self scrollRectToVisible: [self convertRectFromBackingRespectingFlipped: [target rect]]];
+        return;
+    }
+    if ( [event keyCode] == 36 || [event keyCode] == 76 )
+    {
+        [self activateSelectedRenderer];
+        return;
+    }
+    if ( [event keyCode] == 53 )
+    {
+        if ( delegate != nil && [delegate respondsToSelector: @selector(treeMapViewZoomOut:)] )
+            [delegate treeMapViewZoomOut: self];
+        return;
+    }
+    [super keyDown: event];
+}
+
 
 // To opt-in for the OS X 10.7 focus ring drawing model, a view simply overrides the -drawFocusRingMask method
 // to draw the shape whose outline should serve as the template for the focus ring ...
@@ -334,6 +399,8 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
 	
 - (void) mouseDown: (NSEvent*) theEvent
 {
+    if ( [self acceptsFirstResponder] && [[self window] firstResponder] != self )
+        [[self window] makeFirstResponder: self];
     NSPoint point = [theEvent locationInWindow];
     point = [self convertPoint: point fromView: nil];
     point.y--;
@@ -521,6 +588,7 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
 	else
 		[_rootItemRenderer refreshWithItem: nil];
 
+    _accessibilityNeedsRebuild = YES;
     [self removeAllToolTips];
     [self addToolTipRect: [self bounds] owner: self userData: nil];
     
@@ -865,6 +933,10 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
     if ( item == nil )
         return;
 
+    NSRect rect = [self convertRectFromBackingRespectingFlipped: [item rect]];
+    if ( !NSIntersectsRect( rect, dirtyRect ) )
+        return;
+
     if ( ![item isLeaf] )
     {
         NSEnumerator *childEnum = [item childEnumerator];
@@ -874,67 +946,96 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
         return;
     }
 
-    NSRect rect = [self convertRectFromBackingRespectingFlipped: [item rect]];
-    if ( NSWidth( rect ) < 46.0 || NSHeight( rect ) < 18.0 || !NSIntersectsRect( rect, dirtyRect ) )
+    if ( NSWidth( rect ) < 46.0 || NSHeight( rect ) < 18.0 )
         return;
 
     NSString *title = [self labelTitleForItem: [item item]];
     if ( [title length] == 0 )
         return;
 
+    static NSDictionary *darkTextAttributes = nil;
+    static NSDictionary *lightTextAttributes = nil;
+    if ( darkTextAttributes == nil )
+    {
+        NSMutableParagraphStyle *style = [[[NSMutableParagraphStyle alloc] init] autorelease];
+        [style setLineBreakMode: NSLineBreakByTruncatingTail];
+        [style setAlignment: NSTextAlignmentLeft];
+        NSFont *font = [NSFont systemFontOfSize: 11.0 weight: NSFontWeightMedium];
+
+        NSShadow *lightShadow = [[[NSShadow alloc] init] autorelease];
+        [lightShadow setShadowBlurRadius: 1.0];
+        [lightShadow setShadowOffset: NSMakeSize( 0.0, 1.0 )];
+        [lightShadow setShadowColor: [NSColor colorWithSRGBRed: 1.0 green: 1.0 blue: 1.0 alpha: 0.35]];
+        darkTextAttributes = [[NSDictionary alloc] initWithObjectsAndKeys:
+            font, NSFontAttributeName,
+            [NSColor colorWithSRGBRed: 0.05 green: 0.05 blue: 0.05 alpha: 0.95], NSForegroundColorAttributeName,
+            style, NSParagraphStyleAttributeName,
+            lightShadow, NSShadowAttributeName,
+            nil];
+
+        NSShadow *darkShadow = [[[NSShadow alloc] init] autorelease];
+        [darkShadow setShadowBlurRadius: 1.0];
+        [darkShadow setShadowOffset: NSMakeSize( 0.0, 1.0 )];
+        [darkShadow setShadowColor: [NSColor colorWithSRGBRed: 0.0 green: 0.0 blue: 0.0 alpha: 0.55]];
+        lightTextAttributes = [[NSDictionary alloc] initWithObjectsAndKeys:
+            font, NSFontAttributeName,
+            [NSColor colorWithSRGBRed: 0.98 green: 0.98 blue: 0.98 alpha: 0.96], NSForegroundColorAttributeName,
+            style, NSParagraphStyleAttributeName,
+            darkShadow, NSShadowAttributeName,
+            nil];
+    }
+
     NSRect textRect = NSInsetRect( rect, 4.0, 2.0 );
     textRect.size.height = MIN( NSHeight( textRect ), 15.0 );
-
     CGFloat luminance = TMVRelativeLuminance( [item cushionColor] );
-    NSColor *textColor = luminance > 0.45
-        ? [NSColor colorWithSRGBRed: 0.05 green: 0.05 blue: 0.05 alpha: 0.95]
-        : [NSColor colorWithSRGBRed: 0.98 green: 0.98 blue: 0.98 alpha: 0.96];
-    NSColor *shadowColor = luminance > 0.45
-        ? [NSColor colorWithSRGBRed: 1.0 green: 1.0 blue: 1.0 alpha: 0.35]
-        : [NSColor colorWithSRGBRed: 0.0 green: 0.0 blue: 0.0 alpha: 0.55];
-
-    NSMutableParagraphStyle *style = [[[NSMutableParagraphStyle alloc] init] autorelease];
-    [style setLineBreakMode: NSLineBreakByTruncatingTail];
-    [style setAlignment: NSTextAlignmentLeft];
-
-    NSShadow *shadow = [[[NSShadow alloc] init] autorelease];
-    [shadow setShadowBlurRadius: 1.0];
-    [shadow setShadowOffset: NSMakeSize( 0.0, 1.0 )];
-    [shadow setShadowColor: shadowColor];
-
-    NSFont *font = [NSFont systemFontOfSize: 11.0 weight: NSFontWeightMedium];
-    NSDictionary *attributes = [NSDictionary dictionaryWithObjectsAndKeys:
-                                font, NSFontAttributeName,
-                                textColor, NSForegroundColorAttributeName,
-                                style, NSParagraphStyleAttributeName,
-                                shadow, NSShadowAttributeName,
-                                nil];
-
+    NSDictionary *attributes = luminance > 0.45 ? darkTextAttributes : lightTextAttributes;
     [title drawWithRect: textRect
                 options: NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine
              attributes: attributes];
 }
 
 
-- (void) collectAccessibleLeavesForItem: (TMVItem*) item into: (NSMutableArray*) leaves
+- (void) collectAccessibleItemsForItem: (TMVItem*) item into: (NSMutableArray*) items
 {
-    if ( item == nil || [leaves count] >= 200 )
+    if ( item == nil )
         return;
+    if ( [item item] != nil )
+    {
+        NSRect rect = [self convertRectFromBackingRespectingFlipped: [item rect]];
+        if ( NSWidth( rect ) >= 4.0 && NSHeight( rect ) >= 4.0 )
+            [items addObject: item];
+    }
     if ( ![item isLeaf] )
     {
         NSEnumerator *childEnum = [item childEnumerator];
         TMVItem *child;
         while ( ( child = [childEnum nextObject] ) != nil )
-        {
-            [self collectAccessibleLeavesForItem: child into: leaves];
-            if ( [leaves count] >= 200 )
-                break;
-        }
-        return;
+            [self collectAccessibleItemsForItem: child into: items];
     }
-    NSRect rect = [self convertRectFromBackingRespectingFlipped: [item rect]];
-    if ( NSWidth( rect ) >= 4.0 && NSHeight( rect ) >= 4.0 )
-        [leaves addObject: item];
+}
+
+- (NSString *) accessibilityLabelForItem: (id) item
+{
+    NSString *label = [self labelTitleForItem: item];
+    if ( [label length] > 0 )
+        return label;
+    if ( [item respondsToSelector: @selector(displayName)] )
+        return [item displayName];
+    return nil;
+}
+
+- (void) invalidateAccessibilityElements
+{
+    _accessibilityNeedsRebuild = YES;
+}
+
+- (void) activateSelectedRenderer
+{
+    if ( _selectedRenderer == nil )
+        return;
+    id item = [_selectedRenderer item];
+    if ( delegate != nil && [delegate respondsToSelector: @selector(treeMapView:activateItem:)] )
+        [delegate treeMapView: self activateItem: item];
 }
 
 @end

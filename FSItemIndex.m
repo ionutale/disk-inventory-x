@@ -42,6 +42,35 @@
 
 @end
 
+@implementation FSItemIndexEntry
+@synthesize item = _item;
+@synthesize displayName = _displayName;
+@synthesize displayPath = _displayPath;
+@synthesize kindName = _kindName;
+
++ (id) entryWithItem: (FSItem *) item
+         displayName: (NSString *) displayName
+         displayPath: (NSString *) displayPath
+            kindName: (NSString *) kindName
+{
+    FSItemIndexEntry *entry = [[[FSItemIndexEntry alloc] init] autorelease];
+    entry.item = item;
+    entry.displayName = displayName ?: @"";
+    entry.displayPath = displayPath ?: @"";
+    entry.kindName = kindName ?: @"";
+    return entry;
+}
+
+- (void) dealloc
+{
+    [_item release];
+    [_displayName release];
+    [_displayPath release];
+    [_kindName release];
+    [super dealloc];
+}
+@end
+
 @interface FSItemIndex(Privat)
 /*
 - (SKIndexRef) createIndexWithName: (NSString*) indexName;
@@ -99,11 +128,16 @@
 	[super dealloc];
 }
 
-- (void) addItem: (FSItem*) item
+- (void) addEntry: (FSItemIndexEntry *) entry
 {
-	[_displayNameIndex addObject: item forTerm: [[item displayName] lowercaseString]];
-	[_displayFolderIndex addObject: item forTerm: [[item displayPath] lowercaseString]];
-    NSString *kind = [item kindName];
+    FSItem *item = entry.item;
+    if ( item == nil )
+        return;
+    NSString *displayName = entry.displayName ?: @"";
+    NSString *displayPath = entry.displayPath ?: @"";
+    NSString *kind = entry.kindName ?: @"";
+    [_displayNameIndex addObject: item forTerm: [displayName lowercaseString]];
+    [_displayFolderIndex addObject: item forTerm: [displayPath lowercaseString]];
     if ( [kind length] > 0 )
     {
         NSMutableArray *kindItems = [_kindItemsByName objectForKey: kind];
@@ -115,38 +149,17 @@
         }
         [kindItems addObject: item];
     }
-	
-/*	NSString *key = [[NSString alloc] initWithFormat: @"%u", [item hash]];
-	
-	[_indexedItems setObject: item forKey: key];
-	
-    // create the Search Kit document representing the FSItem
-    SKDocumentRef aDocument = SKDocumentCreate ( (CFStringRef) @"data", //document scheme
-												 NULL,					//parent document
-												 (CFStringRef) key );  //document name
-	[key release];
-	
-    // add the document to the indexes
-    if ( !SKIndexAddDocumentWithText( _displayNameIndex, // a reference ot the index added to 
-									  aDocument, // the document we want to add
-									  (CFStringRef) [item displayName], // text of the document
-									  1) )   // a boolean value indicating the document can be overwritten
-	{
-        LOG(@"There was a problem adding '%@' to search index", [item path]);
-	}
-	
-    // add the document to the index
-    if ( !SKIndexAddDocumentWithText( _kindNameIndex, // a reference ot the index added to 
-									  aDocument, // the document we want to add
-									  (CFStringRef) [item kindName], // text of the document
-									  1) )   // a boolean value indicating the document can be overwritten
-	{
-        LOG(@"There was a problem adding '%@' to search index", [item path]);
-	}
+}
 
-	//the document is retained by the indexes, so we can release it
-    CFRelease(aDocument);
-*/
+- (void) addItem: (FSItem*) item
+{
+    if ( item == nil )
+        return;
+    FSItemIndexEntry *entry = [FSItemIndexEntry entryWithItem: item
+                                                  displayName: [item searchDisplayName]
+                                                  displayPath: [item path]
+                                                     kindName: [item kindName]];
+    [self addEntry: entry];
 }
 
 - (void) addItemsFromArray: (NSArray*) items
@@ -178,6 +191,27 @@
 	}
 	
 	[localPool release];
+}
+
+- (void) addEntriesFromArray: (NSArray *) entries cancelChecker: (BOOL (^)(void)) shouldCancel
+{
+    NSUInteger count = [entries count];
+    NSAutoreleasePool *localPool = (count > 200) ? [[NSAutoreleasePool alloc] init] : nil;
+    unsigned poolLoopCount = 0;
+    for ( NSUInteger i = 0; i < count; i++ )
+    {
+        if ( shouldCancel != nil && (poolLoopCount % 32) == 0 && shouldCancel() )
+            break;
+        [self addEntry: [entries objectAtIndex: i]];
+        poolLoopCount++;
+        if ( poolLoopCount > 200 )
+        {
+            poolLoopCount = 0;
+            [localPool release];
+            localPool = [[NSAutoreleasePool alloc] init];
+        }
+    }
+    [localPool release];
 }
 
 - (NSArray*) searchItems: (NSString*) searchString inIndex: (FSItemIndexType) indexesToSearch

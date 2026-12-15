@@ -24,6 +24,26 @@ typedef enum
 	FSItemIndexAll = 0xffff
 } FSItemIndexType;
 
+@class FSItemIndexEntry;
+// Immutable search record built on the main thread so background indexing never
+// touches live FSItem lazy caches or weak parent chains.
+@interface FSItemIndexEntry : NSObject
+{
+    FSItem *_item;
+    NSString *_displayName;
+    NSString *_displayPath;
+    NSString *_kindName;
+}
+@property (nonatomic, retain) FSItem *item;
+@property (nonatomic, copy) NSString *displayName;
+@property (nonatomic, copy) NSString *displayPath;
+@property (nonatomic, copy) NSString *kindName;
++ (id) entryWithItem: (FSItem *) item
+         displayName: (NSString *) displayName
+         displayPath: (NSString *) displayPath
+            kindName: (NSString *) kindName;
+@end
+
 //this class let search FSItems by their display names, kinds and path
 //(I implemented this with SearchKit, but it is so damn slow that I replaced it with
 //a stupid simple but still faster implementation)
@@ -47,8 +67,10 @@ typedef enum
 - (id) initWithKindStatistics: (NSDictionary*) kindStatistics itemProvider: (id) itemProvider;
 
 - (void) addItem: (FSItem*) item;
+- (void) addEntry: (FSItemIndexEntry *) entry;
 - (void) addItemsFromArray: (NSArray*) items;
 - (void) addItemsFromArray: (NSArray*) items cancelChecker: (BOOL (^)(void)) shouldCancel;
+- (void) addEntriesFromArray: (NSArray *) entries cancelChecker: (BOOL (^)(void)) shouldCancel;
 
 - (NSArray*) searchItems: (NSString*) searchString inIndex: (FSItemIndexType) indexesToSearch;
 

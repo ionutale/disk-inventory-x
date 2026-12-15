@@ -191,7 +191,11 @@
 	}
 	NSIndexSet *desired = desiredRow != NSNotFound ? [NSIndexSet indexSetWithIndex: desiredRow] : [NSIndexSet indexSet];
 	if ( ![[_tableView selectedRowIndexes] isEqualToIndexSet: desired] )
-		[_tableView selectRowIndexes: desired byExtendingSelection: NO];
+	{
+        _syncingTableSelection = YES;
+        [_tableView selectRowIndexes: desired byExtendingSelection: NO];
+        _syncingTableSelection = NO;
+    }
 }
 
 #pragma mark --------NSTableView notifications-----------------
@@ -210,10 +214,12 @@
         if ( [stat isKindOfClass: [FileKindStatistic class]] )
             kind = [stat kindName];
     }
+    if ( _syncingTableSelection )
+        return;
     NSDictionary *info = [NSDictionary dictionaryWithObject: kind ? (id)kind : (id)[NSNull null]
                                                      forKey: DIXTreeMapHighlightKindKey];
     [[NSNotificationCenter defaultCenter] postNotificationName: DIXTreeMapHighlightKindNotification
-                                                        object: nil
+                                                        object: [self document]
                                                       userInfo: info];
 }
 

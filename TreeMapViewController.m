@@ -92,7 +92,7 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
     [notificationCenter addObserver: self
                            selector: @selector(highlightKindChanged:)
                                name: DIXTreeMapHighlightKindNotification
-                             object: nil];
+                             object: doc];
     [notificationCenter addObserver: self
                            selector: @selector(treeMapFrameChanged:)
                                name: NSViewFrameDidChangeNotification
@@ -220,6 +220,35 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
     if ( [fsItem isSpecialItem] )
         return nil;
     return [fsItem displayName];
+}
+
+- (void) treeMapView: (TreeMapView*) view activateItem: (id) item
+{
+    if ( ![item isKindOfClass: [FSItem class]] )
+        return;
+    FSItem *fsItem = (FSItem *)item;
+    if ( [fsItem isSpecialItem] )
+        return;
+    FileSystemDoc *doc = [self document];
+    [doc setSelectedItem: fsItem];
+    if ( [fsItem isFolder] && fsItem != [doc zoomedItem] && ![_treeMapView zoomingInProgress] )
+    {
+        [doc zoomIntoItem: fsItem];
+        for ( NSWindowController *controller in [doc windowControllers] )
+            [controller synchronizeWindowTitleWithDocumentName];
+    }
+}
+
+- (void) treeMapViewZoomOut: (TreeMapView*) view
+{
+    FileSystemDoc *doc = [self document];
+    FSItem *currentZoomedItem = [doc zoomedItem];
+    if ( currentZoomedItem == [doc rootItem] || [_treeMapView zoomingInProgress] )
+        return;
+    [doc zoomOutOneStep];
+    [doc setSelectedItem: currentZoomedItem];
+    for ( NSWindowController *controller in [doc windowControllers] )
+        [controller synchronizeWindowTitleWithDocumentName];
 }
 
 - (void) treeMapView: (TreeMapView*) view willDisplayItem: (id) item withRenderer: (TMVItem*) renderer
@@ -507,8 +536,7 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
 {
     if ( _legendStackView == nil )
         return;
-    for ( NSView *view in [[_legendStackView subviews] copy] )
-        [view removeFromSuperview];
+    [[_legendStackView subviews] makeObjectsPerformSelector: @selector(removeFromSuperview)];
 
     FileSystemDoc *doc = [self document];
     if ( doc == nil )
@@ -600,7 +628,7 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
     NSDictionary *info = [NSDictionary dictionaryWithObject: newKind ? (id)newKind : (id)[NSNull null]
                                                      forKey: DIXTreeMapHighlightKindKey];
     [[NSNotificationCenter defaultCenter] postNotificationName: DIXTreeMapHighlightKindNotification
-                                                        object: nil
+                                                        object: [self document]
                                                       userInfo: info];
 }
 

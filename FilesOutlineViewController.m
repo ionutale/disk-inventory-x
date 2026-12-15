@@ -21,12 +21,14 @@
 #import "Preferences.h"
 #import "FSItemChange.h"
 #import "DIXTableCellViews.h"
+#import "NTFilePasteboardSource.h"
 
 @interface FilesOutlineViewController(Private)
 
 - (void) onDocumentSelectionChanged;
 - (void) reloadPackages: (FSItem*) parent;
 - (void) reloadData;
+- (void) iconCacheDidUpdate: (NSNotification *) notification;
 - (void) applyItemChange: (FSItemChange *) change;
 - (BOOL) outlineParentForModelParent: (FSItem *) parent outParent: (id *) outParent;
 - (void) setOutlineViewFont;
@@ -61,6 +63,10 @@
 			   selector: @selector(windowWillClose:)
 				   name: NSWindowWillCloseNotification
 				 object: [_outlineView window]];
+    [center addObserver: self
+               selector: @selector(iconCacheDidUpdate:)
+                   name: FSItemIconCacheDidUpdateNotification
+                 object: nil];
 	
 	[_outlineView setAllowsMultipleSelection: YES];
     [_outlineView setAccessibilityLabel: NSLocalizedString(@"Files and folders outline", @"")];
@@ -169,18 +175,20 @@
           writeItems: (NSArray*) items
         toPasteboard: (NSPasteboard*) pboard
 {
-	//currently, we only support single selection
-	NSAssert( [items count] == 1, @"only first item will be written to the pasteboard" );
-	FSItem *item = [items objectAtIndex: 0];
-	
-	if ( ![item isSpecialItem] && [item exists] )
-	{
-		[item writeToPasteboard: pboard];
-		
-		return YES;
-	}
-	else
-		return NO;
+	NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    NSArray *types = nil;
+    for ( FSItem *item in items )
+    {
+        if ( [item isSpecialItem] || ![item exists] )
+            continue;
+        [urls addObject: [item fileURL]];
+        if ( types == nil )
+            types = [item supportedPasteboardTypes];
+    }
+    if ( [urls count] == 0 )
+        return NO;
+    [NTFilePasteboardSource files: urls toPasteboard: pboard types: types];
+    return YES;
 }
 
 #pragma mark --------NSOutlineView delegate-----------------
@@ -449,6 +457,16 @@
 	[_outlineView setRowHeight: fontSize + 4];
     DIXUpdateVisibleCellFonts( _outlineView, font );
     [_outlineView setNeedsDisplay: YES];
+}
+
+- (void) iconCacheDidUpdate: (NSNotification *) notification
+{
+    NSRange rowRange = [_outlineView rowsInRect: [_outlineView visibleRect]];
+    if ( rowRange.length == 0 )
+        return;
+    NSIndexSet *rows = [NSIndexSet indexSetWithIndexesInRange: rowRange];
+    NSIndexSet *columns = [NSIndexSet indexSetWithIndexesInRange: NSMakeRange(0, [[_outlineView tableColumns] count])];
+    [_outlineView reloadDataForRowIndexes: rows columnIndexes: columns];
 }
 
 - (void) reloadData

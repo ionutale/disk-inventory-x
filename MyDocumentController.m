@@ -30,6 +30,12 @@ BOOL g_EnableLogging;
 
 @implementation MyDocumentController
 
+- (void) dealloc
+{
+    [[NSUserDefaultsController sharedUserDefaultsController] removeObserver: self forKeyPath: [@"values." stringByAppendingString: EnableLogging]];
+    [super dealloc];
+}
+
 - (NSInteger) runModalOpenPanel: (NSOpenPanel*) openPanel forTypes: (NSArray*) extensions
 {
     //we want the user to choose a directory (including packages)
@@ -79,8 +85,10 @@ BOOL g_EnableLogging;
 - (void) openDocumentWithContentsOfFile: (NSString*) fileName
 {
 	NSURL *fileURL = [NSURL fileURLWithPath: fileName];
+    DIXClearCancelledOpenFlag();
 	[self openDocumentWithContentsOfURL: fileURL display: YES completionHandler:^(NSDocument *document, BOOL documentWasAlreadyOpen, NSError *error) {
-		if ( error != nil )
+        BOOL cancelled = DIXConsumeCancelledOpenFlag();
+		if ( error != nil && !cancelled )
 			[self presentError: error];
 	}];
 }
@@ -192,6 +200,20 @@ BOOL g_EnableLogging;
     for ( NSString *name in @[ NSWorkspaceDidMountNotification, NSWorkspaceDidUnmountNotification, NSWorkspaceDidRenameVolumeNotification ] )
         [wsCenter addObserver: self selector: @selector(volumesDidChange:) name: name object: nil];
     [[NSNotificationCenter defaultCenter] addObserver: self selector: @selector(recentLocationsChanged:) name: DIXRecentLocationsChangedNotification object: nil];
+    [[NSUserDefaultsController sharedUserDefaultsController] addObserver: self
+                                                              forKeyPath: [@"values." stringByAppendingString: EnableLogging]
+                                                                 options: 0
+                                                                 context: EnableLogging];
+}
+
+- (void) observeValueForKeyPath: (NSString *) keyPath ofObject: (id) object change: (NSDictionary *) change context: (void *) context
+{
+    if ( context == EnableLogging )
+    {
+        g_EnableLogging = [[NSUserDefaults standardUserDefaults] boolForKey: EnableLogging];
+        return;
+    }
+    [super observeValueForKeyPath: keyPath ofObject: object change: change context: context];
 }
 
 - (void) volumesDidChange: (NSNotification *) notification
@@ -229,9 +251,21 @@ BOOL g_EnableLogging;
     }
 }
 
+static void DIXHideMenuItemWithAction(NSMenu *menu, SEL action)
+{
+    for ( NSMenuItem *item in [menu itemArray] )
+    {
+        if ( [item action] == action )
+            [item setHidden: YES];
+        if ( [item hasSubmenu] )
+            DIXHideMenuItemWithAction( [item submenu], action );
+    }
+}
+
 - (void) installQuickActionMenuItemsInMainMenu: (NSMenu *) mainMenu
 {
     [self installZoomKeyEquivalentsInMenu: mainMenu];
+    DIXHideMenuItemWithAction( mainMenu, @selector(ignoreCreatorCode:) );
     NSMenu *editMenu = nil;
     NSMenu *fileMenu = nil;
     for ( NSMenuItem *item in [mainMenu itemArray] )
@@ -295,35 +329,7 @@ BOOL g_EnableLogging;
 
 - (IBAction) editScanExclusions: (id) sender
 {
-    NSAlert *alert = [[[NSAlert alloc] init] autorelease];
-    alert.messageText = NSLocalizedString(@"Scan Exclusions", @"");
-    alert.informativeText = NSLocalizedString(@"One pattern per line. Use absolute paths, tilde paths, names, or wildcards such as *.log.", @"");
-    [alert addButtonWithTitle: NSLocalizedString(@"Save", @"")];
-    [alert addButtonWithTitle: NSLocalizedString(@"Cancel", @"")];
-    [alert addButtonWithTitle: NSLocalizedString(@"Reset Defaults", @"")];
-    
-    NSScrollView *scrollView = [[NSScrollView alloc] initWithFrame: NSMakeRect(0, 0, 380, 150)];
-    [scrollView setHasVerticalScroller: YES];
-    NSTextView *textView = [[NSTextView alloc] initWithFrame: NSMakeRect(0, 0, 380, 150)];
-    [textView setFont: [NSFont systemFontOfSize: 12.0]];
-    [textView setString: [[ScanSettings excludedPatterns] componentsJoinedByString: @"\n"]];
-    [scrollView setDocumentView: textView];
-    [alert setAccessoryView: scrollView];
-    [scrollView release];
-    NSString *editedText = [[textView string] copy];
-    [textView release];
-    
-    NSModalResponse response = [alert runModal];
-    if ( response == NSAlertFirstButtonReturn )
-    {
-        NSArray *lines = [editedText componentsSeparatedByCharactersInSet: [NSCharacterSet newlineCharacterSet]];
-        [ScanSettings setExcludedPatterns: lines];
-    }
-    else if ( response == NSAlertThirdButtonReturn )
-    {
-        [ScanSettings setExcludedPatterns: [ScanSettings defaultExcludedPatterns]];
-    }
-    [editedText release];
+    [PrefsPanelController presentScanExclusionsEditor];
 }
 
 - (void) applicationDidFinishLaunching:(NSNotification *)notification
