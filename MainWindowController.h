@@ -24,14 +24,18 @@
     int32_t _trashCancelRequested;
     NSTitlebarAccessoryViewController *_scanIssuesAccessoryController;
     NSButton *_scanIssuesButton;
+    NSSplitViewController *_splitViewController;
+    NSSplitViewItem *_kindsSplitViewItem;
+    NSSplitViewItem *_selectionSplitViewItem;
 }
 
 + (FileSystemDoc*) documentForView: (NSView*) view;
 
 + (void) poofEffectInView: (NSView*)view inRect: (NSRect) rect; //rect in view coords
 
-- (NSDrawer*) kindStatisticsDrawer;
-- (NSDrawer*) selectionListDrawer;
+- (BOOL) isKindStatisticsPanelVisible;
+- (BOOL) isSelectionListPanelVisible;
+- (void) showSelectionListPanel;
 
 - (IBAction) openFile:(id)sender;
 - (IBAction) toggleFileKindsDrawer:(id)sender;

@@ -813,8 +813,7 @@
 				FC2C2CA3238C802600D04E20 /* macOS privacy protected folders.txt in Resources */,
 				FCCFB345097FA44A009EA2B6 /* RefreshAll.png in Resources */,
 				FCCFB346097FA44A009EA2B6 /* ShowPackageContentsClosed.png in Resources */,
-				FC2E58FF21D3BFDF00F6F03B /* Disk Inventory Icon.png in Resources */,
-				FCCFB347097FA44A009EA2B6 /* ShowPackageContentsOpen.png in Resources */,
+						FCCFB347097FA44A009EA2B6 /* ShowPackageContentsOpen.png in Resources */,
 				FCCFB348097FA44A009EA2B6 /* TreeMapPreferences.tiff in Resources */,
 				FCCFB349097FA44A009EA2B6 /* GeneralPreferences.tiff in Resources */,
 				FCCFB34A097FA44A009EA2B6 /* FinderCMPreferences.tiff in Resources */,
@@ -1169,6 +1168,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_OBJC_WEAK = YES;
+				CODE_SIGN_ENTITLEMENTS = "Disk Inventory X.entitlements";
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
@@ -1206,6 +1206,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_OBJC_WEAK = YES;
+				CODE_SIGN_ENTITLEMENTS = "Disk Inventory X.entitlements";
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;

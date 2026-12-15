@@ -52,6 +52,7 @@
 		
 		[[_infoPanel contentView] addSubview: _infoView];
 		 */
+        [_infoPanel orderOut: nil];
 	}
 	
 	return self;

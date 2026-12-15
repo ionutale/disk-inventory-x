@@ -29,8 +29,10 @@
 - (BOOL) changeAffectsZoomedItem: (FSItemChange *) change;
 - (void) setupLegendView;
 - (void) rebuildLegend;
+- (void) repositionLegend;
 - (void) legendButtonClicked: (NSButton *) sender;
 - (void) highlightKindChanged: (NSNotification *) notification;
+- (void) treeMapFrameChanged: (NSNotification *) notification;
 
 @end
 
@@ -91,6 +93,10 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
                            selector: @selector(highlightKindChanged:)
                                name: DIXTreeMapHighlightKindNotification
                              object: nil];
+    [notificationCenter addObserver: self
+                           selector: @selector(treeMapFrameChanged:)
+                               name: NSViewFrameDidChangeNotification
+                             object: _treeMapView];
     [self setupLegendView];
     [self rebuildLegend];
 	
@@ -108,6 +114,9 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
 {
 	[_otherSpaceItem release];
 	[_freeSpaceItem release];
+    [_highlightedKind release];
+    [_legendStackView release];
+    [_legendBackdrop release];
     
     [super dealloc];
 }
@@ -469,15 +478,19 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
 
 - (void) setupLegendView
 {
-    if ( _legendStackView != nil )
+    if ( _legendBackdrop != nil )
         return;
-    _legendStackView = [[NSStackView alloc] initWithFrame: NSMakeRect(8, 8, 180, 20)];
-    [_legendStackView setOrientation: NSUserInterfaceLayoutOrientationVertical];
-    [_legendStackView setAlignment: NSLayoutAttributeLeading];
-    [_legendStackView setSpacing: 1.0];
-    [_legendStackView setAutoresizingMask: NSViewMaxXMargin | NSViewMaxYMargin];
-    [_legendStackView setAccessibilityLabel: NSLocalizedString(@"File kind color legend", @"")];
-    [_treeMapView addSubview: _legendStackView];
+    _legendBackdrop = [[NSVisualEffectView alloc] initWithFrame: NSMakeRect(8, 8, 180, 20)];
+    [_legendBackdrop setMaterial: NSVisualEffectMaterialPopover];
+    [_legendBackdrop setBlendingMode: NSVisualEffectBlendingModeWithinWindow];
+    [_legendBackdrop setState: NSVisualEffectStateFollowsWindowActiveState];
+    [_legendBackdrop setWantsLayer: YES];
+    [[_legendBackdrop layer] setCornerRadius: 6.0];
+    [_legendBackdrop setAccessibilityLabel: NSLocalizedString(@"File kind color legend", @"")];
+
+    _legendStackView = [[NSView alloc] initWithFrame: NSInsetRect([_legendBackdrop bounds], 6.0, 4.0)];
+    [_legendBackdrop addSubview: _legendStackView];
+    [_treeMapView addSubview: _legendBackdrop];
 }
 
 - (void) rebuildLegend
@@ -485,14 +498,19 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
     if ( _legendStackView == nil )
         return;
     for ( NSView *view in [[_legendStackView subviews] copy] )
-        [_legendStackView removeArrangedSubview: view], [view removeFromSuperview];
-    
+        [view removeFromSuperview];
+
     FileSystemDoc *doc = [self document];
     if ( doc == nil )
         return;
-    NSArray *stats = [[[doc kindStatistics] allValues] sortedArrayUsingSelector: @selector(compareSizeDescendingly:)];
+    NSArray *stats = [[[[doc kindStatistics] allValues] sortedArrayUsingSelector: @selector(compareSizeDescendingly:)] retain];
     NSUInteger count = 0;
+    CGFloat maxWidth = 120.0;
     FileTypeColors *colors = [doc fileTypeColors];
+    NSFont *font = [NSFont systemFontOfSize: 10.0];
+    NSMutableParagraphStyle *paragraphStyle = [[[NSMutableParagraphStyle alloc] init] autorelease];
+    [paragraphStyle setLineBreakMode: NSLineBreakByTruncatingTail];
+    NSMutableArray *buttons = [NSMutableArray array];
     for ( FileKindStatistic *stat in stats )
     {
         if ( count >= 10 )
@@ -501,31 +519,65 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
         if ( [kind length] == 0 )
             continue;
         NSColor *color = [colors colorForKind: kind] ?: [NSColor systemBlueColor];
-        NSMutableAttributedString *title = [[[NSMutableAttributedString alloc] initWithString: @"\u25A0 "] autorelease];
+        NSDictionary *textAttributes = [NSDictionary dictionaryWithObjectsAndKeys:
+                                        font, NSFontAttributeName,
+                                        [NSColor labelColor], NSForegroundColorAttributeName,
+                                        paragraphStyle, NSParagraphStyleAttributeName,
+                                        nil];
+        NSMutableAttributedString *title = [[[NSMutableAttributedString alloc] initWithString: @"\u25A0 "
+                                                                                   attributes: textAttributes] autorelease];
         [title addAttribute: NSForegroundColorAttributeName value: color range: NSMakeRange(0, 1)];
         NSString *label = [NSString stringWithFormat: @" %@ (%lu)", kind, (unsigned long)[stat fileCount]];
-        NSAttributedString *rest = [[[NSAttributedString alloc] initWithString: label
-                                                                    attributes: [NSDictionary dictionaryWithObject: [NSColor labelColor]
-                                                                                                              forKey: NSForegroundColorAttributeName]] autorelease];
-        [title appendAttributedString: rest];
-        NSButton *button = [[NSButton alloc] initWithFrame: NSMakeRect(0, 0, 170, 18)];
+        [title appendAttributedString: [[[NSAttributedString alloc] initWithString: label
+                                                                         attributes: textAttributes] autorelease]];
+        maxWidth = MAX(maxWidth, ceil([title size].width) + 6.0);
+
+        NSButton *button = [[NSButton alloc] initWithFrame: NSMakeRect(0, 0, maxWidth, 18.0)];
         [button setBordered: NO];
         [button setAlignment: NSLeftTextAlignment];
         [button setAttributedTitle: title];
-        [button setFont: [NSFont systemFontOfSize: 10.0]];
         [button setTarget: self];
         [button setAction: @selector(legendButtonClicked:)];
         [button setRepresentedObject: kind];
         [button setState: (_highlightedKind != nil && [_highlightedKind isEqualToString: kind]) ? NSOnState : NSOffState];
         [button setAccessibilityLabel: [NSString stringWithFormat: NSLocalizedString(@"Highlight %@ blocks", @""), kind]];
-        [_legendStackView addArrangedSubview: button];
+        [_legendStackView addSubview: button];
+        [buttons addObject: button];
         [button release];
         count++;
     }
-    NSSize fitting = [_legendStackView fittingSize];
-    NSRect frame = NSMakeRect(8, 8, MAX(120, fitting.width), MAX(20, fitting.height));
-    [_legendStackView setFrame: frame];
-    [_legendStackView setHidden: count == 0];
+    [stats release];
+
+    CGFloat rowHeight = 18.0;
+    CGFloat spacing = 1.0;
+    CGFloat stackHeight = count > 0 ? count * rowHeight + (count - 1) * spacing : 0.0;
+    [_legendStackView setFrame: NSMakeRect(6.0, 4.0, maxWidth, stackHeight)];
+    NSUInteger index = 0;
+    for ( NSButton *button in buttons )
+    {
+        CGFloat y = stackHeight - (index + 1) * rowHeight - index * spacing;
+        [button setFrame: NSMakeRect(0.0, y, maxWidth, rowHeight)];
+        index++;
+    }
+    [_legendBackdrop setHidden: count == 0];
+    [self repositionLegend];
+}
+
+- (void) repositionLegend
+{
+    if ( _legendBackdrop == nil || [_legendBackdrop isHidden] )
+        return;
+    NSSize stackSize = [_legendStackView frame].size;
+    NSSize backdropSize = NSMakeSize(stackSize.width + 12.0, stackSize.height + 8.0);
+    NSRect bounds = [_treeMapView bounds];
+    NSRect frame = NSMakeRect(8.0, MAX(8.0, NSHeight(bounds) - backdropSize.height - 8.0),
+                              backdropSize.width, backdropSize.height);
+    [_legendBackdrop setFrame: frame];
+}
+
+- (void) treeMapFrameChanged: (NSNotification *) notification
+{
+    [self repositionLegend];
 }
 
 - (void) legendButtonClicked: (NSButton *) sender

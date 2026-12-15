@@ -7,6 +7,7 @@
 		<string>ShowInfo</string>
 		<string>ShowPreferences</string>
 		<string>ToggleKindsStatisticDrawer</string>
+		<string>ToggleSelectionList</string>
 		<string>ShowPackageContents</string>
 		<string>ZoomIn</string>
 		<string>ZoomOut</string>
@@ -21,10 +22,11 @@
 	</array>
 	<key>defaultItemIdentifiers</key>
 	<array>
+		<string>ToggleKindsStatisticDrawer</string>
 		<string>ZoomIn</string>
 		<string>ZoomOut</string>
 		<string>NSToolbarFlexibleSpaceItem</string>
-		<string>ToggleKindsStatisticDrawer</string>
+		<string>ToggleSelectionList</string>
 	</array>
 	<key>itemInfoByIdentifier</key>
 	<dict>
@@ -32,29 +34,29 @@
 		<dict>
 			<key>action</key>
 			<string>moveToTrash:</string>
-			<key>imageName</key>
-			<string>MoveToTrash</string>
+			<key>symbolName</key>
+			<string>trash</string>
 		</dict>
 		<key>RefreshAll</key>
 		<dict>
 			<key>action</key>
 			<string>refreshAll:</string>
-			<key>imageName</key>
-			<string>RefreshAll</string>
+			<key>symbolName</key>
+			<string>arrow.clockwise.circle</string>
 		</dict>
 		<key>RefreshSelection</key>
 		<dict>
 			<key>action</key>
 			<string>refresh:</string>
-			<key>imageName</key>
-			<string>RefreshSelection</string>
+			<key>symbolName</key>
+			<string>arrow.clockwise</string>
 		</dict>
 		<key>RevealInFinder</key>
 		<dict>
 			<key>action</key>
 			<string>showInFinder:</string>
-			<key>imageName</key>
-			<string>RevealInFinder</string>
+			<key>symbolName</key>
+			<string>folder</string>
 		</dict>
 		<key>ShowInfo</key>
 		<dict>
@@ -62,8 +64,8 @@
 			<string>Show Information</string>
 			<key>action</key>
 			<string>showInformationPanel:</string>
-			<key>imageName</key>
-			<string>Inspector</string>
+			<key>symbolName</key>
+			<string>info.circle</string>
 		</dict>
 		<key>ShowPackageContents</key>
 		<dict>
@@ -71,17 +73,17 @@
 			<string>Show Package Contents</string>
 			<key>action</key>
 			<string>showPackageContents:</string>
-			<key>imageName</key>
-			<string>ShowPackageContentsOpen</string>
-			<key>imageNameOffState</key>
-			<string>ShowPackageContentsClosed</string>
+			<key>symbolName</key>
+			<string>shippingbox</string>
+			<key>symbolNameOffState</key>
+			<string>shippingbox.fill</string>
 		</dict>
 		<key>ShowPreferences</key>
 		<dict>
 			<key>action</key>
 			<string>showPreferencesPanel:</string>
-			<key>imageName</key>
-			<string>Preferences</string>
+			<key>symbolName</key>
+			<string>gearshape</string>
 			<key>target</key>
 			<string>documentController</string>
 		</dict>
@@ -91,22 +93,31 @@
 			<string>Show File Kind Statistics</string>
 			<key>action</key>
 			<string>toggleFileKindsDrawer:</string>
-			<key>imageName</key>
-			<string>KindsStatisticDrawer</string>
+			<key>symbolName</key>
+			<string>sidebar.left</string>
+		</dict>
+		<key>ToggleSelectionList</key>
+		<dict>
+			<key>label</key>
+			<string>Show Selection List</string>
+			<key>action</key>
+			<string>toggleSelectionListDrawer:</string>
+			<key>symbolName</key>
+			<string>list.bullet.rectangle</string>
 		</dict>
 		<key>ZoomIn</key>
 		<dict>
 			<key>action</key>
 			<string>zoomIn:</string>
-			<key>imageName</key>
-			<string>ZoomIn</string>
+			<key>symbolName</key>
+			<string>plus.magnifyingglass</string>
 		</dict>
 		<key>ZoomOut</key>
 		<dict>
 			<key>action</key>
 			<string>zoomOut:</string>
-			<key>imageName</key>
-			<string>ZoomOut</string>
+			<key>symbolName</key>
+			<string>minus.magnifyingglass</string>
 		</dict>
 	</dict>
 </dict>

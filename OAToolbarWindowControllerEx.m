@@ -181,6 +181,21 @@ static NSMutableDictionary *g_toolbatStateImages = nil;
     return itemInfo;
 }
 
+- (NSImage*) toolbarImageForSymbolName: (NSString*) symbolName label: (NSString*) label
+{
+    if ( [symbolName length] == 0 )
+        return nil;
+    NSImage *image = nil;
+    if ( @available(macOS 11.0, *) )
+        image = [NSImage imageWithSystemSymbolName: symbolName accessibilityDescription: label];
+    if ( image != nil )
+    {
+        [image setTemplate: YES];
+        return image;
+    }
+    return [NSImage imageNamed: symbolName];
+}
+
 //returns an image for a toolbar item with a specific state
 - (NSImage*) toolbar: (NSToolbar*) theToolbar imageForToolbarItem: (NSToolbarItem*) item forState: (int) state
 {
@@ -222,15 +237,25 @@ static NSMutableDictionary *g_toolbatStateImages = nil;
 	{
 		NSDictionary *itemInfoDict = [self toolbarInfoForItem: [item itemIdentifier]];
 		
-		// get image name from info dictionary
-		NSString *imageName = [itemInfoDict objectForKey: imageKey];
-		if ( imageName == nil )
-			imageName = [itemInfoDict objectForKey: @"imageName"];
+		// prefer SF Symbols; fall back to legacy image names
+        NSString *symbolKey = imageKey;
+        if ( [[itemInfoDict objectForKey: symbolKey] length] == 0 && [symbolKey isEqualToString: @"imageNameOffState"] )
+            symbolKey = @"symbolName";
+        NSString *symbolName = [itemInfoDict objectForKey: symbolKey];
+        if ( [symbolName length] == 0 )
+            symbolName = [itemInfoDict objectForKey: @"symbolName"];
+        image = [self toolbarImageForSymbolName: symbolName label: [itemInfoDict objectForKey: @"label"]];
 		
-		NSAssert1( imageName != nil, @"no image name for item '%@'", [item itemIdentifier] );
-		
-		image = [NSImage imageNamed: imageName];
-		NSAssert1( image != nil, @"couldn't load image '%@'", imageName );
+        if ( image == nil )
+        {
+            NSString *imageName = [itemInfoDict objectForKey: imageKey];
+            if ( imageName == nil )
+                imageName = [itemInfoDict objectForKey: @"imageName"];
+            if ( imageName != nil )
+                image = [NSImage imageNamed: imageName];
+        }
+        if ( image == nil )
+            image = [NSImage imageNamed: NSImageNameActionTemplate];
 		
 		[itemImageCache setObject: image forKey: imageKey];
 	}
@@ -278,14 +303,16 @@ static NSMutableDictionary *g_toolbatStateImages = nil;
     if ( toolTip != nil )
         [toolbarItem setToolTip: toolTip];
     
-    // Set image
+    // Set image (SF Symbols preferred, legacy image names as fallback)
+    NSString *symbolName = [itemInfo objectForKey: @"symbolName"];
     NSString *imageName = [itemInfo objectForKey: @"imageName"];
-    if ( imageName != nil )
-    {
-        NSImage *image = [NSImage imageNamed: imageName];
-        if ( image != nil )
-            [toolbarItem setImage: image];
-    }
+    NSImage *image = [self toolbarImageForSymbolName: symbolName label: [itemInfo objectForKey: @"label"]];
+    if ( image == nil && imageName != nil )
+        image = [NSImage imageNamed: imageName];
+    if ( image != nil )
+        [toolbarItem setImage: image];
+    if ( @available(macOS 10.15, *) )
+        [toolbarItem setBordered: YES];
     
     // Set action
     NSString *actionString = [itemInfo objectForKey: @"action"];

@@ -365,7 +365,7 @@
     static NSColor *color = nil;
     
     if (!color)
-        color = [[[NSColor colorWithCalibratedRed:0.6 green:0.6 blue:0.9 alpha:0.1] colorWithAlphaComponent:0.1] retain];
+        color = [[NSColor labelColor] colorWithAlphaComponent:0.06];
     
     return color;
 }
@@ -375,7 +375,7 @@
     static NSColor *color = nil;
     
     if (!color)
-        color = [[NSColor colorWithCalibratedRed:0.6 green:0.6 blue:0.9 alpha:0.1] retain];
+        color = [[NSColor separatorColor] colorWithAlphaComponent:0.6];
     
     return color;
 }
@@ -467,7 +467,7 @@
         [attributes setObject:paragraphStyle forKey:NSParagraphStyleAttributeName];
         [attributes setObject:[NSFont boldSystemFontOfSize:10] forKey:NSFontAttributeName];
         
-        [attributes setObject:[NSColor controlTextColor] forKey:NSForegroundColorAttributeName];
+        [attributes setObject:[NSColor labelColor] forKey:NSForegroundColorAttributeName];
     }
     
     return attributes;
@@ -489,7 +489,7 @@
         [attributes setObject:paragraphStyle forKey:NSParagraphStyleAttributeName];
         [attributes setObject:[NSFont systemFontOfSize:10] forKey:NSFontAttributeName];
         
-        [attributes setObject:[NSColor controlTextColor] forKey:NSForegroundColorAttributeName];
+        [attributes setObject:[NSColor labelColor] forKey:NSForegroundColorAttributeName];
     }
     
     return attributes;

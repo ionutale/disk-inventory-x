@@ -93,6 +93,33 @@
 
 @end
 
+static NSString * const DIXKindsSidebarVisibleKey = @"KindsSidebarVisible";
+static NSString * const DIXSelectionListVisibleKey = @"SelectionListVisible";
+
+static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebarStyle, NSString *accessibilityLabel)
+{
+    NSView *container = [[[NSView alloc] initWithFrame: [content frame]] autorelease];
+    NSView *host = container;
+    if ( sidebarStyle )
+    {
+        NSVisualEffectView *effect = [[[NSVisualEffectView alloc] initWithFrame: [container bounds]] autorelease];
+        [effect setMaterial: NSVisualEffectMaterialSidebar];
+        [effect setBlendingMode: NSVisualEffectBlendingModeBehindWindow];
+        [effect setState: NSVisualEffectStateFollowsWindowActiveState];
+        [effect setAutoresizingMask: NSViewWidthSizable | NSViewHeightSizable];
+        [effect setAccessibilityLabel: accessibilityLabel];
+        [container addSubview: effect];
+        host = effect;
+    }
+    [content setFrame: [host bounds]];
+    [content setAutoresizingMask: NSViewWidthSizable | NSViewHeightSizable];
+    [content setTranslatesAutoresizingMaskIntoConstraints: YES];
+    [host addSubview: content];
+    NSViewController *controller = [[[NSViewController alloc] init] autorelease];
+    [controller setView: container];
+    return controller;
+}
+
 @implementation MainWindowController
 
 + (void)initialize
@@ -174,8 +201,101 @@
 	
 	[_splitter setAutosaveName: @"MainWindowSplitter"];
 	
-    [_kindsDrawer toggle: self];
-	//[_selectionListDrawer toggle: self];
+    [self installModernSplitLayout];
+}
+
+- (void) installModernSplitLayout
+{
+    NSWindow *window = [self window];
+    if ( window == nil || _splitViewController != nil )
+        return;
+
+    NSView *oldContent = [[window contentView] retain];
+
+    // Move the existing main content (outline/treemap split and labels)
+    // into a fresh container managed by the split view controller.
+    NSView *mainView = [[NSView alloc] initWithFrame: [oldContent bounds]];
+    [mainView setAutoresizingMask: NSViewWidthSizable | NSViewHeightSizable];
+    for ( NSView *subview in [[oldContent subviews] copy] )
+    {
+        [subview removeFromSuperview];
+        [subview setTranslatesAutoresizingMaskIntoConstraints: YES];
+        [mainView addSubview: subview];
+        [subview release];
+    }
+    NSViewController *mainController = [[NSViewController alloc] init];
+    [mainController setView: mainView];
+    [mainView release];
+
+    // Reuse the existing drawer content views inside a modern split layout.
+    NSView *kindsContentView = [[_kindsDrawer contentView] retain];
+    NSView *selectionContentView = [[_selectionListDrawer contentView] retain];
+    [_kindsDrawer setParentWindow: nil];
+    [_kindsDrawer setContentView: nil];
+    [_selectionListDrawer setParentWindow: nil];
+    [_selectionListDrawer setContentView: nil];
+
+    NSViewController *kindsController = DIXMakePaneViewController( kindsContentView, YES,
+        NSLocalizedString(@"File kind statistics sidebar", @"") );
+    NSViewController *selectionController = DIXMakePaneViewController( selectionContentView, NO,
+        NSLocalizedString(@"Selection list panel", @"") );
+    [kindsContentView release];
+    [selectionContentView release];
+
+    // Bottom panel: Selection List below the main files/treemap content.
+    NSSplitViewController *contentSplitController = [[NSSplitViewController alloc] init];
+    [[contentSplitController splitView] setVertical: NO];
+    [[contentSplitController splitView] setAutosaveName: @"MainWindowSelectionListSplit"];
+    NSSplitViewItem *mainItem = [NSSplitViewItem splitViewItemWithViewController: mainController];
+    [mainItem setMinimumThickness: 180.0];
+    [mainItem setHoldingPriority: NSLayoutPriorityDefaultLow];
+    NSSplitViewItem *selectionItem = [NSSplitViewItem splitViewItemWithViewController: selectionController];
+    [selectionItem setCanCollapse: YES];
+    [selectionItem setMinimumThickness: 110.0];
+    [selectionItem setMaximumThickness: 420.0];
+    [selectionItem setCollapseBehavior: NSSplitViewItemCollapseBehaviorPreferResizingSiblingsWithFixedSplitView];
+    [contentSplitController addSplitViewItem: mainItem];
+    [contentSplitController addSplitViewItem: selectionItem];
+    [mainController release];
+    [selectionController release];
+
+    // Left sidebar: File Kinds panel.
+    NSSplitViewController *rootSplitController = [[NSSplitViewController alloc] init];
+    [[rootSplitController splitView] setVertical: YES];
+    [[rootSplitController splitView] setAutosaveName: @"MainWindowSidebarSplit"];
+    NSSplitViewItem *kindsItem = [NSSplitViewItem sidebarWithViewController: kindsController];
+    [kindsItem setCanCollapse: YES];
+    [kindsItem setMinimumThickness: 220.0];
+    [kindsItem setMaximumThickness: 420.0];
+    [kindsItem setCollapseBehavior: NSSplitViewItemCollapseBehaviorPreferResizingSiblingsWithFixedSplitView];
+    NSSplitViewItem *contentItem = [NSSplitViewItem splitViewItemWithViewController: contentSplitController];
+    [contentItem setMinimumThickness: 360.0];
+    [contentItem setHoldingPriority: NSLayoutPriorityDefaultLow];
+    [rootSplitController addSplitViewItem: kindsItem];
+    [rootSplitController addSplitViewItem: contentItem];
+    [kindsController release];
+    [contentSplitController release];
+
+    _splitViewController = [rootSplitController retain];
+    _kindsSplitViewItem = [kindsItem retain];
+    _selectionSplitViewItem = [selectionItem retain];
+    [_kindsSplitViewItem addObserver: self forKeyPath: @"collapsed" options: 0 context: NULL];
+    [_selectionSplitViewItem addObserver: self forKeyPath: @"collapsed" options: 0 context: NULL];
+
+    [window setContentViewController: rootSplitController];
+    [rootSplitController release];
+
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    BOOL kindsVisible = [defaults objectForKey: DIXKindsSidebarVisibleKey] == nil
+        ? YES
+        : [defaults boolForKey: DIXKindsSidebarVisibleKey];
+    BOOL selectionVisible = [defaults boolForKey: DIXSelectionListVisibleKey];
+    if ( !kindsVisible )
+        [_kindsSplitViewItem setCollapsed: YES];
+    if ( !selectionVisible )
+        [_selectionSplitViewItem setCollapsed: YES];
+
+    [oldContent release];
 }
 
 - (void) windowDidLoad
@@ -218,6 +338,18 @@
 
 - (void) observeValueForKeyPath: (NSString *) keyPath ofObject: (id) object change: (NSDictionary *) change context: (void *) context
 {
+    if ( object == _kindsSplitViewItem && [keyPath isEqualToString: @"collapsed"] )
+    {
+        [[NSUserDefaults standardUserDefaults] setBool: ![_kindsSplitViewItem isCollapsed]
+                                                forKey: DIXKindsSidebarVisibleKey];
+        return;
+    }
+    if ( object == _selectionSplitViewItem && [keyPath isEqualToString: @"collapsed"] )
+    {
+        [[NSUserDefaults standardUserDefaults] setBool: ![_selectionSplitViewItem isCollapsed]
+                                                forKey: DIXSelectionListVisibleKey];
+        return;
+    }
     if ( object == [self document] && [keyPath isEqualToString: DocKeySelectedItem] )
     {
         FSItem *item = [(FileSystemDoc *)object selectedItem];
@@ -239,6 +371,13 @@
 - (void) dealloc
 {
     [[NSNotificationCenter defaultCenter] removeObserver: self];
+    if ( _kindsSplitViewItem != nil )
+        @try { [_kindsSplitViewItem removeObserver: self forKeyPath: @"collapsed"]; } @catch (NSException *e) {}
+    if ( _selectionSplitViewItem != nil )
+        @try { [_selectionSplitViewItem removeObserver: self forKeyPath: @"collapsed"]; } @catch (NSException *e) {}
+    [_kindsSplitViewItem release];
+    [_selectionSplitViewItem release];
+    [_splitViewController release];
     [_scanIssuesAccessoryController release];
     [_scanIssuesButton release];
     [_pendingTrashItems release];
@@ -350,26 +489,42 @@
     [alert beginSheetModalForWindow: [self window] completionHandler: nil];
 }
 
-- (NSDrawer*) kindStatisticsDrawer
+- (BOOL) isKindStatisticsPanelVisible
 {
-	return _kindsDrawer;
+    return _kindsSplitViewItem != nil && ![_kindsSplitViewItem isCollapsed];
 }
 
-- (NSDrawer*) selectionListDrawer
+- (BOOL) isSelectionListPanelVisible
 {
-	return _selectionListDrawer;
+    return _selectionSplitViewItem != nil && ![_selectionSplitViewItem isCollapsed];
+}
+
+- (void) showSelectionListPanel
+{
+    if ( _selectionSplitViewItem == nil || ![_selectionSplitViewItem isCollapsed] )
+        return;
+    [[_selectionSplitViewItem animator] setCollapsed: NO];
+    [[NSUserDefaults standardUserDefaults] setBool: YES forKey: DIXSelectionListVisibleKey];
 }
 
 #pragma mark -----------------menu and toolbar actions-----------------------
 
 - (IBAction)toggleFileKindsDrawer:(id)sender
 {
-    [_kindsDrawer toggle: self];
+    if ( _kindsSplitViewItem == nil )
+        return;
+    BOOL visible = ![_kindsSplitViewItem isCollapsed];
+    [[_kindsSplitViewItem animator] setCollapsed: visible];
+    [[NSUserDefaults standardUserDefaults] setBool: !visible forKey: DIXKindsSidebarVisibleKey];
 }
 
 - (IBAction) toggleSelectionListDrawer:(id)sender
 {
-	[_selectionListDrawer toggle: self];
+    if ( _selectionSplitViewItem == nil )
+        return;
+    BOOL visible = ![_selectionSplitViewItem isCollapsed];
+    [[_selectionSplitViewItem animator] setCollapsed: visible];
+    [[NSUserDefaults standardUserDefaults] setBool: !visible forKey: DIXSelectionListVisibleKey];
 }
 
 - (IBAction) openFile:(id)sender
@@ -660,8 +815,9 @@
 - (IBAction) changeSplitting:(id)sender
 {
 	[_splitter setVertical: ![_splitter isVertical]];
-	
-	[[[self window] contentView] setNeedsDisplay: TRUE];
+	[_splitter adjustSubviews];
+	[[[self window] contentView] setNeedsDisplay: YES];
+	[[[self window] contentView] setNeedsLayout: YES];
 }
 
 - (IBAction) showInformationPanel:(id)sender
@@ -810,12 +966,12 @@
     }
     else if ( menuAction == @selector(toggleFileKindsDrawer:) )
     {
-        SET_TITLE_AND_IMAGE( [_kindsDrawer state] == NSDrawerClosedState,
+        SET_TITLE_AND_IMAGE( ![self isKindStatisticsPanelVisible],
 							 @"Show File Kind Statistics", @"Hide File Kind Statistics" );
     }
     else if ( menuAction == @selector(toggleSelectionListDrawer:) )
     {
-        SET_TITLE( [_selectionListDrawer state] == NSDrawerClosedState,
+        SET_TITLE_AND_IMAGE( ![self isSelectionListPanelVisible],
 							 @"Show Selection List", @"Hide Selection List" );
     }
     else if ( menuAction == @selector(selectParentItem:) )

@@ -22,8 +22,6 @@
 - (void) setTableViewFont;
 - (void) onDocumentSelectionChanged;
 - (void) onSelectionListSelectionChanged;
-- (void) onDrawerOpened: (NSNotification*) notification;
-- (void) onDrawerClosed: (NSNotification*) notification;
 - (void) syncTableSelectionFromArrayController;
 
 @end
@@ -46,24 +44,10 @@
 	FileSystemDoc *doc = [self document];
 
 	NSNotificationCenter *notificationCenter = [NSNotificationCenter defaultCenter];
-	NSDrawer *drawer = [_windowController selectionListDrawer];
-	
-	[notificationCenter addObserver: self
-						   selector: @selector(onDrawerClosed:)
-							   name: NSDrawerDidCloseNotification
-							 object: drawer];
-	[notificationCenter addObserver: self
-						   selector: @selector(onDrawerOpened:)
-							   name: NSDrawerWillOpenNotification
-							 object: drawer];
-	
     [notificationCenter addObserver: self
 						   selector: @selector(windowWillClose:)
 							   name: NSWindowWillCloseNotification
 							 object: [_windowController window]];
-	
-	if ( [drawer state] == NSDrawerClosedState )
-		[_selectionListArrayController suspendArrangedObjectsUpdates];
 	
 	//set up KVO
 	[[NSUserDefaultsController sharedUserDefaultsController] addObserver: self
@@ -78,6 +62,7 @@
 	_sizeFormatter = [[FileSizeFormatter alloc] init];
 	[_tableView setDataSource: self];
 	[_tableView setDelegate: self];
+    [_tableView setAllowsColumnSelection: NO];
 	for ( NSTableColumn *column in [_tableView tableColumns] )
 	{
 		if ( [column infoForBinding: NSValueBinding] != nil )
@@ -257,8 +242,6 @@ writeRowsWithIndexes:(NSIndexSet *)rowIndexes
 	}
 }
 
-#pragma mark --------drawer notifications-----------------
-
 @end
 
 @implementation SelectionListTableController(Privat)
@@ -332,16 +315,6 @@ writeRowsWithIndexes:(NSIndexSet *)rowIndexes
 	if ( selectionListSelection != [doc selectedItem] )
 		[doc setSelectedItem: selectionListSelection];
 	[self syncTableSelectionFromArrayController];
-}
-
-- (void) onDrawerOpened: (NSNotification*) notification
-{
-	[_selectionListArrayController resumeArrangedObjectsUpdates];
-}
-
-- (void) onDrawerClosed: (NSNotification*) notification
-{
-	[_selectionListArrayController suspendArrangedObjectsUpdates];
 }
 
 - (void) syncTableSelectionFromArrayController

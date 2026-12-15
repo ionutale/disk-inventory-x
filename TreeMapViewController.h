@@ -16,7 +16,8 @@ extern NSString * const DIXTreeMapHighlightKindKey;
 	FSItem *_otherSpaceItem;
 	FSItem *_freeSpaceItem;
     NSString *_highlightedKind;
-    NSStackView *_legendStackView;
+    NSView *_legendStackView;
+    NSVisualEffectView *_legendBackdrop;
 }
 
 - (FileSystemDoc*) document;
