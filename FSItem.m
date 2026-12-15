@@ -442,9 +442,8 @@ enum
 	return _sizeValue;
 }
 
-- (void) recalculateSize: (BOOL) usePhysicalSize updateParent: (BOOL) updateParent
+- (void) recalculateOwnSize: (BOOL) usePhysicalSize
 {
-	unsigned long long oldSize = [self sizeValue];
 	UInt64 size = 0;
 	
 	switch ( [self type] )
@@ -452,15 +451,10 @@ enum
 		case FileFolderItem:
 			if ( [self isFolder] )
 			{
-				unsigned i = [_childs count];
+				unsigned i = (unsigned)[_childs count];
 				while ( i-- )
-				{
-					FSItem *child = [_childs objectAtIndex: i];
-					
-					[child recalculateSize: usePhysicalSize updateParent: NO];
-						 
-					size += [child sizeValue];
-				}
+					size += [[_childs objectAtIndex: i] sizeValue];
+				
 				[_childs sortUsingSelector: @selector(compareSizeDescendingly:)];
 			}
 			else
@@ -494,9 +488,42 @@ enum
 	}
 	
 	[self setSizeValue: size];
+}
+
+- (void) recalculateSize: (BOOL) usePhysicalSize updateParent: (BOOL) updateParent
+{
+	unsigned long long oldSize = [self sizeValue];
+	
+	if ( [self isSpecialItem] || ![self isFolder] )
+	{
+		[self recalculateOwnSize: usePhysicalSize];
+	}
+	else
+	{
+		// iterative post-order walk so very deep trees cannot overflow the stack
+		NSMutableArray *stack = [NSMutableArray arrayWithObject: self];
+		NSMutableArray *preOrder = [NSMutableArray array];
+		
+		while ( [stack count] > 0 )
+		{
+			FSItem *node = [stack lastObject];
+			[stack removeLastObject];
+			[preOrder addObject: node];
+			
+			if ( ![node isSpecialItem] && [node isFolder] )
+			{
+				for ( unsigned i = 0; i < [node->_childs count]; i++ )
+					[stack addObject: [node->_childs objectAtIndex: i]];
+			}
+		}
+		
+		// reverse pre-order visits every child before its parent
+		for ( FSItem *node in [preOrder reverseObjectEnumerator] )
+			[node recalculateOwnSize: usePhysicalSize];
+	}
 	
 	if ( updateParent && ![self isRoot])
-		[[self parent] childChanged: self oldSize: oldSize newSize: size];
+		[[self parent] childChanged: self oldSize: oldSize newSize: [self sizeValue]];
 }
 
 //get display string for kind ("Application", "Simple Text Document", ...)
@@ -1166,7 +1193,7 @@ enum
     
     [itemStack release];
     
-	[self recalculateSize:YES updateParent:NO];
+	[self recalculateSize:usePhysicalSize updateParent:NO];
 }
 
 //compare the size of 2 FSItems

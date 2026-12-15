@@ -23,19 +23,26 @@
 	if ( [self isSpecialItem] )
 		return 0;
 	
-	unsigned i;
 	unsigned deepChildCount = 0;
-	for ( i = 0; i < [self childCount]; i++ )
+	NSMutableArray *stack = [NSMutableArray arrayWithObject: self];
+	
+	while ( [stack count] > 0 )
 	{
-		FSItem *child = [self childAtIndex: i];
+		FSItem *item = [stack lastObject];
+		[stack removeLastObject];
 		
-		if ( [child isFolder] )
+		for ( unsigned i = 0; i < [item childCount]; i++ )
 		{
-			if ( lookInPackages || ![self isPackage] )
-				deepChildCount += [child deepFileCountIncludingPackages: lookInPackages];
+			FSItem *child = [item childAtIndex: i];
+			
+			if ( [child isFolder] )
+			{
+				if ( lookInPackages || ![item isPackage] )
+					[stack addObject: child];
+			}
+			else
+				deepChildCount++;
 		}
-		else
-			deepChildCount++;
 	}
 	
 	return deepChildCount;
@@ -48,17 +55,29 @@
 	if ( [path isEqualToString: myPath] )
 		return self;
 
-	if ( ![path hasPrefix: myPath] )
-		return nil; //path defines no child
+	NSString *relativePath = nil;
+	if ( [myPath isEqualToString: NSOpenStepRootDirectory()] )
+	{
+		if ( ![path hasPrefix: @"/"] )
+			return nil;
+		if ( [path isEqualToString: @"/"] )
+			return self;
+		relativePath = [path substringFromIndex: 1];
+	}
+	else
+	{
+		// compare path components, not raw string prefixes: /foo/bar must not match /foo/barbaz
+		if ( [path length] <= [myPath length] || ![path hasPrefix: myPath] )
+			return nil;
+		if ( [path characterAtIndex: [myPath length]] != '/' )
+			return nil;
+		relativePath = [path substringFromIndex: [myPath length] + 1];
+	}
 	
-	//get relative child path (relative to self)
-	unsigned childPathStartIndex = [myPath length];
-	if ( ![myPath isEqualToString: NSOpenStepRootDirectory()] ) // should just be @"/"
-		childPathStartIndex++;
+	if ( [relativePath length] == 0 )
+		return self;
 	
-	NSString *childPath = [path substringFromIndex: childPathStartIndex]; 
-	
-	return [self findItemByRelativePath: childPath allowAncestors: allowAncestors];
+	return [self findItemByRelativePath: relativePath allowAncestors: allowAncestors];
 }
 
 - (FSItem*) findItemByRelativePath: (NSString*) path allowAncestors: (BOOL) allowAncestors

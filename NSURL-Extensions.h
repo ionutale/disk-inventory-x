@@ -14,6 +14,9 @@
 
 #import <Foundation/Foundation.h>
 
+// returns primary unless it is nil, in which case fallback is returned
+FOUNDATION_EXPORT NSNumber * _Nullable DIXSelectNumberValue(NSNumber * _Nullable primary, NSNumber * _Nullable fallback);
+
 // Apple's documentation says: "For NSURL, all cached values (not temporary values) are automatically removed after each pass through the run loop."
 // This NSURL category adds the functionality to duplicate needed values as temporary resource values (which are not removed by the framework).
 

@@ -16,6 +16,11 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+NSNumber * _Nullable DIXSelectNumberValue(NSNumber * _Nullable primary, NSNumber * _Nullable fallback)
+{
+    return primary != nil ? primary : fallback;
+}
+
 NSMutableDictionary<NSURL*, NSURL*> * g_Firmlinks = nil;
 NSString *firmlinkListFile = @"/usr/share/firmlinks";
 
@@ -123,25 +128,17 @@ void LoadFirmlinks()
 - (NSNumber*) logicalSize
 {
     //NSURLTotalFileSizeKey: Total displayable size of the file in bytes (this may include space used by metadata), or nil if not available. (Read-only, value type NSNumber)
-    NSNumber *fileSizeBytes = [self getNumberValue: NSURLTotalFileSizeKey];
-    
-    // fallback to NSURLFileSizeKey
-    if ( fileSizeBytes == nil )
-        [self getNumberValue: NSURLFileSizeKey];
- 
-    return fileSizeBytes;
+    NSNumber *primary = [self getNumberValue: NSURLTotalFileSizeKey];
+    NSNumber *fallback = primary == nil ? [self getNumberValue: NSURLFileSizeKey] : nil;
+    return DIXSelectNumberValue(primary, fallback);
 }
 
 - (NSNumber*) physicalSize
 {
     //NSURLTotalFileAllocatedSizeKey: Total allocated size of the file in bytes (this may include space used by metadata), or nil if not available. This can be less than the value returned by NSURLTotalFileSizeKey if the resource is compressed. (Read-only, value type NSNumber)
-    NSNumber *fileSizeBytes = [self getNumberValue: NSURLTotalFileAllocatedSizeKey];
-    
-    // fallback to NSURLTotalFileSizeKey
-    if ( fileSizeBytes == nil )
-        [self getNumberValue: NSURLTotalFileSizeKey];
-    
-    return fileSizeBytes;
+    NSNumber *primary = [self getNumberValue: NSURLTotalFileAllocatedSizeKey];
+    NSNumber *fallback = primary == nil ? [self getNumberValue: NSURLTotalFileSizeKey] : nil;
+    return DIXSelectNumberValue(primary, fallback);
 }
 
 - (NSDate*) creationDate
@@ -303,25 +300,17 @@ void LoadFirmlinks()
 - (NSNumber*) cachedLogicalSize
 {
     //NSURLTotalFileSizeKey: Total displayable size of the file in bytes (this may include space used by metadata), or nil if not available. (Read-only, value type NSNumber)
-    NSNumber *fileSizeBytes = [self getCachedNumberValue: NSURLTotalFileSizeKey];
-    
-    // fallback to NSURLFileSizeKey
-    if ( fileSizeBytes == nil )
-        [self getCachedNumberValue: NSURLFileSizeKey];
-    
-    return fileSizeBytes;
+    NSNumber *primary = [self getCachedNumberValue: NSURLTotalFileSizeKey];
+    NSNumber *fallback = primary == nil ? [self getCachedNumberValue: NSURLFileSizeKey] : nil;
+    return DIXSelectNumberValue(primary, fallback);
 }
 
 - (NSNumber*) cachedPhysicalSize
 {
     //NSURLTotalFileAllocatedSizeKey: Total allocated size of the file in bytes (this may include space used by metadata), or nil if not available. This can be less than the value returned by NSURLTotalFileSizeKey if the resource is compressed. (Read-only, value type NSNumber)
-    NSNumber *fileSizeBytes = [self getCachedNumberValue: NSURLTotalFileAllocatedSizeKey];
-    
-    // fallback to NSURLTotalFileSizeKey
-    if ( fileSizeBytes == nil )
-        [self getCachedNumberValue: NSURLTotalFileSizeKey];
-    
-    return fileSizeBytes;
+    NSNumber *primary = [self getCachedNumberValue: NSURLTotalFileAllocatedSizeKey];
+    NSNumber *fallback = primary == nil ? [self getCachedNumberValue: NSURLTotalFileSizeKey] : nil;
+    return DIXSelectNumberValue(primary, fallback);
 }
 
 - (NSDate*) cachedCreationDate

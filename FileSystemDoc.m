@@ -1003,31 +1003,40 @@ NSString *OldItem = @"OldItem";
         
         item = [self zoomedItem];
     }
+    
+    if ( item == nil )
+        return;
 	
-    if ( ![self itemIsNode: item] )
+    // iterative walk so very deep trees cannot overflow the stack
+    NSMutableArray *stack = [NSMutableArray arrayWithObject: item];
+    while ( [stack count] > 0 )
     {
-        //item is a file (or regarded as such if item is a package and "show package contents" is turned off),
-        //so add it's informations to the appropriate statistic object
-        if ( [item kindName] != nil )
+        FSItem *current = [stack lastObject];
+        [stack removeLastObject];
+        
+        if ( ![self itemIsNode: current] )
         {
-            FileKindStatistic* kindStatistic = [self kindStatisticForItem: item];
-            if ( kindStatistic == nil )
+            //item is a file (or regarded as such if item is a package and "show package contents" is turned off),
+            //so add it's informations to the appropriate statistic object
+            if ( [current kindName] != nil )
             {
-                //we don't have a statistic object for the item's kind yet, so create one
-                kindStatistic = [[FileKindStatistic alloc] initWithItem: item];
-                [_fileKindStatistics setObject: kindStatistic forKey: [item kindName]];
-                [kindStatistic release];
+                FileKindStatistic* kindStatistic = [self kindStatisticForItem: current];
+                if ( kindStatistic == nil )
+                {
+                    //we don't have a statistic object for the item's kind yet, so create one
+                    kindStatistic = [[FileKindStatistic alloc] initWithItem: current];
+                    [_fileKindStatistics setObject: kindStatistic forKey: [current kindName]];
+                    [kindStatistic release];
+                }
+                else
+                    [kindStatistic addItem: current];
             }
-            else
-                [kindStatistic addItem: item];
         }
-	}
-	else if ( includingChilds )
-	{
-		//if the item is a folder, recurse through it's childs
-        unsigned i = [item childCount];
-        while ( i-- )
-            [self addItemToFileKindStatistic: [item childAtIndex: i] includingChilds: YES];
+        else if ( includingChilds )
+        {
+            for ( unsigned i = 0; i < [current childCount]; i++ )
+                [stack addObject: [current childAtIndex: i]];
+        }
     }
 }
 
@@ -1035,20 +1044,25 @@ NSString *OldItem = @"OldItem";
 {
 	NSParameterAssert( item != nil );
 	
-    if ( ![self itemIsNode: item] )
+    NSMutableArray *stack = [NSMutableArray arrayWithObject: item];
+    while ( [stack count] > 0 )
     {
-        //item is a file (or regarded as such if item is a package and "show package contents" is turned off),
-		//so remove it's information from the appropriate statistic object
-        FileKindStatistic* kindStatistic = [self kindStatisticForItem: item];
-        if ( kindStatistic != nil )
-            [kindStatistic removeItem: item];
-	}
-	else if ( includingChilds )
-	{
-		//if the item is a folder, recurse through it's childs
-        unsigned i = [item childCount];
-        while ( i-- )
-            [self removeItemFromFileKindStatistic: [item childAtIndex: i] includingChilds: YES];		
+        FSItem *current = [stack lastObject];
+        [stack removeLastObject];
+        
+        if ( ![self itemIsNode: current] )
+        {
+            //item is a file (or regarded as such if item is a package and "show package contents" is turned off),
+            //so remove it's information from the appropriate statistic object
+            FileKindStatistic* kindStatistic = [self kindStatisticForItem: current];
+            if ( kindStatistic != nil )
+                [kindStatistic removeItem: current];
+        }
+        else if ( includingChilds )
+        {
+            for ( unsigned i = 0; i < [current childCount]; i++ )
+                [stack addObject: [current childAtIndex: i]];
+        }
     }
 }
 
