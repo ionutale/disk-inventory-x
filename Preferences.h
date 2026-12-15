@@ -25,6 +25,9 @@ extern NSString *DontShowDonationMessage;
 extern NSString *DontShowPrivacyWarningMessage;
 extern NSString *ShareKindColors;
 
+// Registers the built-in default preference values (formerly read from Info.plist OFRegistrations).
+void DIXRegisterDefaultPreferences(void);
+
 @interface NSUserDefaults(VersionDepedantValues)
 
 - (bool) boolForVersionDependantKey: (NSString*) key;

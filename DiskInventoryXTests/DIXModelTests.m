@@ -854,4 +854,16 @@ extern BOOL g_testCancelLoadingPanel;
     [AppsForItem resetCacheForTesting];
 }
 
+- (void) testDefaultPreferencesRegistration
+{
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    for ( NSString *key in @[ ShowPhysicalFileSize, ShowPackageContents, ShareKindColors ] )
+        [defaults removeObjectForKey: key];
+    DIXRegisterDefaultPreferences();
+    XCTAssertTrue([defaults boolForKey: ShowPhysicalFileSize]);
+    XCTAssertTrue([defaults boolForKey: AnimatedZooming]);
+    XCTAssertFalse([defaults boolForKey: ShowPackageContents]);
+    XCTAssertTrue([defaults boolForKey: ShareKindColors]);
+}
+
 @end

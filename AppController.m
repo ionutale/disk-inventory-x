@@ -20,5 +20,9 @@
 
 @implementation AppController
 
++ (void) initialize
+{
+    DIXRegisterDefaultPreferences();
+}
 
 @end

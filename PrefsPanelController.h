@@ -22,5 +22,8 @@
 + (NSArray *) allClientRecords;
 
 - (void) showPreferencesPanel;
+- (void) showPreferencesPanel: (id) sender;
+- (IBAction) editScanExclusions: (id) sender;
+- (IBAction) restoreDefaultPreferences: (id) sender;
 
 @end

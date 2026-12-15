@@ -25,6 +25,27 @@ NSString *DontShowDonationMessage        = @"DontShowDonationMessage";
 NSString *DontShowPrivacyWarningMessage        = @"DontShowPrivacyWarningMessage";
 NSString *ShareKindColors				= @"ShareKindColors";
 
+void DIXRegisterDefaultPreferences(void)
+{
+    NSDictionary *defaults = [NSDictionary dictionaryWithObjectsAndKeys:
+        [NSNumber numberWithBool: YES], AnimatedZooming,
+        [NSNumber numberWithBool: NO], DontShowDonationMessage,
+        [NSNumber numberWithBool: NO], DontShowPrivacyWarningMessage,
+        [NSNumber numberWithBool: NO], EnableLogging,
+        [NSNumber numberWithBool: NO], IgnoreCreatorCode,
+        [NSNumber numberWithBool: YES], ShareKindColors,
+        [NSNumber numberWithBool: NO], ShowFreeSpace,
+        [NSNumber numberWithBool: NO], ShowOtherSpace,
+        [NSNumber numberWithBool: NO], ShowPackageContents,
+        [NSNumber numberWithBool: YES], ShowPhysicalFileSize,
+        [NSNumber numberWithBool: NO], SplitWindowHorizontally,
+        [NSNumber numberWithBool: NO], UseSmallFontInFilesView,
+        [NSNumber numberWithBool: NO], UseSmallFontInKindStatistic,
+        [NSNumber numberWithBool: NO], UseSmallFontInSelectionList,
+        nil];
+    [[NSUserDefaults standardUserDefaults] registerDefaults: defaults];
+}
+
 
 #pragma mark ----------------- NSUserDefaults(VersionDepedantValues) -------------------
 

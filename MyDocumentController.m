@@ -152,7 +152,7 @@ BOOL g_EnableLogging;
 
 - (IBAction) showPreferencesPanel: (id) sender
 {
-	[[PrefsPanelController sharedPreferenceController] showPreferencesPanel: self];
+	[[PrefsPanelController sharedPreferenceController] showPreferencesPanel];
 	//[[OAPreferenceController sharedPreferenceController] showPreferencesPanel: self];
 }
 
@@ -178,6 +178,7 @@ BOOL g_EnableLogging;
     //@@test
     //[[OAController sharedController] applicationWillFinishLaunching:notification];
 	
+	DIXRegisterDefaultPreferences();
 	g_EnableLogging = [[NSUserDefaults standardUserDefaults] boolForKey: EnableLogging];
     
 	//show the drives panel before "applicationDidFinishLaunching" so the panel is visible before the first document is loaded
