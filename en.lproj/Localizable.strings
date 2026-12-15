@@ -176,8 +176,8 @@
 "You can restore the items from the Trash." = "You can restore the items from the Trash.";
 "\"%@\" cannot be scanned." = "\"%@\" cannot be scanned.";
 "\n... and %lu more" = "\n... and %lu more";
-"\u26A0 %lu unreadable" = "\u26A0 %lu unreadable";
-"\u26A0 %lu unreadable, %lu skipped" = "\u26A0 %lu unreadable, %lu skipped";
+"⚠ %lu unreadable" = "⚠ %lu unreadable";
+"⚠ %lu unreadable, %lu skipped" = "⚠ %lu unreadable, %lu skipped";
 
 "Maybe you do not have sufficient access privileges." = "Maybe you do not have sufficient access privileges.";
 

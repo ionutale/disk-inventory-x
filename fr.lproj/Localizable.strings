@@ -178,8 +178,8 @@
 "You can restore the items from the Trash." = "Vous pouvez restaurer les éléments depuis la corbeille.";
 "\"%@\" cannot be scanned." = "\"%@\" ne peut pas être analysé.";
 "\n... and %lu more" = "\n... et %lu de plus";
-"\u26A0 %lu unreadable" = "\u26A0 %lu illisible(s)";
-"\u26A0 %lu unreadable, %lu skipped" = "\u26A0 %lu illisible(s), %lu ignoré(s)";
+"⚠ %lu unreadable" = "⚠ %lu illisible(s)";
+"⚠ %lu unreadable, %lu skipped" = "⚠ %lu illisible(s), %lu ignoré(s)";
 
 /* accessibility strings */
 "Activate to highlight blocks of this kind." = "Activez pour mettre en évidence les blocs de ce type.";
