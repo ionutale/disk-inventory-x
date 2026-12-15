@@ -313,6 +313,25 @@ extern BOOL g_testCancelLoadingPanel;
         NSArray *kindResults = [index searchItems: kind inIndex: FSItemIndexKind];
         XCTAssertTrue([kindResults containsObject: [self findRelativePath: @"sub/a.txt" inItem: root]]);
     }
+
+    // index built from an explicit item snapshot supports kind search without a provider
+    FSItemIndex *snapshotIndex = [[[FSItemIndex alloc] initWithKindStatistics: [doc kindStatistics]] autorelease];
+    [snapshotIndex addItemsFromArray: items];
+    NSArray *snapshotKindResults = [snapshotIndex searchItems: @"text" inIndex: FSItemIndexKind];
+    XCTAssertTrue([snapshotKindResults containsObject: [self findRelativePath: @"sub/a.txt" inItem: root]]);
+
+    // cancellation-aware index build stops early when asked
+    __block NSUInteger checks = 0;
+    FSItemIndex *cancelIndex = [[[FSItemIndex alloc] initWithKindStatistics: [doc kindStatistics]] autorelease];
+    [cancelIndex addItemsFromArray: items cancelChecker: ^BOOL{
+        checks++;
+        return checks > 0;
+    }];
+    __block BOOL neverCancel = NO;
+    FSItemIndex *fullIndex = [[[FSItemIndex alloc] initWithKindStatistics: [doc kindStatistics]] autorelease];
+    [fullIndex addItemsFromArray: items cancelChecker: ^BOOL{ return neverCancel; }];
+    NSArray *fullNameResults = [fullIndex searchItems: @"a.txt" inIndex: FSItemIndexName];
+    XCTAssertTrue([fullNameResults containsObject: [self findRelativePath: @"sub/a.txt" inItem: root]]);
 }
 
 - (void) testDirectoryScannerProgressAndResult

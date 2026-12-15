@@ -62,6 +62,7 @@
 	
 	_displayNameIndex = [[NSMutableDictionary alloc] init];
 	_displayFolderIndex = [[NSMutableDictionary alloc] init];
+	_kindItemsByName = [[NSMutableDictionary alloc] init];
 	_kindStatistics = [kindStatistics retain];
     _itemProvider = itemProvider;
 	
@@ -88,6 +89,7 @@
 	[_kindStatistics release];
 	[_displayNameIndex release];
 	[_displayFolderIndex release];
+    [_kindItemsByName release];
 	
 /*	CFRelease( _searchGroupAll );	
 	CFRelease( _displayNameIndex );
@@ -101,6 +103,18 @@
 {
 	[_displayNameIndex addObject: item forTerm: [[item displayName] lowercaseString]];
 	[_displayFolderIndex addObject: item forTerm: [[item displayPath] lowercaseString]];
+    NSString *kind = [item kindName];
+    if ( [kind length] > 0 )
+    {
+        NSMutableArray *kindItems = [_kindItemsByName objectForKey: kind];
+        if ( kindItems == nil )
+        {
+            kindItems = [[NSMutableArray alloc] init];
+            [_kindItemsByName setObject: kindItems forKey: kind];
+            [kindItems release];
+        }
+        [kindItems addObject: item];
+    }
 	
 /*	NSString *key = [[NSString alloc] initWithFormat: @"%u", [item hash]];
 	
@@ -137,7 +151,12 @@
 
 - (void) addItemsFromArray: (NSArray*) items
 {
-	unsigned int i = [items count];
+    [self addItemsFromArray: items cancelChecker: nil];
+}
+
+- (void) addItemsFromArray: (NSArray*) items cancelChecker: (BOOL (^)(void)) shouldCancel
+{
+	unsigned int i = (unsigned int)[items count];
 	
 	NSAutoreleasePool *localPool = (i > 200) ? [[NSAutoreleasePool alloc] init] : nil;
 	
@@ -145,6 +164,8 @@
 	
 	while ( i-- )
 	{
+        if ( shouldCancel != nil && (poolLoopCount % 32) == 0 && shouldCancel() )
+            break;
 		[self addItem: [items objectAtIndex: i]];
 		
 		poolLoopCount++;
@@ -192,20 +213,31 @@
 	//search kinds
 	if ( ( indexesToSearch & FSItemIndexKind ) != 0 )
 	{
-		indexEnum = [_kindStatistics objectEnumerator];
-		FileKindStatistic *stat;	
-		while ( (stat = [indexEnum nextObject]) != nil )
-		{
-			if ( [[stat kindName] rangeOfString: searchString options: NSCaseInsensitiveSearch].location != NSNotFound )
+        if ( _kindItemsByName != nil && [_kindItemsByName count] > 0 )
+        {
+            for ( NSString *kind in _kindItemsByName )
             {
-                if ( [_itemProvider respondsToSelector: @selector(itemsForKind:)] )
+                if ( [kind rangeOfString: searchString options: NSCaseInsensitiveSearch].location != NSNotFound )
+                    [items addObjectsFromArray: [_kindItemsByName objectForKey: kind]];
+            }
+        }
+        else
+        {
+            indexEnum = [_kindStatistics objectEnumerator];
+            FileKindStatistic *stat;	
+            while ( (stat = [indexEnum nextObject]) != nil )
+            {
+                if ( [[stat kindName] rangeOfString: searchString options: NSCaseInsensitiveSearch].location != NSNotFound )
                 {
-                    NSSet *kindItems = [_itemProvider itemsForKind: [stat kindName]];
-                    if ( kindItems != nil )
-                        [items unionSet: kindItems];
+                    if ( [_itemProvider respondsToSelector: @selector(itemsForKind:)] )
+                    {
+                        NSSet *kindItems = [_itemProvider itemsForKind: [stat kindName]];
+                        if ( kindItems != nil )
+                            [items unionSet: kindItems];
+                    }
                 }
             }
-		}
+        }
 	}
 
 	return [items allObjects];

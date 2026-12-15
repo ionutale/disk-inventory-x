@@ -32,6 +32,17 @@
     NSString *_serachString;
 	NSMutableDictionary *_indexes;
 	FSItemIndexType _indexToSearch;
+    NSOperationQueue *_searchQueue;
+    NSTimer *_searchTimer;
+    int64_t _searchToken;
+    NSArray *_searchResults;
+    BOOL _searchActive;
+    BOOL _searchPending;
+    NSArray *_lastSearchSourceItems;
+    id _lastCollectionModel;
+    NSUInteger _searchSourceVersion;
+    FSItemIndex *_backgroundIndex;
+    NSUInteger _backgroundIndexVersion;
 }
 
 - (FileSystemDoc*) document;

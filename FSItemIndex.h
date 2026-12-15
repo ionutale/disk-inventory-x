@@ -32,6 +32,7 @@ typedef enum
 	NSMutableDictionary *_displayNameIndex;
 	NSMutableDictionary *_displayFolderIndex;
 	NSDictionary *_kindStatistics;
+    NSMutableDictionary *_kindItemsByName;
     id _itemProvider;
 	
 /*	NSMutableDictionary *_indexedItems;
@@ -47,6 +48,7 @@ typedef enum
 
 - (void) addItem: (FSItem*) item;
 - (void) addItemsFromArray: (NSArray*) items;
+- (void) addItemsFromArray: (NSArray*) items cancelChecker: (BOOL (^)(void)) shouldCancel;
 
 - (NSArray*) searchItems: (NSString*) searchString inIndex: (FSItemIndexType) indexesToSearch;
 
