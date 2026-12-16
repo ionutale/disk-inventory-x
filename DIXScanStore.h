@@ -2,8 +2,9 @@
 //  DIXScanStore.h
 //  Disk Inventory X
 //
-//  Schema constants, node identifiers, view options, and temporary scan
-//  database lifecycle helpers for the SQLite-backed async model.
+//  Schema constants, node identifiers, view/search options, temporary scan
+//  database lifecycle helpers, and the asynchronous query store for the
+//  SQLite-backed model.
 //
 
 #import <Foundation/Foundation.h>
@@ -41,6 +42,77 @@ static inline DIXViewOptions DIXViewOptionsMake(BOOL usePhysicalSize, BOOL showP
     return options;
 }
 
+typedef NS_OPTIONS(NSUInteger, DIXSearchScope)
+{
+    DIXSearchScopeName = 1 << 0, // 1
+    DIXSearchScopeKind = 1 << 1, // 2
+    DIXSearchScopePath = 1 << 2, // 4
+    DIXSearchScopeAll = 0xffff
+};
+
+typedef struct
+{
+    DIXViewOptions viewOptions;
+    BOOL showFreeSpace;
+    BOOL showOtherSpace;
+} DIXTreeMapOptions;
+
+static inline DIXTreeMapOptions DIXTreeMapOptionsMake(DIXViewOptions viewOptions, BOOL showFreeSpace, BOOL showOtherSpace)
+{
+    DIXTreeMapOptions options;
+    options.viewOptions = viewOptions;
+    options.showFreeSpace = showFreeSpace;
+    options.showOtherSpace = showOtherSpace;
+    return options;
+}
+
+extern NSString * const DIXScanStoreErrorDomain;
+
+typedef NS_ENUM(NSInteger, DIXScanStoreErrorCode)
+{
+    DIXScanStoreErrorDatabaseUnavailable = 1,
+    DIXScanStoreErrorSQL = 2,
+    DIXScanStoreErrorCancelled = 3,
+    DIXScanStoreErrorClosed = 4,
+    DIXScanStoreErrorNotFound = 5
+};
+
+@class DIXNodeSnapshot;
+@class FileKindStatistic;
+@class DIXTreeMapSnapshot;
+
+// Atomic cancelable query token. Store operations check it before starting,
+// from their SQLite progress handler, and before delivering results. A
+// cancelled operation completes with an empty result and a
+// DIXScanStoreErrorCancelled error rather than partial/stale rows.
+@interface DIXQueryToken : NSObject
+{
+    int32_t _cancelled;
+    NSUInteger _generation;
+}
+- (void)cancel;
+@property (nonatomic, readonly) BOOL isCancelled;
+@property (nonatomic, assign) NSUInteger generation;
+@end
+
+// Immutable page of node snapshots returned by paged store queries.
+@interface DIXNodePage : NSObject
+{
+    NSArray *_rows;
+    NSUInteger _offset;
+    BOOL _hasMore;
+}
+@property (nonatomic, readonly, copy) NSArray<DIXNodeSnapshot *> *rows;
+@property (nonatomic, readonly) NSUInteger offset;
+@property (nonatomic, readonly) BOOL hasMore;
+- (instancetype)initWithRows: (NSArray<DIXNodeSnapshot *> *) rows
+                      offset: (NSUInteger) offset
+                     hasMore: (BOOL) hasMore;
++ (instancetype)pageWithRows: (NSArray<DIXNodeSnapshot *> *) rows
+                      offset: (NSUInteger) offset
+                     hasMore: (BOOL) hasMore;
+@end
+
 extern const NSInteger DIXScanSchemaVersion;
 extern NSString * const DIXScanSchemaV1SQL;
 
@@ -61,3 +133,61 @@ NSUInteger DIXCleanupStaleTempScanDirectories(NSTimeInterval maximumAge);
 
 // Convenience constant building the application temp scan root path.
 NSString *DIXTempScanRootPath(void);
+
+// All operations run on a private serial queue; the SQLite connection is
+// opened lazily on the first operation. Completions are always delivered on
+// the main queue. Methods tolerate nil/cancelled tokens and closed stores by
+// completing with an empty result and/or NSError (domain DIXScanStoreErrorDomain).
+@interface DIXScanStore : NSObject
+
+// Returns an autoreleased query token.
+- (DIXQueryToken *)newQueryToken;
+- (instancetype)initWithDatabaseURL: (NSURL *) url;
+
+- (void)fetchNodeWithID: (DIXNodeID) nodeID
+                options: (DIXViewOptions) options
+                  token: (DIXQueryToken *) token
+             completion: (void (^)(DIXNodeSnapshot *snapshot, NSError *error)) completion;
+
+- (void)fetchChildrenOfNodeID: (DIXNodeID) parentID
+                 zoomedNodeID: (DIXNodeID) zoomedID
+                       offset: (NSUInteger) offset
+                        limit: (NSUInteger) limit
+                      options: (DIXViewOptions) options
+                        token: (DIXQueryToken *) token
+                   completion: (void (^)(DIXNodePage *page, NSError *error)) completion;
+
+- (void)fetchPathNodeIDForPath: (NSString *) path
+                nearestAncestor: (BOOL) nearestAncestor
+                          token: (DIXQueryToken *) token
+                     completion: (void (^)(DIXNodeSnapshot *snapshot, NSError *error)) completion;
+
+- (void)fetchKindStatisticsForZoomedNodeID: (DIXNodeID) zoomedID
+                                   options: (DIXViewOptions) options
+                                     token: (DIXQueryToken *) token
+                                completion: (void (^)(NSArray<FileKindStatistic *> *stats, NSError *error)) completion;
+
+- (void)fetchSelectionPageForKindName: (NSString *) kindName
+                         zoomedNodeID: (DIXNodeID) zoomedID
+                           searchText: (NSString *) searchText
+                               scopes: (DIXSearchScope) scopes
+                      sortDescriptors: (NSArray *) sortDescriptors
+                               offset: (NSUInteger) offset
+                                limit: (NSUInteger) limit
+                              options: (DIXViewOptions) options
+                                token: (DIXQueryToken *) token
+                           completion: (void (^)(DIXNodePage *page, NSError *error)) completion;
+
+- (void)buildTreeMapSnapshotForRootID: (DIXNodeID) rootID
+                            boundsSize: (NSSize) size
+                               options: (DIXTreeMapOptions) options
+                                 token: (DIXQueryToken *) token
+                            completion: (void (^)(DIXTreeMapSnapshot *snapshot, NSError *error)) completion;
+
+// Drains the serial queue and closes the connection. Close-and-delete only
+// removes the dedicated scan temp directory created under the app temp scan
+// root; paths outside that root are never removed.
+- (void)closeWithCompletion: (void (^)(void)) completion;
+- (void)closeAndDeleteDatabaseWithCompletion: (void (^)(void)) completion;
+
+@end

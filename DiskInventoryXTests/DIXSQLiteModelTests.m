@@ -20,6 +20,8 @@
 #import "DIXNodeSnapshot.h"
 #import "DIXScanStore.h"
 #import "DIXSQLiteScanner.h"
+#import "DIXTreeMapSnapshot.h"
+#import "FileKindStatistic.h"
 #import "ScanSettings.h"
 #import "NSURL-Extensions.h"
 
@@ -234,10 +236,57 @@ static DIXNodeSnapshot *DIXTestFileSnapshot(DIXNodeID nodeID,
                                            rootPath: rootPath] autorelease];
 }
 
+static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
+{
+    char *errorMessage = NULL;
+    int rc = sqlite3_exec(db, [sql UTF8String], NULL, NULL, &errorMessage);
+    if ( rc != SQLITE_OK )
+        NSLog(@"DIXTestExecSQL failed: %s (%@)", errorMessage != NULL ? errorMessage : "", sql);
+    if ( errorMessage != NULL )
+        sqlite3_free(errorMessage);
+    return rc == SQLITE_OK;
+}
+
+@interface DIXTestCancelAfterToken : DIXQueryToken
+{
+    int32_t _checks;
+    int32_t _cancelAfterChecks;
+}
+- (instancetype)initWithCancelAfterChecks:(int32_t)checks;
+- (int32_t)checkCount;
+@end
+
+@implementation DIXTestCancelAfterToken
+
+- (instancetype)initWithCancelAfterChecks:(int32_t)checks
+{
+    self = [super init];
+    if ( self != nil )
+        _cancelAfterChecks = checks;
+    return self;
+}
+
+- (BOOL)isCancelled
+{
+    int32_t value = __atomic_add_fetch(&_checks, 1, __ATOMIC_RELAXED);
+    if ( value >= _cancelAfterChecks )
+        [self cancel];
+    return [super isCancelled];
+}
+
+- (int32_t)checkCount
+{
+    return __atomic_load_n(&_checks, __ATOMIC_RELAXED);
+}
+
+@end
+
 @interface DIXSQLiteModelTests : XCTestCase
 {
     NSString *_fixtureRoot;
     NSMutableArray<NSURL *> *_tempScanDirs;
+    NSError *_lastAsyncError;
+    BOOL _lastAsyncOnMain;
 }
 @end
 
@@ -282,6 +331,8 @@ static DIXNodeSnapshot *DIXTestFileSnapshot(DIXNodeID nodeID,
         DIXRemoveTempScanDirectory(dir);
     [_tempScanDirs release];
     _tempScanDirs = nil;
+    [_lastAsyncError release];
+    _lastAsyncError = nil;
     if ( _fixtureRoot != nil )
         [fm removeItemAtPath: _fixtureRoot error: NULL];
     [_fixtureRoot release];
@@ -309,6 +360,295 @@ static DIXNodeSnapshot *DIXTestFileSnapshot(DIXNodeID nodeID,
                                       usePhysicalSize: usePhysicalSize
                                    showPackageContents: showPackageContents
                                           databaseURL: databaseURL] autorelease];
+}
+
+- (DIXScanStore *) scannedStoreWithDatabaseURL: (NSURL *) databaseURL
+                               usePhysicalSize: (BOOL) usePhysicalSize
+                            showPackageContents: (BOOL) showPackageContents
+{
+    DIXSQLiteScanner *scanner = [self scannerWithDatabaseURL: databaseURL
+                                             usePhysicalSize: usePhysicalSize
+                                          showPackageContents: showPackageContents];
+    DIXScanResult *result = [scanner scanWithProgressHandler: nil];
+    XCTAssertNotNil(result.rootSnapshot);
+    XCTAssertFalse(result.failed);
+    XCTAssertFalse(result.cancelled);
+    return [[[DIXScanStore alloc] initWithDatabaseURL: result.databaseURL] autorelease];
+}
+
+- (id) waitForAsync: (void (^)(void (^callback)(id result, NSError *error))) start
+{
+    __block id blockResult = nil;
+    __block NSError *blockError = nil;
+    __block BOOL onMain = NO;
+    XCTestExpectation *expectation = [self expectationWithDescription: @"async store query"];
+    start(^(id result, NSError *error) {
+        onMain = [NSThread isMainThread];
+        blockResult = [result retain];
+        blockError = [error retain];
+        [expectation fulfill];
+    });
+    [self waitForExpectationsWithTimeout: 15.0 handler: nil];
+    [_lastAsyncError release];
+    _lastAsyncError = blockError;
+    _lastAsyncOnMain = onMain;
+    return [blockResult autorelease];
+}
+
+- (void) waitForVoidAsync: (void (^)(void (^done)(void))) start
+{
+    __block BOOL onMain = NO;
+    XCTestExpectation *expectation = [self expectationWithDescription: @"async store close"];
+    start(^{
+        onMain = [NSThread isMainThread];
+        [expectation fulfill];
+    });
+    [self waitForExpectationsWithTimeout: 15.0 handler: nil];
+    _lastAsyncOnMain = onMain;
+}
+
+- (void) closeStore: (DIXScanStore *) store deleteDatabase: (BOOL) deleteDatabase
+{
+    if ( store == nil )
+        return;
+    [self waitForVoidAsync:^(void (^done)(void)) {
+        if ( deleteDatabase )
+            [store closeAndDeleteDatabaseWithCompletion: done];
+        else
+            [store closeWithCompletion: done];
+    }];
+    XCTAssertTrue(_lastAsyncOnMain);
+}
+
+- (NSURL *) newSyntheticDatabaseWithFolderCount: (NSUInteger) folderCount
+                                 filesPerFolder: (NSUInteger) filesPerFolder
+                                      fileSize: (unsigned long long) fileSize
+{
+    static NSString * const rootPath = @"/dix-synthetic-root";
+    NSURL *databaseURL = [self newDatabaseURL];
+    sqlite3 *db = NULL;
+    XCTAssertEqual(sqlite3_open_v2([[databaseURL path] fileSystemRepresentation], &db,
+                                   SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL), SQLITE_OK);
+    if ( db == NULL )
+        return databaseURL;
+    XCTAssertTrue(DIXTestExecSQL(db, DIXScanSchemaV1SQL));
+    XCTAssertTrue(DIXTestExecSQL(db, @"BEGIN;"));
+
+    sqlite3_stmt *kindStmt = NULL;
+    XCTAssertEqual(sqlite3_prepare_v2(db, "INSERT INTO kinds (id, name) VALUES (?1, ?2);", -1, &kindStmt, NULL), SQLITE_OK);
+    sqlite3_bind_int64(kindStmt, 1, 1);
+    sqlite3_bind_text(kindStmt, 2, "Folder", -1, SQLITE_TRANSIENT);
+    XCTAssertEqual(sqlite3_step(kindStmt), SQLITE_DONE);
+    sqlite3_reset(kindStmt);
+    sqlite3_bind_int64(kindStmt, 1, 2);
+    sqlite3_bind_text(kindStmt, 2, "Data", -1, SQLITE_TRANSIENT);
+    XCTAssertEqual(sqlite3_step(kindStmt), SQLITE_DONE);
+    sqlite3_finalize(kindStmt);
+
+    sqlite3_stmt *nodeStmt = NULL;
+    const char *insertNodeSQL =
+        "INSERT INTO nodes (id, parent_id, name, path, kind_id, flags, logical_size, physical_size, child_count, package_ancestor_id, inside_package) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, 0);";
+    XCTAssertEqual(sqlite3_prepare_v2(db, insertNodeSQL, -1, &nodeStmt, NULL), SQLITE_OK);
+
+    const char *rootRep = [rootPath fileSystemRepresentation];
+    unsigned long long folderSize = fileSize * (unsigned long long)filesPerFolder;
+    unsigned long long rootSize = folderSize * (unsigned long long)folderCount;
+    DIXNodeID nextID = 2;
+    char name[64];
+    char path[PATH_MAX];
+
+    sqlite3_bind_int64(nodeStmt, 1, 1);
+    sqlite3_bind_null(nodeStmt, 2);
+    sqlite3_bind_text(nodeStmt, 3, "dix-synthetic-root", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(nodeStmt, 4, rootRep, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(nodeStmt, 5, 1);
+    sqlite3_bind_int64(nodeStmt, 6, DIXNodeFlagDirectory);
+    sqlite3_bind_int64(nodeStmt, 7, (int64_t)rootSize);
+    sqlite3_bind_int64(nodeStmt, 8, (int64_t)rootSize);
+    sqlite3_bind_int64(nodeStmt, 9, (int64_t)folderCount);
+    XCTAssertEqual(sqlite3_step(nodeStmt), SQLITE_DONE);
+    sqlite3_reset(nodeStmt);
+
+    for ( NSUInteger f = 0; f < folderCount; f++ )
+    {
+        DIXNodeID folderID = nextID++;
+        snprintf(name, sizeof(name), "d%05lu", (unsigned long)f);
+        snprintf(path, sizeof(path), "%s/%s", rootRep, name);
+        sqlite3_bind_int64(nodeStmt, 1, folderID);
+        sqlite3_bind_int64(nodeStmt, 2, 1);
+        sqlite3_bind_text(nodeStmt, 3, name, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(nodeStmt, 4, path, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(nodeStmt, 5, 1);
+        sqlite3_bind_int64(nodeStmt, 6, DIXNodeFlagDirectory);
+        sqlite3_bind_int64(nodeStmt, 7, (int64_t)folderSize);
+        sqlite3_bind_int64(nodeStmt, 8, (int64_t)folderSize);
+        sqlite3_bind_int64(nodeStmt, 9, (int64_t)filesPerFolder);
+        XCTAssertEqual(sqlite3_step(nodeStmt), SQLITE_DONE);
+        sqlite3_reset(nodeStmt);
+        for ( NSUInteger c = 0; c < filesPerFolder; c++ )
+        {
+            DIXNodeID fileID = nextID++;
+            char fileName[64];
+            snprintf(fileName, sizeof(fileName), "f%05lu", (unsigned long)c);
+            snprintf(path, sizeof(path), "%s/%s/%s", rootRep, name, fileName);
+            sqlite3_bind_int64(nodeStmt, 1, fileID);
+            sqlite3_bind_int64(nodeStmt, 2, folderID);
+            sqlite3_bind_text(nodeStmt, 3, fileName, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(nodeStmt, 4, path, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(nodeStmt, 5, 2);
+            sqlite3_bind_int64(nodeStmt, 6, 0);
+            sqlite3_bind_int64(nodeStmt, 7, (int64_t)fileSize);
+            sqlite3_bind_int64(nodeStmt, 8, (int64_t)fileSize);
+            sqlite3_bind_int64(nodeStmt, 9, 0);
+            XCTAssertEqual(sqlite3_step(nodeStmt), SQLITE_DONE);
+            sqlite3_reset(nodeStmt);
+        }
+    }
+    sqlite3_finalize(nodeStmt);
+
+    sqlite3_stmt *metaStmt = NULL;
+    XCTAssertEqual(sqlite3_prepare_v2(db, "INSERT INTO meta (key, value) VALUES (?1, ?2);", -1, &metaStmt, NULL), SQLITE_OK);
+    NSArray *metaKeys = @[ @"root_path", @"root_id", @"schema_version", @"scan_physical_size", @"scan_show_packages" ];
+    NSArray *metaValues = @[ rootPath, @"1", @"1", @"0", @"0" ];
+    for ( NSUInteger i = 0; i < [metaKeys count]; i++ )
+    {
+        sqlite3_reset(metaStmt);
+        sqlite3_bind_text(metaStmt, 1, [[metaKeys objectAtIndex: i] UTF8String], -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(metaStmt, 2, [[metaValues objectAtIndex: i] UTF8String], -1, SQLITE_TRANSIENT);
+        XCTAssertEqual(sqlite3_step(metaStmt), SQLITE_DONE);
+    }
+    sqlite3_finalize(metaStmt);
+    XCTAssertTrue(DIXTestExecSQL(db, @"COMMIT;"));
+    sqlite3_close(db);
+    return databaseURL;
+}
+
+- (NSArray *) sortedChildRowsForParentID: (DIXNodeID) parentID
+                             databasePath: (NSString *) databasePath
+                                  physical: (BOOL) physical
+{
+    NSArray *rows = DIXTestFetchRows(databasePath,
+        @"SELECT id, name, path, logical_size, physical_size FROM nodes WHERE parent_id = ?;",
+        @[ [NSNumber numberWithLongLong: parentID] ]);
+    return [rows sortedArrayUsingComparator: ^NSComparisonResult(id obj1, id obj2) {
+        NSDictionary *a = (NSDictionary *)obj1;
+        NSDictionary *b = (NSDictionary *)obj2;
+        NSString *sizeKey = physical ? @"physical_size" : @"logical_size";
+        unsigned long long sizeA = [[a objectForKey: sizeKey] unsignedLongLongValue];
+        unsigned long long sizeB = [[b objectForKey: sizeKey] unsignedLongLongValue];
+        if ( sizeA > sizeB )
+            return NSOrderedAscending;
+        if ( sizeA < sizeB )
+            return NSOrderedDescending;
+        NSComparisonResult nameResult = [[a objectForKey: @"name"] compare: [b objectForKey: @"name"]
+                                                                 options: (NSNumericSearch | NSCaseInsensitiveSearch)];
+        if ( nameResult != NSOrderedSame )
+            return nameResult;
+        return [[a objectForKey: @"path"] compare: [b objectForKey: @"path"]];
+    }];
+}
+
+- (NSArray *) fetchAllSelectionRowsForStore: (DIXScanStore *) store
+                                   kindName: (NSString *) kindName
+                              zoomedNodeID: (DIXNodeID) zoomedID
+                                 searchText: (NSString *) searchText
+                                     scopes: (DIXSearchScope) scopes
+                            sortDescriptors: (NSArray *) sortDescriptors
+                                    options: (DIXViewOptions) options
+{
+    NSMutableArray *allRows = [NSMutableArray array];
+    NSUInteger offset = 0;
+    const NSUInteger limit = 2;
+    NSUInteger guard = 0;
+    while ( guard++ < 10000 )
+    {
+        DIXQueryToken *token = [store newQueryToken];
+        DIXNodePage *page = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+            [store fetchSelectionPageForKindName: kindName
+                                    zoomedNodeID: zoomedID
+                                      searchText: searchText
+                                          scopes: scopes
+                                 sortDescriptors: sortDescriptors
+                                          offset: offset
+                                           limit: limit
+                                         options: options
+                                           token: token
+                                      completion: ^(DIXNodePage *p, NSError *error) { callback(p, error); }];
+        }];
+        XCTAssertTrue(_lastAsyncOnMain);
+        XCTAssertNil(_lastAsyncError);
+        XCTAssertNotNil(page);
+        if ( page == nil )
+            break;
+        XCTAssertEqual(page.offset, offset);
+        if ( [page.rows count] > limit )
+            XCTFail(@"page returned more than limit rows");
+        if ( page.hasMore )
+            XCTAssertEqual([page.rows count], limit);
+        [allRows addObjectsFromArray: page.rows];
+        if ( !page.hasMore )
+            break;
+        offset += [page.rows count];
+    }
+    XCTAssertLessThan(guard, 10000u, @"paging did not terminate");
+    return allRows;
+}
+
+- (NSArray *) sortedSnapshots: (NSArray *) snapshots byKey: (NSString *) key ascending: (BOOL) ascending
+{
+    return [snapshots sortedArrayUsingComparator: ^NSComparisonResult(id obj1, id obj2) {
+        DIXNodeSnapshot *a = (DIXNodeSnapshot *)obj1;
+        DIXNodeSnapshot *b = (DIXNodeSnapshot *)obj2;
+        NSComparisonResult result = NSOrderedSame;
+        if ( [key isEqualToString: @"size"] )
+        {
+            if ( a.sizeValue < b.sizeValue )
+                result = NSOrderedAscending;
+            else if ( a.sizeValue > b.sizeValue )
+                result = NSOrderedDescending;
+        }
+        else if ( [key isEqualToString: @"kindName"] )
+            result = [a.kindName compare: b.kindName options: (NSNumericSearch | NSCaseInsensitiveSearch)];
+        else if ( [key isEqualToString: @"path"] || [key isEqualToString: @"displayPath"] )
+            result = [a.path compare: b.path options: (NSNumericSearch | NSCaseInsensitiveSearch)];
+        else
+            result = [a.name compare: b.name options: (NSNumericSearch | NSCaseInsensitiveSearch)];
+        if ( result != NSOrderedSame )
+        {
+            if ( !ascending )
+            {
+                if ( result == NSOrderedAscending )
+                    return NSOrderedDescending;
+                if ( result == NSOrderedDescending )
+                    return NSOrderedAscending;
+            }
+            return result;
+        }
+        result = [a.name compare: b.name options: (NSNumericSearch | NSCaseInsensitiveSearch)];
+        if ( result != NSOrderedSame )
+            return result;
+        result = [a.path compare: b.path options: (NSNumericSearch | NSCaseInsensitiveSearch)];
+        if ( result != NSOrderedSame )
+            return result;
+        if ( a.nodeID < b.nodeID )
+            return NSOrderedAscending;
+        if ( a.nodeID > b.nodeID )
+            return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+}
+
+- (void) assertSelectionRows: (NSArray *) rows matchExpectedOrder: (NSArray *) expected
+{
+    XCTAssertEqual([rows count], [expected count]);
+    NSUInteger count = MIN([rows count], [expected count]);
+    for ( NSUInteger i = 0; i < count; i++ )
+    {
+        DIXNodeSnapshot *actual = [rows objectAtIndex: i];
+        DIXNodeSnapshot *wanted = [expected objectAtIndex: i];
+        XCTAssertEqual(actual.nodeID, wanted.nodeID, @"row %lu order mismatch: %@ vs %@", (unsigned long)i, actual.name, wanted.name);
+    }
 }
 
 - (void) testScannerMetadataRowsAndTotals
@@ -1087,6 +1427,997 @@ static DIXNodeSnapshot *DIXTestFileSnapshot(DIXNodeID nodeID,
     XCTAssertNotNil(iconB16);
     XCTAssertEqual(iconA16, iconB16);
     XCTAssertNotEqual(iconA16, [aSnapshot iconWithSize: 32]);
+}
+
+- (BOOL) renameKindOfRelativePath: (NSString *) relativePath
+                       toKindName: (NSString *) newKindName
+                     databasePath: (NSString *) databasePath
+{
+    sqlite3 *db = NULL;
+    if ( sqlite3_open_v2([databasePath fileSystemRepresentation], &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK )
+        return NO;
+    BOOL ok = NO;
+    NSString *fullPath = [_fixtureRoot stringByAppendingPathComponent: relativePath];
+    sqlite3_stmt *selectStmt = NULL;
+    if ( sqlite3_prepare_v2(db, "SELECT kind_id FROM nodes WHERE path = ?;", -1, &selectStmt, NULL) == SQLITE_OK )
+    {
+        DIXTestBindArguments(selectStmt, @[ fullPath ]);
+        if ( sqlite3_step(selectStmt) == SQLITE_ROW )
+        {
+            int64_t kindID = sqlite3_column_int64(selectStmt, 0);
+            sqlite3_stmt *updateStmt = NULL;
+            if ( sqlite3_prepare_v2(db, "UPDATE kinds SET name = ? WHERE id = ?;", -1, &updateStmt, NULL) == SQLITE_OK )
+            {
+                DIXTestBindArguments(updateStmt, @[ newKindName, [NSNumber numberWithLongLong: kindID] ]);
+                ok = sqlite3_step(updateStmt) == SQLITE_DONE;
+                sqlite3_finalize(updateStmt);
+            }
+        }
+        sqlite3_finalize(selectStmt);
+    }
+    sqlite3_close(db);
+    return ok;
+}
+
+- (void) testStoreFetchNodeAndChildrenPaging
+{
+    NSURL *databaseURL = [self newDatabaseURL];
+    DIXScanStore *store = [self scannedStoreWithDatabaseURL: databaseURL usePhysicalSize: NO showPackageContents: NO];
+    NSString *dbPath = [databaseURL path];
+    DIXQueryToken *token = [store newQueryToken];
+    DIXViewOptions logicalHidden = DIXViewOptionsMake(NO, NO);
+    DIXViewOptions physicalHidden = DIXViewOptionsMake(YES, NO);
+    DIXViewOptions logicalShown = DIXViewOptionsMake(NO, YES);
+
+    NSArray *rows = DIXTestFetchRows(dbPath,
+        @"SELECT id, parent_id, path, logical_size, physical_size, flags, child_count FROM nodes;", nil);
+    NSDictionary *rootRow = DIXTestFindRow(rows, @"path", _fixtureRoot);
+    NSDictionary *topRow = DIXTestFindRow(rows, @"path", [_fixtureRoot stringByAppendingPathComponent: @"top.txt"]);
+    NSDictionary *appRow = DIXTestFindRow(rows, @"path", [_fixtureRoot stringByAppendingPathComponent: @"My.app"]);
+    NSDictionary *subRow = DIXTestFindRow(rows, @"path", [_fixtureRoot stringByAppendingPathComponent: @"sub"]);
+    XCTAssertNotNil(rootRow);
+    XCTAssertNotNil(topRow);
+    XCTAssertNotNil(appRow);
+    XCTAssertNotNil(subRow);
+
+    DIXNodeSnapshot *root = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchNodeWithID: DIXRootNodeID options: logicalHidden token: token
+                    completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
+    }];
+    XCTAssertTrue(_lastAsyncOnMain);
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(root);
+    XCTAssertEqual(root.nodeID, DIXRootNodeID);
+    XCTAssertEqual(root.parentID, DIXInvalidNodeID);
+    XCTAssertEqualObjects(root.path, _fixtureRoot);
+    XCTAssertEqualObjects(root.rootPath, _fixtureRoot);
+    XCTAssertTrue(root.isFolder);
+    XCTAssertFalse(root.isPackage);
+    XCTAssertEqual(root.childCount, [[rootRow objectForKey: @"child_count"] unsignedLongLongValue]);
+    XCTAssertEqual(root.sizeValue, [[rootRow objectForKey: @"logical_size"] unsignedLongLongValue]);
+    XCTAssertEqualObjects([root displayFolderName], @"");
+
+    DIXNodeID topID = (DIXNodeID)[[topRow objectForKey: @"id"] longLongValue];
+    DIXNodeSnapshot *topLogical = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchNodeWithID: topID options: logicalHidden token: token
+                    completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(topLogical);
+    XCTAssertEqual(topLogical.sizeValue, [[topRow objectForKey: @"logical_size"] unsignedLongLongValue]);
+    XCTAssertEqual(topLogical.logicalSize, topLogical.sizeValue);
+    XCTAssertEqualObjects(topLogical.rootPath, _fixtureRoot);
+    XCTAssertEqual(topLogical.parentID, DIXRootNodeID);
+
+    DIXNodeSnapshot *topPhysical = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchNodeWithID: topID options: physicalHidden token: token
+                    completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(topPhysical);
+    XCTAssertEqual(topPhysical.sizeValue, [[topRow objectForKey: @"physical_size"] unsignedLongLongValue]);
+    XCTAssertEqual(topPhysical.physicalSize, topPhysical.sizeValue);
+    XCTAssertNotEqual(topLogical.sizeValue, topPhysical.sizeValue);
+
+    NSArray *expectedRootChildren = [self sortedChildRowsForParentID: DIXRootNodeID databasePath: dbPath physical: NO];
+    DIXNodePage *rootPage = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchChildrenOfNodeID: DIXRootNodeID zoomedNodeID: DIXRootNodeID offset: 0 limit: 2
+                             options: logicalHidden token: token
+                          completion: ^(DIXNodePage *page, NSError *error) { callback(page, error); }];
+    }];
+    XCTAssertTrue(_lastAsyncOnMain);
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(rootPage);
+    XCTAssertEqual(rootPage.offset, 0u);
+    XCTAssertEqual([rootPage.rows count], 2u);
+    XCTAssertTrue(rootPage.hasMore);
+    for ( NSUInteger i = 0; i < [rootPage.rows count]; i++ )
+        XCTAssertEqual([[rootPage.rows objectAtIndex: i] nodeID], [[[expectedRootChildren objectAtIndex: i] objectForKey: @"id"] longLongValue]);
+    DIXNodeSnapshot *firstRootChild = [rootPage.rows objectAtIndex: 0];
+    XCTAssertEqualObjects(firstRootChild.rootPath, _fixtureRoot);
+    NSString *subPath = [_fixtureRoot stringByAppendingPathComponent: @"sub"];
+    DIXNodeSnapshot *subDirectFile = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchPathNodeIDForPath: [subPath stringByAppendingPathComponent: @"a.txt"] nearestAncestor: NO token: token
+                           completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(subDirectFile);
+    NSString *expectedFolder = [NSString pathWithComponents: @[ [_fixtureRoot lastPathComponent], @"sub" ]];
+    XCTAssertEqualObjects([subDirectFile displayFolderName], expectedFolder);
+    XCTAssertEqualObjects([subDirectFile displayPath], [expectedFolder stringByAppendingPathComponent: [subDirectFile displayName]]);
+
+    NSMutableArray *chunkedRootRows = [NSMutableArray array];
+    NSUInteger offset = 0;
+    BOOL sawMore = NO;
+    NSUInteger guard = 0;
+    while ( guard++ < 100 )
+    {
+        DIXNodePage *page = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+            [store fetchChildrenOfNodeID: DIXRootNodeID zoomedNodeID: DIXRootNodeID offset: offset limit: 2
+                                 options: logicalHidden token: token
+                              completion: ^(DIXNodePage *p, NSError *error) { callback(p, error); }];
+        }];
+        XCTAssertTrue(_lastAsyncOnMain);
+        XCTAssertNil(_lastAsyncError);
+        XCTAssertNotNil(page);
+        XCTAssertEqual(page.offset, offset);
+        XCTAssertLessThanOrEqual([page.rows count], 2u);
+        [chunkedRootRows addObjectsFromArray: page.rows];
+        if ( !page.hasMore )
+            break;
+        sawMore = YES;
+        XCTAssertEqual([page.rows count], 2u);
+        offset += [page.rows count];
+    }
+    XCTAssertTrue(sawMore);
+    XCTAssertEqual([chunkedRootRows count], [expectedRootChildren count]);
+    NSMutableSet *seenIDs = [NSMutableSet set];
+    for ( NSUInteger i = 0; i < [chunkedRootRows count]; i++ )
+    {
+        DIXNodeSnapshot *snapshot = [chunkedRootRows objectAtIndex: i];
+        XCTAssertFalse([seenIDs containsObject: [NSNumber numberWithLongLong: snapshot.nodeID]]);
+        [seenIDs addObject: [NSNumber numberWithLongLong: snapshot.nodeID]];
+        XCTAssertEqual(snapshot.nodeID, [[[expectedRootChildren objectAtIndex: i] objectForKey: @"id"] longLongValue]);
+    }
+
+    DIXNodeID subID = (DIXNodeID)[[subRow objectForKey: @"id"] longLongValue];
+    NSArray *expectedSubChildren = [self sortedChildRowsForParentID: subID databasePath: dbPath physical: NO];
+    NSMutableArray *subRows = [NSMutableArray array];
+    offset = 0;
+    while ( guard++ < 100 )
+    {
+        DIXNodePage *page = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+            [store fetchChildrenOfNodeID: subID zoomedNodeID: DIXRootNodeID offset: offset limit: 1
+                                 options: logicalHidden token: token
+                              completion: ^(DIXNodePage *p, NSError *error) { callback(p, error); }];
+        }];
+        XCTAssertNil(_lastAsyncError);
+        XCTAssertEqual(page.offset, offset);
+        [subRows addObjectsFromArray: page.rows];
+        if ( !page.hasMore )
+            break;
+        XCTAssertEqual([page.rows count], 1u);
+        offset += [page.rows count];
+    }
+    XCTAssertEqual([subRows count], 2u);
+    XCTAssertEqual([[subRows objectAtIndex: 0] nodeID], [[[expectedSubChildren objectAtIndex: 0] objectForKey: @"id"] longLongValue]);
+    XCTAssertEqual([[subRows objectAtIndex: 1] nodeID], [[[expectedSubChildren objectAtIndex: 1] objectForKey: @"id"] longLongValue]);
+    XCTAssertEqualObjects([[subRows objectAtIndex: 0] name], @"b.txt");
+    XCTAssertEqualObjects([[subRows objectAtIndex: 1] name], @"a.txt");
+
+    DIXNodeID appID = (DIXNodeID)[[appRow objectForKey: @"id"] longLongValue];
+    DIXNodeSnapshot *appHidden = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchNodeWithID: appID options: logicalHidden token: token
+                    completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertTrue(appHidden.isPackage);
+    XCTAssertEqual(appHidden.childCount, 0u, @"hidden package has no effective children");
+    DIXNodeSnapshot *appShown = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchNodeWithID: appID options: logicalShown token: token
+                    completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertEqual(appShown.childCount, 1u);
+
+    DIXNodePage *hiddenPackageChildren = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchChildrenOfNodeID: appID zoomedNodeID: DIXRootNodeID offset: 0 limit: 10
+                             options: logicalHidden token: token
+                          completion: ^(DIXNodePage *page, NSError *error) { callback(page, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(hiddenPackageChildren);
+    XCTAssertEqual([hiddenPackageChildren.rows count], 0u);
+    XCTAssertFalse(hiddenPackageChildren.hasMore);
+
+    DIXNodePage *zoomedPackageChildren = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchChildrenOfNodeID: appID zoomedNodeID: appID offset: 0 limit: 10
+                             options: logicalHidden token: token
+                          completion: ^(DIXNodePage *page, NSError *error) { callback(page, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertEqual([zoomedPackageChildren.rows count], 1u);
+    XCTAssertEqualObjects([[[zoomedPackageChildren.rows objectAtIndex: 0] name] description], @"Contents");
+    XCTAssertTrue([[zoomedPackageChildren.rows objectAtIndex: 0] insidePackage]);
+    XCTAssertEqual([[zoomedPackageChildren.rows objectAtIndex: 0] packageAncestorID], appID);
+
+    DIXNodePage *shownPackageChildren = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchChildrenOfNodeID: appID zoomedNodeID: DIXRootNodeID offset: 0 limit: 10
+                             options: logicalShown token: token
+                          completion: ^(DIXNodePage *page, NSError *error) { callback(page, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertEqual([shownPackageChildren.rows count], 1u);
+
+    DIXNodePage *emptyPage = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchChildrenOfNodeID: subID zoomedNodeID: DIXRootNodeID offset: 99 limit: 2
+                             options: logicalHidden token: token
+                          completion: ^(DIXNodePage *page, NSError *error) { callback(page, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertEqual(emptyPage.offset, 99u);
+    XCTAssertEqual([emptyPage.rows count], 0u);
+    XCTAssertFalse(emptyPage.hasMore);
+
+    [self closeStore: store deleteDatabase: NO];
+    DIXNodePage *closedPage = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchChildrenOfNodeID: DIXRootNodeID zoomedNodeID: DIXRootNodeID offset: 0 limit: 2
+                             options: logicalHidden token: token
+                          completion: ^(DIXNodePage *page, NSError *error) { callback(page, error); }];
+    }];
+    XCTAssertTrue(_lastAsyncOnMain);
+    XCTAssertNotNil(closedPage);
+    XCTAssertNotNil(_lastAsyncError);
+    XCTAssertEqual([closedPage.rows count], 0u);
+    XCTAssertFalse(closedPage.hasMore);
+    DIXNodeSnapshot *closedSnapshot = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchNodeWithID: DIXRootNodeID options: logicalHidden token: token
+                    completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
+    }];
+    XCTAssertNil(closedSnapshot);
+    XCTAssertNotNil(_lastAsyncError);
+}
+
+- (void) testStorePathLookupAndNearestAncestor
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *weirdDir = [_fixtureRoot stringByAppendingPathComponent: @"weird's [dir]"];
+    XCTAssertTrue([fm createDirectoryAtPath: weirdDir withIntermediateDirectories: YES attributes: nil error: NULL]);
+    NSArray *names = @[ @"quote's.txt", @"percent%_under.txt", @"cafe\u0301.txt" ];
+    for ( NSString *name in names )
+    {
+        XCTAssertTrue(DIXTestWriteFile([weirdDir stringByAppendingPathComponent: name],
+                                       [@"x" dataUsingEncoding: NSUTF8StringEncoding]));
+    }
+
+    NSURL *databaseURL = [self newDatabaseURL];
+    DIXScanStore *store = [self scannedStoreWithDatabaseURL: databaseURL usePhysicalSize: NO showPackageContents: NO];
+    DIXQueryToken *token = [store newQueryToken];
+
+    NSArray *rows = DIXTestFetchRows([databaseURL path], @"SELECT id, path, name FROM nodes;", nil);
+    NSDictionary *subRow = DIXTestFindRow(rows, @"path", [_fixtureRoot stringByAppendingPathComponent: @"sub"]);
+    NSDictionary *bRow = DIXTestFindRow(rows, @"path", [[_fixtureRoot stringByAppendingPathComponent: @"sub"] stringByAppendingPathComponent: @"b.txt"]);
+    XCTAssertNotNil(subRow);
+    XCTAssertNotNil(bRow);
+
+    DIXNodeSnapshot *root = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchPathNodeIDForPath: _fixtureRoot nearestAncestor: NO token: token
+                           completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
+    }];
+    XCTAssertTrue(_lastAsyncOnMain);
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertEqual(root.nodeID, DIXRootNodeID);
+    XCTAssertEqualObjects(root.path, _fixtureRoot);
+    XCTAssertEqualObjects(root.rootPath, _fixtureRoot);
+
+    DIXNodeSnapshot *subB = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchPathNodeIDForPath: [_fixtureRoot stringByAppendingPathComponent: @"sub/b.txt"] nearestAncestor: NO token: token
+                           completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(subB);
+    XCTAssertEqual(subB.nodeID, [[bRow objectForKey: @"id"] longLongValue]);
+    XCTAssertEqualObjects(subB.name, @"b.txt");
+
+    for ( NSString *name in names )
+    {
+        NSString *fullPath = [weirdDir stringByAppendingPathComponent: name];
+        DIXNodeSnapshot *special = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+            [store fetchPathNodeIDForPath: fullPath nearestAncestor: NO token: token
+                               completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
+        }];
+        XCTAssertNil(_lastAsyncError);
+        XCTAssertNotNil(special, @"missing bound exact lookup for %@", name);
+        XCTAssertEqualObjects(special.path, fullPath);
+        XCTAssertEqualObjects(special.name, name);
+    }
+
+    DIXNodeSnapshot *missingStrict = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchPathNodeIDForPath: [_fixtureRoot stringByAppendingPathComponent: @"sub/missing.txt"] nearestAncestor: NO token: token
+                           completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNil(missingStrict);
+
+    DIXNodeSnapshot *missingNearest = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchPathNodeIDForPath: [_fixtureRoot stringByAppendingPathComponent: @"sub/missing/deeper.txt"] nearestAncestor: YES token: token
+                           completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
+    }];
+    XCTAssertTrue(_lastAsyncOnMain);
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(missingNearest);
+    XCTAssertEqual(missingNearest.nodeID, [[subRow objectForKey: @"id"] longLongValue]);
+    XCTAssertEqualObjects(missingNearest.path, [_fixtureRoot stringByAppendingPathComponent: @"sub"]);
+
+    DIXNodeSnapshot *missingUnderNewBranch = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchPathNodeIDForPath: [_fixtureRoot stringByAppendingPathComponent: @"no/such/file"] nearestAncestor: YES token: token
+                           completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(missingUnderNewBranch);
+    XCTAssertEqual(missingUnderNewBranch.nodeID, DIXRootNodeID);
+
+    DIXNodeSnapshot *outside = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchPathNodeIDForPath: @"/dix-nonexistent-root/child" nearestAncestor: YES token: token
+                           completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNil(outside);
+
+    [self closeStore: store deleteDatabase: NO];
+}
+
+- (NSDictionary *) kindStatsDictionaryForZoomedID: (DIXNodeID) zoomedID
+                                           store: (DIXScanStore *) store
+                                         options: (DIXViewOptions) options
+{
+    DIXQueryToken *token = [store newQueryToken];
+    NSArray *stats = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchKindStatisticsForZoomedNodeID: zoomedID options: options token: token
+                                       completion: ^(NSArray *result, NSError *error) { callback(result, error); }];
+    }];
+    XCTAssertTrue(_lastAsyncOnMain);
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(stats);
+    NSMutableDictionary *dictionary = [NSMutableDictionary dictionary];
+    for ( FileKindStatistic *stat in stats )
+    {
+        XCTAssertNil([dictionary objectForKey: stat.kindName]);
+        [dictionary setObject: stat forKey: stat.kindName];
+    }
+    return dictionary;
+}
+
+- (NSDictionary *) expectedRootKindStatsFromDatabase: (NSString *) databasePath
+                                      showPackages: (BOOL) showPackages
+                                       physical: (BOOL) physical
+{
+    NSArray *rows = DIXTestFetchRows(databasePath,
+        @"SELECT k.name, ks.count_all, ks.logical_all, ks.physical_all, ks.count_no_pkg, ks.logical_no_pkg, ks.physical_no_pkg "
+         "FROM kind_stats ks JOIN kinds k ON k.id = ks.kind_id;", nil);
+    NSMutableDictionary *expected = [NSMutableDictionary dictionary];
+    for ( NSDictionary *row in rows )
+    {
+        unsigned long long count = showPackages
+            ? [[row objectForKey: @"count_all"] unsignedLongLongValue]
+            : [[row objectForKey: @"count_no_pkg"] unsignedLongLongValue];
+        if ( count == 0 )
+            continue;
+        unsigned long long size = 0;
+        if ( showPackages )
+            size = physical ? [[row objectForKey: @"physical_all"] unsignedLongLongValue]
+                            : [[row objectForKey: @"logical_all"] unsignedLongLongValue];
+        else
+            size = physical ? [[row objectForKey: @"physical_no_pkg"] unsignedLongLongValue]
+                            : [[row objectForKey: @"logical_no_pkg"] unsignedLongLongValue];
+        [expected setObject: [NSArray arrayWithObjects: [NSNumber numberWithUnsignedLongLong: count],
+                                                       [NSNumber numberWithUnsignedLongLong: size], nil]
+                     forKey: [row objectForKey: @"name"]];
+    }
+    return expected;
+}
+
+- (void) assertKindStats: (NSDictionary *)stats
+                matchExpected: (NSDictionary *)expected
+{
+    XCTAssertEqual([stats count], [expected count]);
+    for ( NSString *kindName in expected )
+    {
+        FileKindStatistic *stat = [stats objectForKey: kindName];
+        XCTAssertNotNil(stat, @"missing kind stat %@", kindName);
+        if ( stat == nil )
+            continue;
+        NSArray *values = [expected objectForKey: kindName];
+        XCTAssertEqual((unsigned long long)[stat fileCount], [[values objectAtIndex: 0] unsignedLongLongValue], @"count %@", kindName);
+        XCTAssertEqual([stat size], [[values objectAtIndex: 1] unsignedLongLongValue], @"size %@", kindName);
+    }
+}
+
+- (void) testStoreKindStatisticsScopedAndOptions
+{
+    NSURL *databaseURL = [self newDatabaseURL];
+    DIXSQLiteScanner *scanner = [self scannerWithDatabaseURL: databaseURL usePhysicalSize: NO showPackageContents: NO];
+    DIXScanResult *scanResult = [scanner scanWithProgressHandler: nil];
+    XCTAssertNotNil(scanResult.rootSnapshot);
+    NSString *dbPath = [databaseURL path];
+    NSString *specialKindName = @"JSON's 100%_Kind";
+    XCTAssertTrue([self renameKindOfRelativePath: @"My.app/Contents/extra.json" toKindName: specialKindName databasePath: dbPath]);
+    DIXScanStore *store = [[[DIXScanStore alloc] initWithDatabaseURL: databaseURL] autorelease];
+
+    NSDictionary *allLogical = [self kindStatsDictionaryForZoomedID: DIXRootNodeID store: store
+                                                            options: DIXViewOptionsMake(NO, YES)];
+    NSDictionary *hiddenLogical = [self kindStatsDictionaryForZoomedID: DIXRootNodeID store: store
+                                                               options: DIXViewOptionsMake(NO, NO)];
+    NSDictionary *allPhysical = [self kindStatsDictionaryForZoomedID: DIXRootNodeID store: store
+                                                             options: DIXViewOptionsMake(YES, YES)];
+    NSDictionary *hiddenPhysical = [self kindStatsDictionaryForZoomedID: DIXRootNodeID store: store
+                                                                options: DIXViewOptionsMake(YES, NO)];
+    [self assertKindStats: allLogical matchExpected: [self expectedRootKindStatsFromDatabase: dbPath showPackages: YES physical: NO]];
+    [self assertKindStats: hiddenLogical matchExpected: [self expectedRootKindStatsFromDatabase: dbPath showPackages: NO physical: NO]];
+    [self assertKindStats: allPhysical matchExpected: [self expectedRootKindStatsFromDatabase: dbPath showPackages: YES physical: YES]];
+    [self assertKindStats: hiddenPhysical matchExpected: [self expectedRootKindStatsFromDatabase: dbPath showPackages: NO physical: YES]];
+
+    unsigned long long allLogicalCount = 0, allLogicalSum = 0, hiddenLogicalCount = 0, hiddenLogicalSum = 0;
+    unsigned long long allPhysicalSum = 0, hiddenPhysicalSum = 0;
+    for ( FileKindStatistic *stat in [allLogical allValues] )
+    {
+        allLogicalCount += [stat fileCount];
+        allLogicalSum += [stat size];
+    }
+    for ( FileKindStatistic *stat in [hiddenLogical allValues] )
+    {
+        hiddenLogicalCount += [stat fileCount];
+        hiddenLogicalSum += [stat size];
+    }
+    for ( FileKindStatistic *stat in [allPhysical allValues] )
+        allPhysicalSum += [stat size];
+    for ( FileKindStatistic *stat in [hiddenPhysical allValues] )
+        hiddenPhysicalSum += [stat size];
+    XCTAssertEqual(allLogicalCount, 11ULL);
+    XCTAssertEqual(hiddenLogicalCount, 10ULL);
+    XCTAssertNotEqual(allLogicalSum, allPhysicalSum);
+    XCTAssertNotEqual(hiddenLogicalSum, hiddenPhysicalSum);
+    XCTAssertLessThan(hiddenLogicalCount, allLogicalCount);
+    XCTAssertEqual(hiddenLogicalSum, allLogicalSum);
+    XCTAssertEqual(hiddenPhysicalSum, allPhysicalSum);
+
+    FileKindStatistic *specialAll = [allLogical objectForKey: specialKindName];
+    XCTAssertNotNil(specialAll, @"special-char kind name lost");
+    XCTAssertEqual((unsigned long long)[specialAll fileCount], 1ULL);
+    XCTAssertEqual([specialAll size], 7ULL);
+    XCTAssertNil([hiddenLogical objectForKey: specialKindName]);
+
+    NSDictionary *appRow = DIXTestFindRow(DIXTestFetchRows(dbPath,
+        @"SELECT n.id, n.path, k.name AS kind_name, n.logical_size, n.physical_size FROM nodes n JOIN kinds k ON k.id = n.kind_id WHERE n.path = ?;",
+        @[ [_fixtureRoot stringByAppendingPathComponent: @"My.app"] ]), @"path",
+        [_fixtureRoot stringByAppendingPathComponent: @"My.app"]);
+    XCTAssertNotNil(appRow);
+    FileKindStatistic *packageHiddenStat = [hiddenLogical objectForKey: [appRow objectForKey: @"kind_name"]];
+    XCTAssertNotNil(packageHiddenStat);
+    XCTAssertEqual((unsigned long long)[packageHiddenStat fileCount], 1ULL);
+    XCTAssertEqual([packageHiddenStat size], [[appRow objectForKey: @"logical_size"] unsignedLongLongValue]);
+    XCTAssertGreaterThanOrEqual([packageHiddenStat size], 12ULL);
+    FileKindStatistic *packageAllStat = [allLogical objectForKey: [appRow objectForKey: @"kind_name"]];
+    if ( packageAllStat != nil )
+        XCTAssertNotEqual((unsigned long long)[packageAllStat fileCount], 1ULL);
+
+    NSDictionary *subRow = DIXTestFindRow(DIXTestFetchRows(dbPath,
+        @"SELECT id, path, logical_size, physical_size FROM nodes WHERE path = ?;",
+        @[ [_fixtureRoot stringByAppendingPathComponent: @"sub"] ]), @"path",
+        [_fixtureRoot stringByAppendingPathComponent: @"sub"]);
+    XCTAssertNotNil(subRow);
+    DIXNodeID subID = (DIXNodeID)[[subRow objectForKey: @"id"] longLongValue];
+    NSDictionary *subStats = [self kindStatsDictionaryForZoomedID: subID store: store options: DIXViewOptionsMake(NO, NO)];
+    unsigned long long subCount = 0, subSum = 0;
+    for ( FileKindStatistic *stat in [subStats allValues] )
+    {
+        subCount += [stat fileCount];
+        subSum += [stat size];
+    }
+    XCTAssertEqual(subCount, 2ULL);
+    XCTAssertEqual(subSum, [[subRow objectForKey: @"logical_size"] unsignedLongLongValue]);
+    XCTAssertNil([subStats objectForKey: specialKindName]);
+
+    NSDictionary *app = DIXTestFindRow(DIXTestFetchRows(dbPath,
+        @"SELECT id, path, logical_size, physical_size FROM nodes WHERE path = ?;",
+        @[ [_fixtureRoot stringByAppendingPathComponent: @"My.app"] ]), @"path",
+        [_fixtureRoot stringByAppendingPathComponent: @"My.app"]);
+    XCTAssertNotNil(app);
+    DIXNodeID appID = (DIXNodeID)[[app objectForKey: @"id"] longLongValue];
+    NSDictionary *appHiddenStats = [self kindStatsDictionaryForZoomedID: appID store: store options: DIXViewOptionsMake(NO, NO)];
+    unsigned long long appCount = 0, appSum = 0;
+    for ( FileKindStatistic *stat in [appHiddenStats allValues] )
+    {
+        appCount += [stat fileCount];
+        appSum += [stat size];
+    }
+    XCTAssertEqual(appCount, 2ULL);
+    XCTAssertEqual(appSum, [[app objectForKey: @"logical_size"] unsignedLongLongValue]);
+    FileKindStatistic *specialInZoomedPackage = [appHiddenStats objectForKey: specialKindName];
+    XCTAssertNotNil(specialInZoomedPackage);
+    XCTAssertEqual((unsigned long long)[specialInZoomedPackage fileCount], 1ULL);
+    XCTAssertEqual([specialInZoomedPackage size], 7ULL);
+
+    DIXQueryToken *token = [store newQueryToken];
+    DIXNodePage *specialSelection = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchSelectionPageForKindName: specialKindName zoomedNodeID: DIXRootNodeID searchText: nil
+                                      scopes: 0 sortDescriptors: nil offset: 0 limit: 10
+                                     options: DIXViewOptionsMake(NO, YES) token: token
+                                  completion: ^(DIXNodePage *page, NSError *error) { callback(page, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertEqual([specialSelection.rows count], 1u);
+    XCTAssertEqualObjects([[[specialSelection.rows objectAtIndex: 0] path] description],
+                          [_fixtureRoot stringByAppendingPathComponent: @"My.app/Contents/extra.json"]);
+
+    [self closeStore: store deleteDatabase: NO];
+}
+
+- (void) testStoreSelectionSearchPagingScopesSortAndCancel
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *extraNames = @[ @"percent%_under.txt", @"quote's.txt" ];
+    for ( NSString *name in extraNames )
+    {
+        XCTAssertTrue(DIXTestWriteFile([_fixtureRoot stringByAppendingPathComponent: name],
+                                       [@"extra" dataUsingEncoding: NSUTF8StringEncoding]));
+    }
+    NSURL *databaseURL = [self newDatabaseURL];
+    DIXSQLiteScanner *scanner = [self scannerWithDatabaseURL: databaseURL usePhysicalSize: NO showPackageContents: NO];
+    DIXScanResult *scanResult = [scanner scanWithProgressHandler: nil];
+    XCTAssertNotNil(scanResult.rootSnapshot);
+    NSString *dbPath = [databaseURL path];
+    NSString *uniqueKind = @"ScopeKindToken";
+    XCTAssertTrue([self renameKindOfRelativePath: @"plainfile" toKindName: uniqueKind databasePath: dbPath]);
+    DIXScanStore *store = [[[DIXScanStore alloc] initWithDatabaseURL: databaseURL] autorelease];
+    DIXViewOptions hidden = DIXViewOptionsMake(NO, NO);
+    DIXViewOptions shown = DIXViewOptionsMake(NO, YES);
+
+    NSDictionary *subRow = DIXTestFindRow(DIXTestFetchRows(dbPath, @"SELECT id, path FROM nodes;", nil),
+        @"path", [_fixtureRoot stringByAppendingPathComponent: @"sub"]);
+    NSDictionary *appRow = DIXTestFindRow(DIXTestFetchRows(dbPath, @"SELECT id, path FROM nodes;", nil),
+        @"path", [_fixtureRoot stringByAppendingPathComponent: @"My.app"]);
+    DIXNodeID subID = (DIXNodeID)[[subRow objectForKey: @"id"] longLongValue];
+    DIXNodeID appID = (DIXNodeID)[[appRow objectForKey: @"id"] longLongValue];
+
+    NSArray *hiddenRootRows = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: DIXRootNodeID
+                                                       searchText: nil scopes: 0 sortDescriptors: nil options: hidden];
+    NSArray *shownRootRows = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: DIXRootNodeID
+                                                      searchText: nil scopes: 0 sortDescriptors: nil options: shown];
+    XCTAssertEqual([hiddenRootRows count], 12u);
+    XCTAssertEqual([shownRootRows count], 13u);
+    NSMutableSet *hiddenPaths = [NSMutableSet set];
+    for ( DIXNodeSnapshot *snapshot in hiddenRootRows )
+        [hiddenPaths addObject: snapshot.path];
+    XCTAssertTrue([hiddenPaths containsObject: [_fixtureRoot stringByAppendingPathComponent: @"My.app"]]);
+    XCTAssertFalse([hiddenPaths containsObject: [_fixtureRoot stringByAppendingPathComponent: @"My.app/Contents/info.plist"]]);
+    NSMutableSet *shownPaths = [NSMutableSet set];
+    for ( DIXNodeSnapshot *snapshot in shownRootRows )
+        [shownPaths addObject: snapshot.path];
+    XCTAssertTrue([shownPaths containsObject: [_fixtureRoot stringByAppendingPathComponent: @"My.app/Contents/info.plist"]]);
+    XCTAssertFalse([shownPaths containsObject: [_fixtureRoot stringByAppendingPathComponent: @"My.app"]]);
+    XCTAssertEqual([shownPaths count], [shownRootRows count]);
+
+    NSArray *sortedDefault = [self sortedSnapshots: hiddenRootRows byKey: @"size" ascending: NO];
+    [self assertSelectionRows: hiddenRootRows matchExpectedOrder: sortedDefault];
+
+    NSArray *subRows = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: subID
+                                               searchText: nil scopes: 0 sortDescriptors: nil options: hidden];
+    XCTAssertEqual([subRows count], 2u);
+    NSMutableSet *subNames = [NSMutableSet set];
+    for ( DIXNodeSnapshot *snapshot in subRows )
+        [subNames addObject: snapshot.name];
+    XCTAssertEqualObjects(subNames, ([NSSet setWithObjects: @"a.txt", @"b.txt", nil]));
+
+    NSArray *zoomedPackageRows = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: appID
+                                                         searchText: nil scopes: 0 sortDescriptors: nil options: hidden];
+    XCTAssertEqual([zoomedPackageRows count], 2u);
+    NSMutableSet *zoomedPackageNames = [NSMutableSet set];
+    for ( DIXNodeSnapshot *snapshot in zoomedPackageRows )
+        [zoomedPackageNames addObject: snapshot.name];
+    XCTAssertEqualObjects(zoomedPackageNames, ([NSSet setWithObjects: @"info.plist", @"extra.json", nil]));
+
+    NSArray *kindRows = [self fetchAllSelectionRowsForStore: store kindName: uniqueKind zoomedNodeID: DIXRootNodeID
+                                                 searchText: nil scopes: 0 sortDescriptors: nil options: hidden];
+    XCTAssertGreaterThan([kindRows count], 0u);
+    BOOL foundPlainfile = NO;
+    for ( DIXNodeSnapshot *snapshot in kindRows )
+    {
+        XCTAssertEqualObjects(snapshot.kindName, uniqueKind);
+        if ( [snapshot.name isEqualToString: @"plainfile"] )
+            foundPlainfile = YES;
+    }
+    XCTAssertTrue(foundPlainfile);
+    NSArray *subKindRows = [self fetchAllSelectionRowsForStore: store kindName: uniqueKind zoomedNodeID: subID
+                                                    searchText: nil scopes: 0 sortDescriptors: nil options: hidden];
+    XCTAssertEqual([subKindRows count], 0u);
+
+    NSArray *nameScope = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: DIXRootNodeID
+                                                   searchText: @"secret" scopes: DIXSearchScopeName sortDescriptors: nil options: hidden];
+    XCTAssertEqual([nameScope count], 1u);
+    XCTAssertEqualObjects([[nameScope objectAtIndex: 0] name], @"secret");
+    NSArray *pathScope = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: DIXRootNodeID
+                                                   searchText: @".hidden" scopes: DIXSearchScopePath sortDescriptors: nil options: hidden];
+    XCTAssertEqual([pathScope count], 1u);
+    XCTAssertEqualObjects([[pathScope objectAtIndex: 0] name], @"secret");
+    NSArray *nameOnlyNoPath = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: DIXRootNodeID
+                                                        searchText: @".hidden" scopes: DIXSearchScopeName sortDescriptors: nil options: hidden];
+    XCTAssertEqual([nameOnlyNoPath count], 0u);
+    NSArray *kindScope = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: DIXRootNodeID
+                                                   searchText: uniqueKind scopes: DIXSearchScopeKind sortDescriptors: nil options: hidden];
+    XCTAssertGreaterThan([kindScope count], 0u);
+    for ( DIXNodeSnapshot *snapshot in kindScope )
+        XCTAssertEqualObjects(snapshot.kindName, uniqueKind);
+    NSArray *allScopeCount = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: DIXRootNodeID
+                                                       searchText: uniqueKind scopes: DIXSearchScopeAll sortDescriptors: nil options: hidden];
+    XCTAssertEqual([allScopeCount count], [kindScope count]);
+    NSArray *nameScopeUnique = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: DIXRootNodeID
+                                                        searchText: uniqueKind scopes: DIXSearchScopeName sortDescriptors: nil options: hidden];
+    XCTAssertEqual([nameScopeUnique count], 0u);
+
+    NSArray *unicodeScope = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: DIXRootNodeID
+                                                     searchText: @"CAFÉ" scopes: DIXSearchScopeName sortDescriptors: nil options: hidden];
+    XCTAssertEqual([unicodeScope count], 1u);
+    XCTAssertEqualObjects([[unicodeScope objectAtIndex: 0] name], @"café.txt");
+    NSArray *nfdScope = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: DIXRootNodeID
+                                                 searchText: @"cafe\u0301" scopes: DIXSearchScopeName sortDescriptors: nil options: hidden];
+    XCTAssertEqual([nfdScope count], 1u);
+    XCTAssertEqualObjects([[nfdScope objectAtIndex: 0] name], @"café.txt");
+    NSArray *percentScope = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: DIXRootNodeID
+                                                     searchText: @"%" scopes: DIXSearchScopeName sortDescriptors: nil options: hidden];
+    XCTAssertEqual([percentScope count], 1u);
+    XCTAssertEqualObjects([[percentScope objectAtIndex: 0] name], @"percent%_under.txt");
+    NSArray *underscoreScope = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: DIXRootNodeID
+                                                        searchText: @"_" scopes: DIXSearchScopeName sortDescriptors: nil options: hidden];
+    XCTAssertEqual([underscoreScope count], 1u);
+    XCTAssertEqualObjects([[underscoreScope objectAtIndex: 0] name], @"percent%_under.txt");
+    NSArray *quoteScope = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: DIXRootNodeID
+                                                   searchText: @"quote's" scopes: DIXSearchScopeName sortDescriptors: nil options: hidden];
+    XCTAssertEqual([quoteScope count], 1u);
+    XCTAssertEqualObjects([[quoteScope objectAtIndex: 0] name], @"quote's.txt");
+
+    NSSortDescriptor *nameAsc = [[[NSSortDescriptor alloc] initWithKey: @"displayName" ascending: YES] autorelease];
+    NSArray *nameAscRows = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: DIXRootNodeID
+                                                    searchText: nil scopes: 0 sortDescriptors: @[ nameAsc ] options: hidden];
+    [self assertSelectionRows: nameAscRows matchExpectedOrder: [self sortedSnapshots: hiddenRootRows byKey: @"name" ascending: YES]];
+    NSSortDescriptor *sizeAsc = [[[NSSortDescriptor alloc] initWithKey: @"size" ascending: YES] autorelease];
+    NSArray *sizeAscRows = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: DIXRootNodeID
+                                                    searchText: nil scopes: 0 sortDescriptors: @[ sizeAsc ] options: hidden];
+    [self assertSelectionRows: sizeAscRows matchExpectedOrder: [self sortedSnapshots: hiddenRootRows byKey: @"size" ascending: YES]];
+    NSSortDescriptor *pathAsc = [[[NSSortDescriptor alloc] initWithKey: @"displayPath" ascending: YES] autorelease];
+    NSArray *pathAscRows = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: DIXRootNodeID
+                                                    searchText: nil scopes: 0 sortDescriptors: @[ pathAsc ] options: hidden];
+    [self assertSelectionRows: pathAscRows matchExpectedOrder: [self sortedSnapshots: hiddenRootRows byKey: @"path" ascending: YES]];
+    NSSortDescriptor *kindAsc = [[[NSSortDescriptor alloc] initWithKey: @"kindName" ascending: YES] autorelease];
+    NSArray *kindAscRows = [self fetchAllSelectionRowsForStore: store kindName: nil zoomedNodeID: DIXRootNodeID
+                                                    searchText: nil scopes: 0 sortDescriptors: @[ kindAsc ] options: hidden];
+    [self assertSelectionRows: kindAscRows matchExpectedOrder: [self sortedSnapshots: hiddenRootRows byKey: @"kindName" ascending: YES]];
+
+    DIXQueryToken *cancelled = [store newQueryToken];
+    [cancelled cancel];
+    DIXNodePage *cancelledPage = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchSelectionPageForKindName: nil zoomedNodeID: DIXRootNodeID searchText: nil scopes: 0
+                             sortDescriptors: nil offset: 0 limit: 5 options: hidden token: cancelled
+                                  completion: ^(DIXNodePage *page, NSError *error) { callback(page, error); }];
+    }];
+    XCTAssertTrue(_lastAsyncOnMain);
+    XCTAssertNotNil(cancelledPage);
+    XCTAssertEqual([cancelledPage.rows count], 0u);
+    XCTAssertFalse(cancelledPage.hasMore);
+    XCTAssertNotNil(_lastAsyncError);
+    XCTAssertEqualObjects(_lastAsyncError.domain, DIXScanStoreErrorDomain);
+    XCTAssertEqual(_lastAsyncError.code, DIXScanStoreErrorCancelled);
+
+    [self closeStore: store deleteDatabase: NO];
+}
+
+- (NSUInteger) countTreeMapNodes: (DIXTreeMapNode *) root
+{
+    NSUInteger count = 0;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject: root];
+    while ( [stack count] > 0 )
+    {
+        DIXTreeMapNode *node = [stack lastObject];
+        [stack removeLastObject];
+        count++;
+        [stack addObjectsFromArray: node.children];
+    }
+    return count;
+}
+
+- (void) testStoreTreeMapSnapshotTopKAggregateAndBounds
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *flatDir = [_fixtureRoot stringByAppendingPathComponent: @"flat"];
+    NSString *bigDir = [_fixtureRoot stringByAppendingPathComponent: @"big"];
+    NSString *tinyDir = [_fixtureRoot stringByAppendingPathComponent: @"tiny"];
+    XCTAssertTrue([fm createDirectoryAtPath: flatDir withIntermediateDirectories: YES attributes: nil error: NULL]);
+    XCTAssertTrue([fm createDirectoryAtPath: bigDir withIntermediateDirectories: YES attributes: nil error: NULL]);
+    XCTAssertTrue([fm createDirectoryAtPath: tinyDir withIntermediateDirectories: YES attributes: nil error: NULL]);
+    NSData *tenBytes = [@"0123456789" dataUsingEncoding: NSUTF8StringEncoding];
+    NSData *oneByte = [@"x" dataUsingEncoding: NSUTF8StringEncoding];
+    NSAutoreleasePool *createPool = [[NSAutoreleasePool alloc] init];
+    for ( NSUInteger i = 0; i < 4096; i++ )
+    {
+        NSString *name = [NSString stringWithFormat: @"f%05lu.dat", (unsigned long)i];
+        XCTAssertTrue(DIXTestWriteFile([flatDir stringByAppendingPathComponent: name], tenBytes));
+    }
+    [createPool drain];
+    XCTAssertTrue(DIXTestWriteFile([flatDir stringByAppendingPathComponent: @"small.dat"], oneByte));
+    NSMutableData *bigData = [NSMutableData dataWithLength: 10000];
+    XCTAssertTrue(DIXTestWriteFile([bigDir stringByAppendingPathComponent: @"data.bin"], bigData));
+    XCTAssertTrue(DIXTestWriteFile([tinyDir stringByAppendingPathComponent: @"t.bin"], oneByte));
+
+    NSURL *databaseURL = [self newDatabaseURL];
+    DIXScanStore *store = [self scannedStoreWithDatabaseURL: databaseURL usePhysicalSize: NO showPackageContents: NO];
+    NSString *dbPath = [databaseURL path];
+    NSDictionary *flatRow = DIXTestFindRow(DIXTestFetchRows(dbPath, @"SELECT id, path FROM nodes;", nil),
+        @"path", flatDir);
+    NSDictionary *bigRow = DIXTestFindRow(DIXTestFetchRows(dbPath, @"SELECT id, path FROM nodes;", nil),
+        @"path", bigDir);
+    NSDictionary *tinyRow = DIXTestFindRow(DIXTestFetchRows(dbPath, @"SELECT id, path FROM nodes;", nil),
+        @"path", tinyDir);
+    NSDictionary *appRow = DIXTestFindRow(DIXTestFetchRows(dbPath, @"SELECT id, path FROM nodes;", nil),
+        @"path", [_fixtureRoot stringByAppendingPathComponent: @"My.app"]);
+    XCTAssertNotNil(flatRow);
+    XCTAssertNotNil(bigRow);
+    XCTAssertNotNil(tinyRow);
+    XCTAssertNotNil(appRow);
+    DIXNodeID flatID = (DIXNodeID)[[flatRow objectForKey: @"id"] longLongValue];
+    DIXNodeID bigID = (DIXNodeID)[[bigRow objectForKey: @"id"] longLongValue];
+    DIXNodeID tinyID = (DIXNodeID)[[tinyRow objectForKey: @"id"] longLongValue];
+    DIXNodeID appID = (DIXNodeID)[[appRow objectForKey: @"id"] longLongValue];
+
+    XCTAssertEqual(DIXTreeMapChildLimit, 4096u);
+    XCTAssertEqual(DIXTreeMapMaxNodeCount, 50000u);
+    XCTAssertEqual(DIXTreeMapMinimumNodeArea, 1.0);
+
+    DIXTreeMapOptions noSpecials = DIXTreeMapOptionsMake(DIXViewOptionsMake(NO, NO), NO, NO);
+    DIXQueryToken *token = [store newQueryToken];
+    DIXTreeMapSnapshot *snapshot = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store buildTreeMapSnapshotForRootID: DIXRootNodeID boundsSize: NSMakeSize(100, 100)
+                                     options: noSpecials token: token
+                                  completion: ^(DIXTreeMapSnapshot *s, NSError *error) { callback(s, error); }];
+    }];
+    XCTAssertTrue(_lastAsyncOnMain);
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(snapshot);
+    XCTAssertEqual(snapshot.rootID, DIXRootNodeID);
+    XCTAssertEqual(snapshot.boundsSize.width, 100.0);
+    XCTAssertEqual(snapshot.boundsSize.height, 100.0);
+    XCTAssertNotNil(snapshot.rootNode);
+    XCTAssertNil(snapshot.rootNode.parent);
+    XCTAssertEqual(snapshot.rootNode.rootID, DIXRootNodeID);
+    XCTAssertEqual(snapshot.rootNode.weight, snapshot.rootNode.snapshot.sizeValue);
+    XCTAssertFalse(snapshot.rootNode.isAggregate);
+    XCTAssertFalse(snapshot.rootNode.isSynthetic);
+
+    DIXTreeMapNode *flatNode = [snapshot nodeForNodeID: flatID];
+    XCTAssertNotNil(flatNode);
+    XCTAssertTrue(flatNode.parent == snapshot.rootNode);
+    XCTAssertEqual(flatNode.rootID, DIXRootNodeID);
+    XCTAssertEqual(flatNode.weight, 40961ULL);
+    XCTAssertEqual([flatNode.children count], 4097u);
+    for ( NSUInteger i = 0; i < 4096; i++ )
+    {
+        DIXTreeMapNode *child = [flatNode.children objectAtIndex: i];
+        XCTAssertFalse(child.isAggregate);
+        XCTAssertEqual(child.weight, 10ULL);
+        XCTAssertEqual(child.snapshot.sizeValue, 10ULL);
+        XCTAssertTrue(child.parent == flatNode);
+        NSString *expectedName = [NSString stringWithFormat: @"f%05lu.dat", (unsigned long)i];
+        XCTAssertEqualObjects(child.snapshot.name, expectedName);
+    }
+    DIXTreeMapNode *aggregate = [flatNode.children lastObject];
+    XCTAssertTrue(aggregate.isAggregate);
+    XCTAssertTrue(aggregate.isSynthetic);
+    XCTAssertEqual(aggregate.snapshot.type, DIXNodeTypeAggregate);
+    XCTAssertEqual(aggregate.snapshot.parentID, flatID);
+    XCTAssertEqual(aggregate.snapshot.childCount, 1u);
+    XCTAssertEqual(aggregate.weight, 1ULL);
+    XCTAssertEqual(aggregate.snapshot.sizeValue, 1ULL);
+    XCTAssertEqual([aggregate.children count], 0u);
+    XCTAssertTrue(aggregate.parent == flatNode);
+    XCTAssertNil([snapshot nodeForNodeID: aggregate.snapshot.nodeID]);
+    for ( DIXTreeMapNode *node in [snapshot.nodesByID allValues] )
+        XCTAssertNotEqual(node.snapshot.type, DIXNodeTypeAggregate);
+    XCTAssertGreaterThanOrEqual([snapshot.nodesByID count], 4098u);
+
+    DIXTreeMapNode *bigNode = [snapshot nodeForNodeID: bigID];
+    DIXTreeMapNode *tinyNode = [snapshot nodeForNodeID: tinyID];
+    DIXTreeMapNode *appNode = [snapshot nodeForNodeID: appID];
+    XCTAssertNotNil(bigNode);
+    XCTAssertNotNil(tinyNode);
+    XCTAssertNotNil(appNode);
+    XCTAssertEqual(bigNode.snapshot.childCount, 1u);
+    XCTAssertEqual([bigNode.children count], 1u);
+    XCTAssertEqualObjects([[[bigNode.children objectAtIndex: 0] snapshot] name], @"data.bin");
+    XCTAssertEqual(tinyNode.snapshot.childCount, 1u);
+    XCTAssertEqual([tinyNode.children count], 0u, @"sub-1pt² folder must not load descendants");
+    XCTAssertEqual(appNode.snapshot.childCount, 0u);
+    XCTAssertEqual([appNode.children count], 0u, @"hidden package must be a leaf");
+
+    DIXTreeMapOptions shownOptions = DIXTreeMapOptionsMake(DIXViewOptionsMake(NO, YES), NO, NO);
+    DIXTreeMapSnapshot *shownSnapshot = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store buildTreeMapSnapshotForRootID: DIXRootNodeID boundsSize: NSMakeSize(100, 100)
+                                     options: shownOptions token: token
+                                  completion: ^(DIXTreeMapSnapshot *s, NSError *error) { callback(s, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(shownSnapshot);
+    DIXTreeMapNode *shownApp = [shownSnapshot nodeForNodeID: appID];
+    XCTAssertNotNil(shownApp);
+    XCTAssertEqual(shownApp.snapshot.childCount, 1u);
+    XCTAssertEqual([shownApp.children count], 1u);
+    DIXTreeMapNode *contentsNode = [shownApp.children objectAtIndex: 0];
+    XCTAssertEqualObjects(contentsNode.snapshot.name, @"Contents");
+    XCTAssertEqual(contentsNode.snapshot.childCount, 2u);
+    XCTAssertEqual([contentsNode.children count], 2u);
+
+    DIXTreeMapOptions bothSpecials = DIXTreeMapOptionsMake(DIXViewOptionsMake(NO, NO), YES, YES);
+    DIXTreeMapSnapshot *specialSnapshot = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store buildTreeMapSnapshotForRootID: DIXRootNodeID boundsSize: NSMakeSize(100, 100)
+                                     options: bothSpecials token: token
+                                  completion: ^(DIXTreeMapSnapshot *s, NSError *error) { callback(s, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(specialSnapshot);
+    DIXTreeMapNode *specialRoot = specialSnapshot.rootNode;
+    NSUInteger rootChildCount = [[DIXTestFindRow(DIXTestFetchRows(dbPath, @"SELECT id, child_count FROM nodes WHERE id = 1;", nil), @"id", @1) objectForKey: @"child_count"] unsignedIntegerValue];
+    XCTAssertEqual([specialRoot.children count], rootChildCount + 2);
+    DIXTreeMapNode *otherNode = [specialRoot.children objectAtIndex: rootChildCount];
+    DIXTreeMapNode *freeNode = [specialRoot.children objectAtIndex: rootChildCount + 1];
+    XCTAssertEqual(otherNode.snapshot.nodeID, DIXOtherSpaceNodeID);
+    XCTAssertEqual(otherNode.snapshot.type, DIXNodeTypeOtherSpace);
+    XCTAssertEqual(otherNode.snapshot.parentID, DIXRootNodeID);
+    XCTAssertTrue(otherNode.isSynthetic);
+    XCTAssertFalse(otherNode.isAggregate);
+    XCTAssertEqual(freeNode.snapshot.nodeID, DIXFreeSpaceNodeID);
+    XCTAssertEqual(freeNode.snapshot.type, DIXNodeTypeFreeSpace);
+    XCTAssertEqual(freeNode.snapshot.parentID, DIXRootNodeID);
+    XCTAssertEqual(freeNode.weight, freeNode.snapshot.sizeValue);
+    XCTAssertEqual(otherNode.weight, otherNode.snapshot.sizeValue);
+    XCTAssertGreaterThan(freeNode.weight, 0ULL);
+    XCTAssertEqual(specialRoot.weight, specialRoot.snapshot.sizeValue + otherNode.weight + freeNode.weight);
+    NSNumber *totalCapacity = nil;
+    NSURL *rootURL = [NSURL fileURLWithPath: _fixtureRoot];
+    if ( [rootURL getResourceValue: &totalCapacity forKey: NSURLVolumeTotalCapacityKey error: NULL] && totalCapacity != nil )
+        XCTAssertEqual(specialRoot.weight, [totalCapacity unsignedLongLongValue]);
+    XCTAssertNotNil([specialSnapshot nodeForNodeID: DIXFreeSpaceNodeID]);
+    XCTAssertNotNil([specialSnapshot nodeForNodeID: DIXOtherSpaceNodeID]);
+
+    DIXTreeMapOptions freeOnly = DIXTreeMapOptionsMake(DIXViewOptionsMake(NO, NO), YES, NO);
+    DIXTreeMapSnapshot *freeSnapshot = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store buildTreeMapSnapshotForRootID: DIXRootNodeID boundsSize: NSMakeSize(100, 100)
+                                     options: freeOnly token: token
+                                  completion: ^(DIXTreeMapSnapshot *s, NSError *error) { callback(s, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertEqual([freeSnapshot.rootNode.children count], rootChildCount + 1);
+    XCTAssertEqual([[freeSnapshot.rootNode.children lastObject] snapshot].nodeID, DIXFreeSpaceNodeID);
+    DIXTreeMapOptions otherOnly = DIXTreeMapOptionsMake(DIXViewOptionsMake(NO, NO), NO, YES);
+    DIXTreeMapSnapshot *otherSnapshot = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store buildTreeMapSnapshotForRootID: DIXRootNodeID boundsSize: NSMakeSize(100, 100)
+                                     options: otherOnly token: token
+                                  completion: ^(DIXTreeMapSnapshot *s, NSError *error) { callback(s, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertEqual([otherSnapshot.rootNode.children count], rootChildCount + 1);
+    XCTAssertEqual([[otherSnapshot.rootNode.children lastObject] snapshot].nodeID, DIXOtherSpaceNodeID);
+
+    for ( NSValue *boundsValue in @[ [NSValue valueWithSize: NSMakeSize(0, 0)], [NSValue valueWithSize: NSMakeSize(-10, -20)] ] )
+    {
+        DIXTreeMapSnapshot *emptyBounds = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+            [store buildTreeMapSnapshotForRootID: DIXRootNodeID boundsSize: [boundsValue sizeValue]
+                                         options: noSpecials token: token
+                                      completion: ^(DIXTreeMapSnapshot *s, NSError *error) { callback(s, error); }];
+        }];
+        XCTAssertNil(_lastAsyncError);
+        XCTAssertNotNil(emptyBounds);
+        XCTAssertNotNil(emptyBounds.rootNode);
+        XCTAssertEqual(emptyBounds.rootNode.snapshot.nodeID, DIXRootNodeID);
+        XCTAssertEqual([emptyBounds.rootNode.children count], 0u);
+        XCTAssertEqual([emptyBounds.nodesByID count], 1u);
+        XCTAssertEqual(emptyBounds.rootNode.weight, emptyBounds.rootNode.snapshot.sizeValue);
+    }
+    [self closeStore: store deleteDatabase: NO];
+
+    NSURL *syntheticURL = [self newSyntheticDatabaseWithFolderCount: 100 filesPerFolder: 600 fileSize: 10];
+    DIXScanStore *syntheticStore = [[[DIXScanStore alloc] initWithDatabaseURL: syntheticURL] autorelease];
+    DIXTreeMapSnapshot *largeSnapshot = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [syntheticStore buildTreeMapSnapshotForRootID: DIXRootNodeID boundsSize: NSMakeSize(5000, 5000)
+                                              options: noSpecials token: [syntheticStore newQueryToken]
+                                           completion: ^(DIXTreeMapSnapshot *s, NSError *error) { callback(s, error); }];
+    }];
+    XCTAssertTrue(_lastAsyncOnMain);
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(largeSnapshot);
+    NSUInteger totalRendered = [self countTreeMapNodes: largeSnapshot.rootNode];
+    XCTAssertLessThanOrEqual(totalRendered, DIXTreeMapMaxNodeCount);
+    XCTAssertEqual(totalRendered, DIXTreeMapMaxNodeCount);
+    XCTAssertLessThanOrEqual([largeSnapshot.nodesByID count], DIXTreeMapMaxNodeCount);
+    [self closeStore: syntheticStore deleteDatabase: YES];
+}
+
+- (void) testStoreTempCleanupAndInterruptedQuery
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *databaseURL = [self newDatabaseURL];
+    NSURL *databaseDir = [databaseURL URLByDeletingLastPathComponent];
+    DIXScanStore *store = [self scannedStoreWithDatabaseURL: databaseURL usePhysicalSize: NO showPackageContents: NO];
+    DIXQueryToken *token = [store newQueryToken];
+    DIXNodeSnapshot *root = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchNodeWithID: DIXRootNodeID options: DIXViewOptionsMake(NO, NO) token: token
+                    completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(root);
+    XCTAssertEqual([[store newQueryToken] class], [DIXQueryToken class]);
+    [self closeStore: store deleteDatabase: YES];
+    XCTAssertFalse([fm fileExistsAtPath: [databaseURL path]]);
+    XCTAssertFalse([fm fileExistsAtPath: [databaseDir path]]);
+    DIXNodePage *postDeletePage = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [store fetchChildrenOfNodeID: DIXRootNodeID zoomedNodeID: DIXRootNodeID offset: 0 limit: 5
+                             options: DIXViewOptionsMake(NO, NO) token: token
+                          completion: ^(DIXNodePage *page, NSError *error) { callback(page, error); }];
+    }];
+    XCTAssertNotNil(postDeletePage);
+    XCTAssertEqual([postDeletePage.rows count], 0u);
+    XCTAssertNotNil(_lastAsyncError);
+    XCTAssertEqual(_lastAsyncError.code, DIXScanStoreErrorClosed);
+
+    NSURL *preserveURL = [self newDatabaseURL];
+    NSURL *preserveDir = [preserveURL URLByDeletingLastPathComponent];
+    DIXScanStore *preserveStore = [self scannedStoreWithDatabaseURL: preserveURL usePhysicalSize: NO showPackageContents: NO];
+    DIXNodeSnapshot *preserveRoot = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [preserveStore fetchNodeWithID: DIXRootNodeID options: DIXViewOptionsMake(NO, NO) token: token
+                            completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(preserveRoot);
+    XCTAssertTrue([fm fileExistsAtPath: [preserveURL path]]);
+    NSString *safeCopyPath = [_fixtureRoot stringByAppendingPathComponent: @"safe-store.sqlite"];
+    XCTAssertTrue([fm copyItemAtPath: [preserveURL path] toPath: safeCopyPath error: NULL]);
+    [self closeStore: preserveStore deleteDatabase: NO];
+    XCTAssertTrue([fm fileExistsAtPath: [preserveURL path]]);
+    XCTAssertTrue([fm fileExistsAtPath: [preserveDir path]]);
+    DIXRemoveTempScanDirectory(preserveDir);
+    XCTAssertFalse([fm fileExistsAtPath: [preserveDir path]]);
+
+    DIXScanStore *outsideStore = [[[DIXScanStore alloc] initWithDatabaseURL: [NSURL fileURLWithPath: safeCopyPath]] autorelease];
+    DIXNodeSnapshot *outsideRoot = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [outsideStore fetchNodeWithID: DIXRootNodeID options: DIXViewOptionsMake(NO, NO) token: [outsideStore newQueryToken]
+                           completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
+    }];
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(outsideRoot);
+    [self closeStore: outsideStore deleteDatabase: YES];
+    XCTAssertTrue([fm fileExistsAtPath: _fixtureRoot]);
+    XCTAssertTrue([fm fileExistsAtPath: safeCopyPath], @"closeAndDelete must not remove non-temp paths");
+    [fm removeItemAtPath: safeCopyPath error: NULL];
+
+    NSURL *syntheticURL = [self newSyntheticDatabaseWithFolderCount: 1 filesPerFolder: 30000 fileSize: 10];
+    DIXScanStore *queryStore = [[[DIXScanStore alloc] initWithDatabaseURL: syntheticURL] autorelease];
+    DIXTestCancelAfterToken *cancelToken = [[[DIXTestCancelAfterToken alloc] initWithCancelAfterChecks: 25] autorelease];
+    CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+    DIXNodePage *interruptedPage = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+        [queryStore fetchSelectionPageForKindName: nil zoomedNodeID: DIXRootNodeID searchText: nil scopes: 0
+                                  sortDescriptors: nil offset: 0 limit: 100
+                                          options: DIXViewOptionsMake(NO, NO) token: cancelToken
+                                       completion: ^(DIXNodePage *page, NSError *error) { callback(page, error); }];
+    }];
+    NSTimeInterval elapsed = CFAbsoluteTimeGetCurrent() - start;
+    XCTAssertTrue(_lastAsyncOnMain);
+    XCTAssertNotNil(interruptedPage);
+    XCTAssertEqual([interruptedPage.rows count], 0u);
+    XCTAssertFalse(interruptedPage.hasMore);
+    XCTAssertNotNil(_lastAsyncError);
+    XCTAssertEqual(_lastAsyncError.code, DIXScanStoreErrorCancelled);
+    XCTAssertTrue([cancelToken isCancelled]);
+    XCTAssertGreaterThanOrEqual([cancelToken checkCount], 25);
+    XCTAssertLessThan(elapsed, 5.0);
+    [self closeStore: queryStore deleteDatabase: YES];
+    XCTAssertFalse([fm fileExistsAtPath: [[syntheticURL URLByDeletingLastPathComponent] path]]);
 }
 
 - (void) testNodeSnapshotDisplayFoldersWithAndWithoutRootPath

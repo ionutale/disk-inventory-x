@@ -17,6 +17,11 @@
 }
 
 - (id) initWithItem: (FSItem*) item;
+// Async store value constructor (`fileCount` is also exposed via the legacy
+// `fileCount` getter below).
+- (instancetype) initWithKindName: (NSString *) kindName
+                        fileCount: (NSUInteger) fileCount
+                             size: (unsigned long long) size;
 
 - (void) addItem: (FSItem* )item;
 - (void) removeItem: (FSItem* )item;

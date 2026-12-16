@@ -20,6 +20,20 @@
     return self;
 }
 
+- (instancetype) initWithKindName: (NSString *) kindName
+                        fileCount: (NSUInteger) fileCount
+                             size: (unsigned long long) size
+{
+    self = [super init];
+    if ( self != nil )
+    {
+        _kindName = [kindName copy] ?: [@"" retain];
+        _fileCount = fileCount;
+        _size = size;
+    }
+    return self;
+}
+
 - (void) dealloc
 {
     [_kindName release];
