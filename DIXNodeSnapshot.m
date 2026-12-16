@@ -13,6 +13,18 @@ NSString * const DIXNodeSnapshotIconCacheDidUpdateNotification = @"DIXNodeSnapsh
 
 static NSCache *g_DIXSharedIconCache = nil;
 
+static BOOL DIXSnapshotPathIsWithinRootPath(NSString *path, NSString *rootPath)
+{
+    if ( [path length] == 0 || [rootPath length] == 0 )
+        return NO;
+    if ( [rootPath isEqualToString: @"/"] )
+        return [path hasPrefix: @"/"] && [path length] > 1;
+    if ( [path isEqualToString: rootPath] )
+        return YES;
+    NSString *prefix = [rootPath hasSuffix: @"/"] ? rootPath : [rootPath stringByAppendingString: @"/"];
+    return [path hasPrefix: prefix];
+}
+
 @implementation DIXNodeSnapshot
 
 + (void) initialize
@@ -285,7 +297,7 @@ static NSCache *g_DIXSharedIconCache = nil;
     NSString *parentPath = [_path stringByDeletingLastPathComponent];
     NSFileManager *fm = [NSFileManager defaultManager];
     NSArray *parentComponents = [fm componentsToDisplayForPath: parentPath];
-    if ( _rootPath != nil && [_path hasPrefix: _rootPath] )
+    if ( _rootPath != nil && DIXSnapshotPathIsWithinRootPath(_path, _rootPath) )
     {
         NSArray *rootComponents = [fm componentsToDisplayForPath: _rootPath];
         if ( [rootComponents count] > 0 && [parentComponents count] >= [rootComponents count] )

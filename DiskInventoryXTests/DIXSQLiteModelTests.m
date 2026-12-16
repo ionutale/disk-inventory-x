@@ -202,7 +202,37 @@ static BOOL DIXTestWriteFile(NSString *path, NSData *data)
     return ok;
 }
 
-static const char * const DIXTestFixtureFileContents[] = { "hello", "world!", "top", "secret", "plist", "unicode", "plain", "a", "b" };
+static const char * const DIXTestFixtureFileContents[] = { "hello", "world!", "top", "secret", "plist", "{\"x\":1}", "unicode", "plain", "a", "b" };
+
+static DIXNodeSnapshot *DIXTestFileSnapshot(DIXNodeID nodeID,
+                                            DIXNodeID parentID,
+                                            NSString *name,
+                                            NSString *path,
+                                            NSString *kindName,
+                                            DIXNodeFlags flags,
+                                            unsigned long long logicalSize,
+                                            unsigned long long physicalSize,
+                                            unsigned long long sizeValue,
+                                            NSUInteger childCount,
+                                            DIXNodeID packageAncestorID,
+                                            BOOL insidePackage,
+                                            NSString *rootPath)
+{
+    return [[[DIXNodeSnapshot alloc] initWithNodeID: nodeID
+                                           parentID: parentID
+                                               name: name
+                                               path: path
+                                           kindName: kindName
+                                              flags: flags
+                                        logicalSize: logicalSize
+                                       physicalSize: physicalSize
+                                          sizeValue: sizeValue
+                                         childCount: childCount
+                                  packageAncestorID: packageAncestorID
+                                      insidePackage: insidePackage
+                                               type: DIXNodeTypeFile
+                                           rootPath: rootPath] autorelease];
+}
 
 @interface DIXSQLiteModelTests : XCTestCase
 {
@@ -229,7 +259,7 @@ static const char * const DIXTestFixtureFileContents[] = { "hello", "world!", "t
       withIntermediateDirectories: YES attributes: nil error: NULL];
 
     NSArray *paths = @[ @"sub/a.txt", @"sub/b.txt", @"top.txt", @".hidden/secret",
-                        @"My.app/Contents/info.plist", @"café.txt", @"plainfile",
+                        @"My.app/Contents/info.plist", @"My.app/Contents/extra.json", @"café.txt", @"plainfile",
                         @"a.zzzzunknown", @"b.zzzzunknown" ];
     for ( NSUInteger i = 0; i < [paths count]; i++ )
     {
@@ -297,7 +327,7 @@ static const char * const DIXTestFixtureFileContents[] = { "hello", "world!", "t
     XCTAssertEqualObjects([result.databaseURL path], [databaseURL path]);
     XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath: [databaseURL path]]);
     XCTAssertGreaterThan(progressEvents, 0u);
-    XCTAssertEqual(result.files, 10ULL);
+    XCTAssertEqual(result.files, 11ULL);
     XCTAssertEqual(result.folders, 4ULL);
     XCTAssertEqual(result.skippedCount, 0ULL);
     XCTAssertEqual(result.errorCount, 0ULL);
@@ -310,7 +340,7 @@ static const char * const DIXTestFixtureFileContents[] = { "hello", "world!", "t
         @"SELECT n.id, n.parent_id, n.name, n.path, n.kind_id, k.name AS kind_name, n.flags, "
          "n.logical_size, n.physical_size, n.child_count, n.package_ancestor_id, n.inside_package "
          "FROM nodes n JOIN kinds k ON k.id = n.kind_id ORDER BY n.id;", nil);
-    XCTAssertEqual([rows count], 15u); // root + 4 folders + 10 files
+    XCTAssertEqual([rows count], 16u); // root + 4 folders + 11 files
 
     NSString *rootPath = _fixtureRoot;
     NSDictionary *root = DIXTestFindRow(rows, @"path", rootPath);
@@ -324,10 +354,13 @@ static const char * const DIXTestFixtureFileContents[] = { "hello", "world!", "t
     XCTAssertEqual([[root objectForKey: @"inside_package"] intValue], 0);
 
     NSArray *fileRelativePaths = @[ @"sub/a.txt", @"sub/b.txt", @"top.txt", @".hidden/secret",
-                                    @"My.app/Contents/info.plist", @"café.txt", @"plainfile",
+                                    @"My.app/Contents/info.plist", @"My.app/Contents/extra.json",
+                                    @"café.txt", @"plainfile",
                                     @"a.zzzzunknown", @"b.zzzzunknown", @"link.txt" ];
     unsigned long long fileLogicalSum = 0;
     unsigned long long filePhysicalSum = 0;
+    unsigned long long outsidePackageLogicalSum = 0;
+    unsigned long long outsidePackagePhysicalSum = 0;
     for ( NSString *relative in fileRelativePaths )
     {
         NSString *fullPath = [rootPath stringByAppendingPathComponent: relative];
@@ -352,6 +385,11 @@ static const char * const DIXTestFixtureFileContents[] = { "hello", "world!", "t
         XCTAssertEqual([[row objectForKey: @"physical_size"] unsignedLongLongValue], expectedPhysical, @"%@ physical", relative);
         fileLogicalSum += expectedLogical;
         filePhysicalSum += expectedPhysical;
+        if ( ![relative hasPrefix: @"My.app/Contents/"] )
+        {
+            outsidePackageLogicalSum += expectedLogical;
+            outsidePackagePhysicalSum += expectedPhysical;
+        }
     }
 
     NSDictionary *sub = DIXTestFindRow(rows, @"path", [rootPath stringByAppendingPathComponent: @"sub"]);
@@ -368,7 +406,9 @@ static const char * const DIXTestFixtureFileContents[] = { "hello", "world!", "t
     XCTAssertEqual(([[sub objectForKey: @"flags"] unsignedLongLongValue] & DIXNodeFlagPackage), 0ULL);
 
     NSDictionary *plist = DIXTestFindRow(rows, @"path", [rootPath stringByAppendingPathComponent: @"My.app/Contents/info.plist"]);
+    NSDictionary *extra = DIXTestFindRow(rows, @"path", [rootPath stringByAppendingPathComponent: @"My.app/Contents/extra.json"]);
     XCTAssertNotNil(plist);
+    XCTAssertNotNil(extra);
     unsigned long long appID = DIXTestNodeID(app);
     XCTAssertEqual([[app objectForKey: @"inside_package"] intValue], 0);
     XCTAssertEqualObjects([app objectForKey: @"package_ancestor_id"], [NSNull null]);
@@ -376,6 +416,8 @@ static const char * const DIXTestFixtureFileContents[] = { "hello", "world!", "t
     XCTAssertEqual([[contents objectForKey: @"package_ancestor_id"] unsignedLongLongValue], appID);
     XCTAssertEqual([[plist objectForKey: @"inside_package"] intValue], 1);
     XCTAssertEqual([[plist objectForKey: @"package_ancestor_id"] unsignedLongLongValue], appID);
+    XCTAssertEqual([[extra objectForKey: @"inside_package"] intValue], 1);
+    XCTAssertEqual([[extra objectForKey: @"package_ancestor_id"] unsignedLongLongValue], appID);
     XCTAssertEqual([[sub objectForKey: @"inside_package"] intValue], 0);
     XCTAssertEqualObjects([sub objectForKey: @"package_ancestor_id"], [NSNull null]);
 
@@ -467,23 +509,61 @@ static const char * const DIXTestFixtureFileContents[] = { "hello", "world!", "t
     NSArray<NSDictionary *> *kindStats = DIXTestFetchRows(dbPath,
         @"SELECT kind_id, count_all, logical_all, physical_all, count_no_pkg, logical_no_pkg, physical_no_pkg FROM kind_stats;", nil);
     XCTAssertGreaterThan([kindStats count], 0u);
+    NSMutableDictionary<NSNumber *, NSDictionary *> *statByKindID = [NSMutableDictionary dictionary];
     unsigned long long countAll = 0, logicalAll = 0, physicalAll = 0;
-    unsigned long long countNoPkg = 0, logicalNoPkg = 0;
+    unsigned long long countNoPkg = 0, logicalNoPkg = 0, physicalNoPkg = 0;
     for ( NSDictionary *stat in kindStats )
     {
+        NSNumber *kindID = [NSNumber numberWithLongLong: [[stat objectForKey: @"kind_id"] longLongValue]];
+        [statByKindID setObject: stat forKey: kindID];
         countAll += [[stat objectForKey: @"count_all"] unsignedLongLongValue];
         logicalAll += [[stat objectForKey: @"logical_all"] unsignedLongLongValue];
         physicalAll += [[stat objectForKey: @"physical_all"] unsignedLongLongValue];
         countNoPkg += [[stat objectForKey: @"count_no_pkg"] unsignedLongLongValue];
         logicalNoPkg += [[stat objectForKey: @"logical_no_pkg"] unsignedLongLongValue];
+        physicalNoPkg += [[stat objectForKey: @"physical_no_pkg"] unsignedLongLongValue];
     }
-    XCTAssertEqual(countAll, 10ULL);
+    // My.app contains two files, so hidden-package mode has 9 outside files + package row = 10.
+    XCTAssertEqual(countAll, 11ULL);
     XCTAssertEqual(logicalAll, fileLogicalSum);
     XCTAssertEqual(physicalAll, filePhysicalSum);
     XCTAssertEqual(countNoPkg, 10ULL);
+    XCTAssertLessThan(countNoPkg, countAll);
     unsigned long long appLogical = [[app objectForKey: @"logical_size"] unsignedLongLongValue];
+    unsigned long long appPhysical = [[app objectForKey: @"physical_size"] unsignedLongLongValue];
     unsigned long long plistLogical = [[plist objectForKey: @"logical_size"] unsignedLongLongValue];
-    XCTAssertEqual(logicalNoPkg, fileLogicalSum - plistLogical + appLogical);
+    unsigned long long plistPhysical = [[plist objectForKey: @"physical_size"] unsignedLongLongValue];
+    unsigned long long extraLogical = [[extra objectForKey: @"logical_size"] unsignedLongLongValue];
+    unsigned long long extraPhysical = [[extra objectForKey: @"physical_size"] unsignedLongLongValue];
+    XCTAssertGreaterThan(appLogical, plistLogical);
+    XCTAssertEqual(appLogical, plistLogical + extraLogical);
+    XCTAssertEqual(appPhysical, plistPhysical + extraPhysical);
+    XCTAssertEqual(logicalNoPkg, outsidePackageLogicalSum + appLogical);
+    XCTAssertEqual(physicalNoPkg, outsidePackagePhysicalSum + appPhysical);
+
+    NSNumber *appKindID = [NSNumber numberWithLongLong: [[app objectForKey: @"kind_id"] longLongValue]];
+    NSDictionary *appStat = [statByKindID objectForKey: appKindID];
+    XCTAssertNotNil(appStat);
+    XCTAssertEqual([[appStat objectForKey: @"count_all"] unsignedLongLongValue], 0ULL);
+    XCTAssertEqual([[appStat objectForKey: @"count_no_pkg"] unsignedLongLongValue], 1ULL);
+    XCTAssertEqual([[appStat objectForKey: @"logical_no_pkg"] unsignedLongLongValue], appLogical);
+    XCTAssertEqual([[appStat objectForKey: @"physical_no_pkg"] unsignedLongLongValue], appPhysical);
+
+    NSNumber *plistKindID = [NSNumber numberWithLongLong: [[plist objectForKey: @"kind_id"] longLongValue]];
+    NSDictionary *plistStat = [statByKindID objectForKey: plistKindID];
+    XCTAssertNotNil(plistStat);
+    XCTAssertEqual([[plistStat objectForKey: @"count_no_pkg"] unsignedLongLongValue], 0ULL);
+    XCTAssertGreaterThanOrEqual([[plistStat objectForKey: @"count_all"] unsignedLongLongValue], 1ULL);
+    XCTAssertGreaterThanOrEqual([[plistStat objectForKey: @"logical_all"] unsignedLongLongValue], plistLogical);
+    XCTAssertGreaterThanOrEqual([[plistStat objectForKey: @"physical_all"] unsignedLongLongValue], plistPhysical);
+
+    NSNumber *extraKindID = [NSNumber numberWithLongLong: [[extra objectForKey: @"kind_id"] longLongValue]];
+    NSDictionary *extraStat = [statByKindID objectForKey: extraKindID];
+    XCTAssertNotNil(extraStat);
+    XCTAssertEqual([[extraStat objectForKey: @"count_no_pkg"] unsignedLongLongValue], 0ULL);
+    XCTAssertGreaterThanOrEqual([[extraStat objectForKey: @"count_all"] unsignedLongLongValue], 1ULL);
+    XCTAssertGreaterThanOrEqual([[extraStat objectForKey: @"logical_all"] unsignedLongLongValue], extraLogical);
+    XCTAssertGreaterThanOrEqual([[extraStat objectForKey: @"physical_all"] unsignedLongLongValue], extraPhysical);
 }
 
 - (void) testScannerUnknownUTIKindNameSharedAndRowParity
@@ -837,6 +917,232 @@ static const char * const DIXTestFixtureFileContents[] = { "hello", "world!", "t
     [scanner release];
     [scanPool drain];
     DIXRemoveTempScanDirectory([databaseURL URLByDeletingLastPathComponent]);
+}
+
+- (void) testNodeSnapshotEqualityHashAndCopy
+{
+    DIXNodeSnapshot *original = DIXTestFileSnapshot(42, 1, @"a.txt", @"/tmp/a.txt", @"Text", DIXNodeFlagDirectory,
+                                                    10, 4096, 4096, 2, 0, NO, @"/tmp");
+    DIXNodeSnapshot *sameIdentity = DIXTestFileSnapshot(42, 1, @"renamed.txt", @"/tmp/renamed.txt", @"Other", 0,
+                                                        99, 8192, 99, 0, 7, YES, nil);
+    DIXNodeSnapshot *otherIdentity = DIXTestFileSnapshot(43, 1, @"b.txt", @"/tmp/b.txt", @"Text", 0,
+                                                         10, 4096, 4096, 0, 0, NO, nil);
+    XCTAssertEqualObjects(original, sameIdentity);
+    XCTAssertEqual([original hash], [sameIdentity hash]);
+    XCTAssertNotEqualObjects(original, otherIdentity);
+    XCTAssertNotEqualObjects(original, @"not a snapshot");
+
+    DIXNodeSnapshot *copy = [[original copy] autorelease];
+    XCTAssertTrue(copy == original, @"immutable snapshots copy by retaining self");
+    XCTAssertEqualObjects(copy, original);
+    XCTAssertEqual([copy hash], [original hash]);
+
+    // Special/placeholder/aggregate identity is by type, not node ID/name/size.
+    DIXNodeSnapshot *free1 = [DIXNodeSnapshot freeSpaceItemForParentID: 1 size: 100];
+    DIXNodeSnapshot *free2 = [DIXNodeSnapshot specialItemWithType: DIXNodeTypeFreeSpace parentID: 9 size: 999];
+    DIXNodeSnapshot *other = [DIXNodeSnapshot otherSpaceItemForParentID: 1 size: 100];
+    XCTAssertEqualObjects(free1, free2);
+    XCTAssertEqual([free1 hash], [free2 hash]);
+    XCTAssertNotEqualObjects(free1, other);
+    XCTAssertNotEqualObjects(free1, original);
+
+    DIXNodeSnapshot *placeholder1 = [DIXNodeSnapshot placeholderWithNodeID: -1001 parentID: 1 name: @"Loading 1..."];
+    DIXNodeSnapshot *placeholder2 = [DIXNodeSnapshot placeholderWithNodeID: -1002 parentID: 2 name: @"Loading 2..."];
+    XCTAssertEqualObjects(placeholder1, placeholder2);
+    XCTAssertEqual([placeholder1 hash], [placeholder2 hash]);
+    XCTAssertNotEqualObjects(placeholder1, free1);
+    XCTAssertNotEqualObjects(placeholder1, original);
+
+    DIXNodeSnapshot *aggregate1 = [DIXNodeSnapshot aggregateWithNodeID: -2001 parentID: 1 name: @"10 smaller items" size: 500 childCount: 10];
+    DIXNodeSnapshot *aggregate2 = [DIXNodeSnapshot aggregateWithNodeID: -2002 parentID: 2 name: @"5 smaller items" size: 50 childCount: 5];
+    XCTAssertEqualObjects(aggregate1, aggregate2);
+    XCTAssertEqual([aggregate1 hash], [aggregate2 hash]);
+    XCTAssertNotEqualObjects(aggregate1, placeholder1);
+    XCTAssertNotEqualObjects(aggregate1, free1);
+}
+
+- (void) testNodeSnapshotSpecialPlaceholderAndAggregateFactories
+{
+    DIXNodeSnapshot *free = [DIXNodeSnapshot freeSpaceItemForParentID: 7 size: 12345];
+    XCTAssertEqual(free.nodeID, DIXFreeSpaceNodeID);
+    XCTAssertEqual(free.parentID, 7);
+    XCTAssertEqual(free.type, DIXNodeTypeFreeSpace);
+    XCTAssertTrue(free.isSpecialItem);
+    XCTAssertFalse(free.isPlaceholder);
+    XCTAssertFalse(free.isFolder);
+    XCTAssertFalse(free.isPackage);
+    XCTAssertFalse(free.isAlias);
+    XCTAssertFalse(free.isInaccessible);
+    XCTAssertEqual(free.sizeValue, 12345ULL);
+    XCTAssertEqual(free.logicalSize, 12345ULL);
+    XCTAssertEqual(free.physicalSize, 12345ULL);
+    XCTAssertEqualObjects([free size], [NSNumber numberWithUnsignedLongLong: 12345ULL]);
+    XCTAssertEqual(free.childCount, 0u);
+    XCTAssertEqual(free.flags, 0);
+    XCTAssertEqual(free.packageAncestorID, DIXInvalidNodeID);
+    XCTAssertFalse(free.insidePackage);
+    XCTAssertGreaterThan([[free displayName] length], 0u);
+    XCTAssertEqualObjects([free displayPath], [free displayName]);
+    XCTAssertEqualObjects([free displayFolderName], @"");
+    XCTAssertNil([free fileURL]);
+    XCTAssertNil([free iconWithSize: 16]);
+
+    DIXNodeSnapshot *other = [DIXNodeSnapshot otherSpaceItemForParentID: 8 size: 54321];
+    XCTAssertEqual(other.nodeID, DIXOtherSpaceNodeID);
+    XCTAssertEqual(other.parentID, 8);
+    XCTAssertEqual(other.type, DIXNodeTypeOtherSpace);
+    XCTAssertTrue(other.isSpecialItem);
+    XCTAssertGreaterThan([[other displayName] length], 0u);
+    XCTAssertNotEqualObjects([other displayName], [free displayName]);
+    XCTAssertEqual(other.sizeValue, 54321ULL);
+    XCTAssertNil([other fileURL]);
+
+    DIXNodeSnapshot *placeholder = [DIXNodeSnapshot placeholderWithNodeID: -1001 parentID: 7 name: @"Loading..."];
+    XCTAssertEqual(placeholder.nodeID, -1001);
+    XCTAssertEqual(placeholder.parentID, 7);
+    XCTAssertEqual(placeholder.type, DIXNodeTypePlaceholder);
+    XCTAssertTrue(placeholder.isPlaceholder);
+    XCTAssertTrue(placeholder.isSpecialItem);
+    XCTAssertFalse(placeholder.isFolder);
+    XCTAssertFalse(placeholder.isPackage);
+    XCTAssertFalse(placeholder.isAlias);
+    XCTAssertFalse(placeholder.isInaccessible);
+    XCTAssertEqualObjects(placeholder.name, @"Loading...");
+    XCTAssertEqualObjects([placeholder displayName], @"Loading...");
+    XCTAssertEqualObjects([placeholder displayPath], @"Loading...");
+    XCTAssertEqualObjects([placeholder displayFolderName], @"");
+    XCTAssertEqual(placeholder.sizeValue, 0ULL);
+    XCTAssertEqualObjects([placeholder size], [NSNumber numberWithUnsignedLongLong: 0ULL]);
+    XCTAssertEqual(placeholder.childCount, 0u);
+    XCTAssertNil([placeholder fileURL]);
+
+    DIXNodeSnapshot *aggregate = [DIXNodeSnapshot aggregateWithNodeID: -2001 parentID: 7 name: @"12 smaller items" size: 999 childCount: 12];
+    XCTAssertEqual(aggregate.nodeID, -2001);
+    XCTAssertEqual(aggregate.parentID, 7);
+    XCTAssertEqual(aggregate.type, DIXNodeTypeAggregate);
+    XCTAssertTrue(aggregate.isSpecialItem);
+    XCTAssertFalse(aggregate.isPlaceholder);
+    XCTAssertFalse(aggregate.isFolder);
+    XCTAssertEqualObjects([aggregate displayName], @"12 smaller items");
+    XCTAssertEqualObjects([aggregate displayPath], @"12 smaller items");
+    XCTAssertEqualObjects([aggregate displayFolderName], @"");
+    XCTAssertEqual(aggregate.sizeValue, 999ULL);
+    XCTAssertEqual(aggregate.logicalSize, 999ULL);
+    XCTAssertEqual(aggregate.physicalSize, 999ULL);
+    XCTAssertEqualObjects([aggregate size], [NSNumber numberWithUnsignedLongLong: 999ULL]);
+    XCTAssertEqual(aggregate.childCount, 12u);
+    XCTAssertNil([aggregate fileURL]);
+}
+
+- (void) testNodeSnapshotFlagsSizeFileURLAndIcons
+{
+    NSString *aPath = [_fixtureRoot stringByAppendingPathComponent: @"sub/a.txt"];
+    NSString *bPath = [_fixtureRoot stringByAppendingPathComponent: @"top.txt"];
+    DIXNodeFlags allFlags = DIXNodeFlagDirectory | DIXNodeFlagPackage | DIXNodeFlagAlias | DIXNodeFlagInaccessible;
+    DIXNodeSnapshot *item = DIXTestFileSnapshot(10, 1, @"a.txt", aPath, @"Text", allFlags,
+                                                5, 4096, 8192, 3, 9, YES, _fixtureRoot);
+    XCTAssertEqual(item.nodeID, 10);
+    XCTAssertEqual(item.parentID, 1);
+    XCTAssertEqualObjects(item.name, @"a.txt");
+    XCTAssertEqualObjects(item.path, aPath);
+    XCTAssertEqualObjects(item.kindName, @"Text");
+    XCTAssertEqual(item.flags, allFlags);
+    XCTAssertTrue(item.isFolder);
+    XCTAssertTrue(item.isPackage);
+    XCTAssertTrue(item.isAlias);
+    XCTAssertTrue(item.isInaccessible);
+    XCTAssertFalse(item.isSpecialItem);
+    XCTAssertFalse(item.isPlaceholder);
+    XCTAssertEqual(item.logicalSize, 5ULL);
+    XCTAssertEqual(item.physicalSize, 4096ULL);
+    XCTAssertEqual(item.sizeValue, 8192ULL);
+    XCTAssertEqualObjects([item size], [NSNumber numberWithUnsignedLongLong: 8192ULL]);
+    XCTAssertEqual(item.childCount, 3u);
+    XCTAssertEqual(item.packageAncestorID, 9);
+    XCTAssertTrue(item.insidePackage);
+    XCTAssertEqualObjects(item.rootPath, _fixtureRoot);
+    XCTAssertEqual(item.type, DIXNodeTypeFile);
+
+    NSURL *url = [item fileURL];
+    XCTAssertNotNil(url);
+    XCTAssertTrue([url isFileURL]);
+    XCTAssertEqualObjects([url path], aPath);
+    XCTAssertGreaterThan([[item displayName] length], 0u);
+
+    DIXNodeSnapshot *plain = DIXTestFileSnapshot(11, 1, @"top.txt", bPath, @"Text", 0,
+                                                 0, 0, 0, 0, 0, NO, nil);
+    XCTAssertFalse(plain.isFolder);
+    XCTAssertFalse(plain.isPackage);
+    XCTAssertFalse(plain.isAlias);
+    XCTAssertFalse(plain.isInaccessible);
+    XCTAssertEqualObjects([plain fileURL], [NSURL fileURLWithPath: bPath]);
+    XCTAssertNil(plain.rootPath);
+
+    // Shared standard icon cache keyed by kind + size.
+    DIXNodeSnapshot *aSnapshot = DIXTestFileSnapshot(20, 1, @"a.txt", aPath, @"Text", 0, 5, 4096, 8192, 0, 0, NO, _fixtureRoot);
+    DIXNodeSnapshot *bSnapshot = DIXTestFileSnapshot(21, 1, @"top.txt", bPath, @"Text", 0, 3, 4096, 4096, 0, 0, NO, _fixtureRoot);
+    NSImage *iconA16 = [aSnapshot iconWithSize: 16];
+    NSImage *iconB16 = [bSnapshot iconWithSize: 16];
+    XCTAssertNotNil(iconA16);
+    XCTAssertNotNil(iconB16);
+    XCTAssertEqual(iconA16, iconB16);
+    XCTAssertNotEqual(iconA16, [aSnapshot iconWithSize: 32]);
+}
+
+- (void) testNodeSnapshotDisplayFoldersWithAndWithoutRootPath
+{
+    NSString *subPath = [_fixtureRoot stringByAppendingPathComponent: @"sub"];
+    NSString *filePath = [subPath stringByAppendingPathComponent: @"a.txt"];
+    NSString *topPath = [_fixtureRoot stringByAppendingPathComponent: @"top.txt"];
+    NSString *rootDisplayName = [_fixtureRoot lastPathComponent];
+    NSString *subDisplayName = @"sub";
+
+    DIXNodeSnapshot *root = DIXTestFileSnapshot(DIXRootNodeID, DIXInvalidNodeID, rootDisplayName, _fixtureRoot, @"Folder",
+                                                DIXNodeFlagDirectory, 10, 4096, 10, 3, 0, NO, _fixtureRoot);
+    XCTAssertEqualObjects([root displayFolderName], @"");
+    XCTAssertEqualObjects([root displayPath], [root displayName]);
+
+    DIXNodeSnapshot *directChild = DIXTestFileSnapshot(10, DIXRootNodeID, @"a.txt", filePath, @"Text", 0,
+                                                        3, 4096, 3, 0, 0, NO, _fixtureRoot);
+    NSString *expectedRelativeFolder = [NSString pathWithComponents: @[ rootDisplayName, subDisplayName ]];
+    XCTAssertEqualObjects([directChild displayFolderName], expectedRelativeFolder);
+    XCTAssertEqualObjects([directChild displayPath],
+                          [expectedRelativeFolder stringByAppendingPathComponent: [directChild displayName]]);
+
+    DIXNodeSnapshot *topChild = DIXTestFileSnapshot(11, DIXRootNodeID, @"top.txt", topPath, @"Text", 0,
+                                                    3, 4096, 3, 0, 0, NO, _fixtureRoot);
+    XCTAssertEqualObjects([topChild displayFolderName], rootDisplayName);
+
+    // Without rootPath, displayFolderName falls back to the full displayed parent path.
+    DIXNodeSnapshot *withoutRoot = DIXTestFileSnapshot(12, DIXRootNodeID, @"a.txt", filePath, @"Text", 0,
+                                                       3, 4096, 3, 0, 0, NO, nil);
+    NSArray *fullParentComponents = [[NSFileManager defaultManager] componentsToDisplayForPath: subPath];
+    NSString *expectedFullParent = [NSString pathWithComponents: fullParentComponents];
+    XCTAssertEqualObjects([withoutRoot displayFolderName], expectedFullParent);
+    XCTAssertNotEqualObjects([withoutRoot displayFolderName], expectedRelativeFolder);
+    XCTAssertEqualObjects([withoutRoot displayPath],
+                          [expectedFullParent stringByAppendingPathComponent: [withoutRoot displayName]]);
+
+    // rootPath must match on a path component boundary (/tmp/rootfoo != /tmp/rootfoobar).
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *fooDir = [_fixtureRoot stringByAppendingPathComponent: @"rootfoo"];
+    NSString *foobarDir = [_fixtureRoot stringByAppendingPathComponent: @"rootfoobar"];
+    XCTAssertTrue([fm createDirectoryAtPath: fooDir withIntermediateDirectories: YES attributes: nil error: NULL]);
+    XCTAssertTrue([fm createDirectoryAtPath: foobarDir withIntermediateDirectories: YES attributes: nil error: NULL]);
+    NSString *siblingFilePath = [foobarDir stringByAppendingPathComponent: @"file.txt"];
+    DIXNodeSnapshot *sibling = DIXTestFileSnapshot(20, 1, @"file.txt", siblingFilePath, @"Text", 0,
+                                                   0, 0, 0, 0, 0, NO, fooDir);
+    NSString *expectedSiblingParent = [NSString pathWithComponents:
+                                       [fm componentsToDisplayForPath: foobarDir]];
+    XCTAssertEqualObjects([sibling displayFolderName], expectedSiblingParent);
+    XCTAssertTrue([[sibling displayFolderName] hasSuffix: @"rootfoobar"]);
+    XCTAssertNotEqualObjects([sibling displayFolderName], @"rootfoo");
+
+    // Root path "/" still matches absolute paths.
+    DIXNodeSnapshot *rootSlashChild = DIXTestFileSnapshot(21, 1, @"file.txt", @"/System/file.txt", @"Text", 0,
+                                                          0, 0, 0, 0, 0, NO, @"/");
+    XCTAssertTrue([[rootSlashChild displayFolderName] hasSuffix: @"System"]);
+    XCTAssertFalse([rootSlashChild displayFolderName] == nil);
 }
 
 @end
