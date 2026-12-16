@@ -29,24 +29,21 @@ typedef enum
 	FreeSpaceItem	//free space on volume
 } FSItemType;
 
+@class FSItemAuxiliary;
+
 @interface FSItem : NSObject {
-    // filename for non-root items, full path for the root item
-    NSString *_name;
+    // filename for non-root items, full path for the root item (UTF-8 filesystem bytes)
+    char *_name;
     NSString *_kindName;
-    // lazily populated display values (only for items actually shown in the UI)
-    NSString *_displayName;
-	NSURL *_fileURL;
     FSItem *_parent;	//only valid for non-root items
-	NSMutableDictionary *_icons; //holds icons in various sizes (see iconWithSize:)
-	NSImage *_customIcon;
-	FSItemType _type;
-    NSNumber *_size;
+    NSMutableArray<FSItem*> *_childs;
+    // lazily populated UI-only state (display name, cached URL, custom icon, size, delegate)
+    FSItemAuxiliary *_aux;
 	UInt64 _sizeValue;
 	UInt64 _logicalSize;
 	UInt64 _physicalSize;
+    FSItemType _type;
     UInt32 _flags;
-    NSMutableArray<FSItem*> *_childs;
-	id _delegate;
 }
 
 - (id) initWithPath: (NSString *) path;

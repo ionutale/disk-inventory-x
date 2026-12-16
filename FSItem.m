@@ -18,6 +18,39 @@
 #import <dispatch/dispatch.h>
 #import "NSURL-Extensions.h"
 #import "NTFilePasteboardSource.h"
+#include <string.h>
+#include <stdlib.h>
+
+// Store item names as compact UTF-8 filesystem bytes instead of one NSString object
+// per item; millions of scanned items otherwise spend hundreds of MB on CFString
+// headers and allocator overhead for names that are rarely displayed.
+static char *DIXCopyUTF8Filename(NSString *name)
+{
+    if ( name == nil )
+        return NULL;
+    const char *rep = [name fileSystemRepresentation];
+    if ( rep == NULL )
+        return NULL;
+    return strdup(rep);
+}
+
+static NSString *DIXCreateStringFromUTF8Filename(const char *rep)
+{
+    if ( rep == NULL )
+        return nil;
+    size_t length = strlen(rep);
+    NSString *string = [[NSString alloc] initWithBytes: rep
+                                                length: length
+                                              encoding: NSUTF8StringEncoding];
+    if ( string == nil )
+        string = [[[NSFileManager defaultManager] stringWithFileSystemRepresentation: rep length: length] retain];
+    return string; // retained (+1)
+}
+
+static NSString *DIXStringFromUTF8Filename(const char *rep)
+{
+    return [DIXCreateStringFromUTF8Filename(rep) autorelease];
+}
 
 //for debugging and logging purposes
 unsigned g_fileCount;
@@ -51,7 +84,32 @@ enum
 
 //================ interface FSItem(Private) ======================================================
 
+@interface FSItemAuxiliary : NSObject {
+@public
+    NSString *_displayName;
+    NSURL *_fileURL;
+    NSImage *_customIcon;
+    NSNumber *_size;
+    id _delegate; // weak, not retained
+}
+@end
+
+@implementation FSItemAuxiliary
+- (void) dealloc
+{
+    [_displayName release];
+    [_fileURL release];
+    [_customIcon release];
+    [_size release];
+    [super dealloc];
+}
+@end
+
 @interface FSItem(Private)
+
+- (FSItemAuxiliary *) auxiliaryCreateIfNeeded: (BOOL) create;
+- (NSMutableArray<FSItem*> *) childsCreateIfNeeded;
+- (NSURL *) transientFileURL;
 
 - (id) initWithURL: (NSURL*)url
 			 parent: (FSItem*) parent
@@ -111,7 +169,7 @@ enum
     
     // for the root item we keep the full path in _name; "path" and "name" derive from it
     NSString *path = [url path];
-    _name = [path copy];
+    _name = DIXCopyUTF8Filename(path);
     
     BOOL isDirectory = [url isDirectory];
     if ( isDirectory )
@@ -119,7 +177,6 @@ enum
         _flags |= FSItemFlagDirectory;
         if ( [url isPackage] )
             _flags |= FSItemFlagPackage;
-        _childs = [[NSMutableArray alloc] init];
     }
     else
     {
@@ -164,14 +221,38 @@ enum
 	return self;
 }
 
+- (FSItemAuxiliary *) auxiliaryCreateIfNeeded: (BOOL) create
+{
+    if ( _aux == nil && create )
+        _aux = [[FSItemAuxiliary alloc] init];
+    return (FSItemAuxiliary *)_aux;
+}
+
+- (NSMutableArray<FSItem*> *) childsCreateIfNeeded
+{
+    if ( _childs == nil )
+        _childs = [[NSMutableArray<FSItem*> alloc] init];
+    return _childs;
+}
+
+- (NSURL *) transientFileURL
+{
+    FSItemAuxiliary *aux = (FSItemAuxiliary *)_aux;
+    if ( aux != nil && aux->_fileURL != nil )
+        return aux->_fileURL;
+    return [NSURL fileURLWithPath: [self path]];
+}
+
 - (id) delegate
 {
-	return [self root]->_delegate;
+    FSItemAuxiliary *aux = (FSItemAuxiliary *)[self root]->_aux;
+    return aux != nil ? aux->_delegate : nil;
 }
 
 - (void) setDelegate: (id) delegate
 {
-	_delegate = delegate; //no retain
+    FSItemAuxiliary *aux = [self auxiliaryCreateIfNeeded: YES];
+    aux->_delegate = delegate; //no retain
 }
 
 - (void) dealloc
@@ -182,15 +263,11 @@ enum
 		[_childs release];
 	}
 	
-    [_name release];
+    free(_name);
     [_kindName release];
-    [_displayName release];
-    [_fileURL release];
-	[_size release];
-	[_icons release];
-	[_customIcon release];
+    [_aux release];
     
-    //_parent and _delegate no release!
+    //_parent and delegate (weak) no release!
 	
     [super dealloc];
 }
@@ -211,10 +288,15 @@ enum
 	{
 		// the URL is only created when actually needed (e.g. for the selected item or the info panel)
 		// to avoid keeping an NSURL (and its resource value cache) for every file and folder in memory
-		if ( _fileURL == nil )
-			_fileURL = [[NSURL alloc] initFileURLWithPath: [self path]];
-		
-		return _fileURL;
+        FSItemAuxiliary *aux = (FSItemAuxiliary *)_aux;
+        if ( aux == nil || aux->_fileURL == nil )
+        {
+            NSURL *url = [[NSURL alloc] initFileURLWithPath: [self path]];
+            aux = [self auxiliaryCreateIfNeeded: YES];
+            [aux->_fileURL release];
+            aux->_fileURL = url;
+        }
+		return aux->_fileURL;
 	}
 	else
 		return [[self root] fileURL];
@@ -225,23 +307,29 @@ enum
 	NSAssert( ![self isSpecialItem], @"free and other space items don't habe a NTFileDesc object");
 	
 	[url retain];
-	[_fileURL release];
-	_fileURL = url;
-	[_displayName release];
-	_displayName = nil;
-    if ( _name != nil && ![_name isAbsolutePath] && [url path] != nil )
+    FSItemAuxiliary *aux = [self auxiliaryCreateIfNeeded: YES];
+	[aux->_fileURL release];
+	aux->_fileURL = url;
+	[aux->_displayName release];
+	aux->_displayName = nil;
+    if ( _name != NULL && _name[0] != '/' && [url path] != nil )
     {
-        NSString *newName = [[[url path] lastPathComponent] copy];
+        NSString *newName = [[url path] lastPathComponent];
         if ( newName != nil )
         {
-            [_name release];
-            _name = newName;
+            char *copied = DIXCopyUTF8Filename(newName);
+            if ( copied != NULL )
+            {
+                free(_name);
+                _name = copied;
+            }
         }
     }
     @synchronized( self )
     {
-        [_customIcon release];
-        _customIcon = nil;
+        aux = (FSItemAuxiliary *)_aux;
+        [aux->_customIcon release];
+        aux->_customIcon = nil;
         _flags &= ~(1 << 3);
     }
     if ( _childs != nil )
@@ -253,10 +341,14 @@ enum
 
 - (void) invalidateCachedPathsRecursively
 {
-    [_fileURL release];
-    _fileURL = nil;
-    [_displayName release];
-    _displayName = nil;
+    FSItemAuxiliary *aux = (FSItemAuxiliary *)_aux;
+    if ( aux != nil )
+    {
+        [aux->_fileURL release];
+        aux->_fileURL = nil;
+        [aux->_displayName release];
+        aux->_displayName = nil;
+    }
     if ( _childs != nil )
     {
         for ( FSItem *child in _childs )
@@ -341,7 +433,7 @@ enum
 {
 	if ( ![self isSpecialItem] )
 	{
-		return [[self fileURL] isAliasOrSymbolicLink];
+		return [[self transientFileURL] isAliasOrSymbolicLink];
 	}
 	else
 		return NO;
@@ -349,7 +441,7 @@ enum
 
 - (BOOL) exists
 {
-	return [[self fileURL] stillExists];
+	return [[self transientFileURL] stillExists];
 }
 
 - (BOOL) isInaccessible
@@ -371,11 +463,11 @@ enum
 	if ( [self isSpecialItem] )
 		return nil;
 
-    NSNumber *sizeKey = [NSNumber numberWithUnsignedInt: iconSize];
     @synchronized( self )
     {
-        if ( _customIcon != nil )
-            return _customIcon;
+        FSItemAuxiliary *aux = (FSItemAuxiliary *)_aux;
+        if ( aux != nil && aux->_customIcon != nil )
+            return aux->_customIcon;
         if ( (_flags & (1 << 3)) == 0 ) // custom-icon check started
         {
             _flags |= (1 << 3);
@@ -391,13 +483,9 @@ enum
                     {
                         @synchronized( self )
                         {
-                            if ( _customIcon == nil )
-                            {
-                                _customIcon = [customIcon retain];
-                                if ( _icons == nil )
-                                    _icons = [[NSMutableDictionary alloc] init];
-                                [_icons setObject: _customIcon forKey: sizeKey];
-                            }
+                            FSItemAuxiliary *aux = [self auxiliaryCreateIfNeeded: YES];
+                            if ( aux->_customIcon == nil )
+                                aux->_customIcon = [customIcon retain];
                         }
                         dispatch_async( dispatch_get_main_queue(), ^{
                             [[NSNotificationCenter defaultCenter] postNotificationName: FSItemIconCacheDidUpdateNotification
@@ -433,14 +521,14 @@ enum
 - (NSEnumerator *) childEnumerator
 {
 	if ( ![self isSpecialItem] )
-		return [_childs objectEnumerator];
+		return _childs != nil ? [_childs objectEnumerator] : nil;
 	else
 		return nil;
 }
 
 - (FSItem*) childAtIndex: (unsigned) index
 {
-	if ( ![self isSpecialItem] )
+	if ( ![self isSpecialItem] && _childs != nil )
 		return [_childs objectAtIndex: index];
 	else
 		return nil;
@@ -449,14 +537,14 @@ enum
 - (unsigned) childCount
 {
 	if ( ![self isSpecialItem] )
-		return [_childs count];
+		return _childs != nil ? (unsigned)[_childs count] : 0;
 	else
 		return 0;
 }
 
 - (NSUInteger) indexOfChild: (FSItem*) child
 {
-    if ( [self isSpecialItem] || child == nil )
+    if ( [self isSpecialItem] || child == nil || _childs == nil )
         return NSNotFound;
     return [_childs indexOfObjectIdenticalTo: child];
 }
@@ -464,6 +552,8 @@ enum
 - (void) removeChild: (FSItem*) child updateParent: (BOOL) updateParent
 {
 	NSAssert( ![self isSpecialItem], @"removeChild is illegal call for special item" );
+	if ( _childs == nil )
+		return;
 	
 	NSUInteger index = [_childs indexOfObjectIdenticalTo: child];
 	if ( index != NSNotFound )
@@ -474,8 +564,15 @@ enum
 		[self setSizeValue: myNewSize];
 		
 		[_childs removeObjectAtIndex: index];
+        if ( [_childs count] == 0 )
+        {
+            [_childs release];
+            _childs = nil;
+        }
         child->_parent = nil;
-        child->_delegate = nil;
+        FSItemAuxiliary *childAux = (FSItemAuxiliary *)child->_aux;
+        if ( childAux != nil )
+            childAux->_delegate = nil;
 		
 		if ( updateParent && ![self isRoot] )
 			[[self parent] childChanged: self oldSize: myOldSize newSize: myNewSize];
@@ -489,7 +586,7 @@ enum
 	[newChild setParent: self];
 	
 	//insert child sorted by size
-	[_childs insertObject: newChild inArraySortedUsingSelector: @selector(compareSizeDescendingly:)];
+	[[self childsCreateIfNeeded] insertObject: newChild inArraySortedUsingSelector: @selector(compareSizeDescendingly:)];
 	
 	[self setSizeValue: [self sizeValue] + [newChild sizeValue]];
 	
@@ -533,11 +630,10 @@ enum
 
 - (NSNumber*) size
 {
-	if ( _size == nil )
-		//_size = [[NSNumber alloc] initWithUnsignedLongLong: [[self fileDesc] size]];
-		_size = [[NSNumber alloc] initWithUnsignedLongLong: _sizeValue];
-	
-    return _size;
+    FSItemAuxiliary *aux = (FSItemAuxiliary *)_aux;
+	if ( aux != nil && aux->_size != nil )
+        return aux->_size;
+    return [NSNumber numberWithUnsignedLongLong: _sizeValue];
 }
 
 - (unsigned long long) sizeValue
@@ -554,11 +650,14 @@ enum
 		case FileFolderItem:
 			if ( [self isFolder] )
 			{
-				unsigned i = (unsigned)[_childs count];
-				while ( i-- )
-					size += [[_childs objectAtIndex: i] sizeValue];
-				
-				[_childs sortUsingSelector: @selector(compareSizeDescendingly:)];
+				if ( _childs != nil )
+				{
+					unsigned i = (unsigned)[_childs count];
+					while ( i-- )
+						size += [[_childs objectAtIndex: i] sizeValue];
+
+					[_childs sortUsingSelector: @selector(compareSizeDescendingly:)];
+				}
 			}
 			else
 			{
@@ -615,8 +714,11 @@ enum
 			
 			if ( ![node isSpecialItem] && [node isFolder] )
 			{
-				for ( unsigned i = 0; i < [node->_childs count]; i++ )
-					[stack addObject: [node->_childs objectAtIndex: i]];
+				if ( node->_childs != nil )
+				{
+					for ( unsigned i = 0; i < [node->_childs count]; i++ )
+						[stack addObject: [node->_childs objectAtIndex: i]];
+				}
 			}
 		}
 		
@@ -682,10 +784,25 @@ enum
         }
     }
     
-    // fall back to the localized type description provided by the file system
+    // Fall back to the localized type description provided by the file system.
+    // Do not go through -fileURL here: that caches an NSURL (and its resource-value
+    // cache) on every scanned item whose UTI has no description, which costs hundreds
+    // of bytes per unknown file. Use a transient URL and share the resulting kind
+    // name through g_kindNameDictionary for subsequent items with the same UTI.
     NSString *kindName = url != nil ? [url getStringValue: NSURLLocalizedTypeDescriptionKey] : nil;
     if ( kindName == nil )
-        kindName = [[self fileURL] getStringValue: NSURLLocalizedTypeDescriptionKey];
+    {
+        NSURL *fallbackURL = [NSURL fileURLWithPath: [self path]];
+        kindName = [fallbackURL getStringValue: NSURLLocalizedTypeDescriptionKey];
+    }
+
+    if ( kindName != nil && uti != nil )
+    {
+        @synchronized( g_kindNameDictionary )
+        {
+            [g_kindNameDictionary setObject: kindName forKey: uti];
+        }
+    }
     
     [self setKindNameString: kindName];
 }
@@ -698,7 +815,7 @@ enum
 	if ( [delegate respondsToSelector: @selector(fsItemShouldIgnoreCreatorCode:)] )
 		ignoreCreatorCode = [delegate fsItemShouldIgnoreCreatorCode: self];
 	
-	NSURL *url = [self fileURL];
+	NSURL *url = [self transientFileURL];
 	[self setKindStringFromUTI: [url UTI] fallbackURL: url];
 }
 
@@ -777,7 +894,7 @@ enum
 	
 	[kindNameKey release];
  */
-    NSURL *url = [self fileURL];
+    NSURL *url = [self transientFileURL];
     [self setKindStringFromUTI: [url UTI] fallbackURL: url];
     
     //let our childs do the same
@@ -796,7 +913,7 @@ enum
 		case FileFolderItem:
 			if ( [self isRoot] )
 				return [[self fileURL] cachedName];
-			return _name;
+			return DIXStringFromUTF8Filename(_name);
 		case FreeSpaceItem:
 			return @"FreeSpaceItem";
 		case OtherSpaceItem:
@@ -812,7 +929,7 @@ enum
 	if ( ![self isSpecialItem] )
 	{
 		if ( [self isRoot] ) 
-			return _name;
+			return DIXStringFromUTF8Filename(_name);
 		else
 		{
 			//parent path + "/" + name
@@ -840,9 +957,10 @@ enum
 //display string for name (with or without extension; localized file names)
 - (NSString *) searchDisplayName
 {
-    if ( _displayName != nil )
-        return _displayName;
-    return _name != nil ? _name : @"";
+    FSItemAuxiliary *aux = (FSItemAuxiliary *)_aux;
+    if ( aux != nil && aux->_displayName != nil )
+        return aux->_displayName;
+    return DIXStringFromUTF8Filename(_name) ?: @"";
 }
 
 - (NSString *) displayName
@@ -851,7 +969,8 @@ enum
 	{
 		case FileFolderItem:
         {
-            if ( _displayName == nil )
+            FSItemAuxiliary *aux = (FSItemAuxiliary *)_aux;
+            if ( aux == nil || aux->_displayName == nil )
             {
                 NSURL *url = [NSURL fileURLWithPath: [self path]];
                 NSString *name = [url getStringValue: NSURLLocalizedNameKey];
@@ -859,9 +978,11 @@ enum
                     name = [self name];
                 if ( name == nil )
                     name = @"";
-                _displayName = [name copy];
+                aux = [self auxiliaryCreateIfNeeded: YES];
+                if ( aux->_displayName == nil )
+                    aux->_displayName = [name copy];
             }
-			return _displayName;
+			return aux->_displayName;
         }
 		case FreeSpaceItem:
 			return NSLocalizedString( @"free space on drive", @"" );
@@ -914,6 +1035,21 @@ enum
 	
 	//if both FSItems have the same size, order by their names
 	//(we don't use displayName here as this may result in a call to "LSCopyDisplayNameForRef")
+    if ( ![self isSpecialItem] && ![other isSpecialItem] && ![self isRoot] && ![other isRoot] )
+    {
+        NSString *myName = DIXCreateStringFromUTF8Filename(_name);
+        NSString *otherName = DIXCreateStringFromUTF8Filename(other->_name);
+        NSComparisonResult result = NSOrderedSame;
+        if ( myName != nil && otherName != nil )
+            result = [myName compareAsFilesystemName: otherName];
+        else if ( myName != nil )
+            result = NSOrderedDescending;
+        else if ( otherName != nil )
+            result = NSOrderedAscending;
+        [myName release];
+        [otherName release];
+        return result;
+    }
 	return [[self name] compareAsFilesystemName: [other name]];
 }
 
@@ -1086,15 +1222,14 @@ enum
     _type = FileFolderItem;
     _parent = parent;
     if ( parent != nil )
-        [parent->_childs addObject: self];
+        [[parent childsCreateIfNeeded] addObject: self];
     
-    _name = [name copy];
+    _name = DIXCopyUTF8Filename(name);
     if ( isFolder )
     {
         _flags |= FSItemFlagDirectory;
         if ( isPackage )
             _flags |= FSItemFlagPackage;
-        _childs = [[NSMutableArray<FSItem*> alloc] init];
     }
     else
     {
@@ -1125,7 +1260,7 @@ enum
     _parent = parent;	//no retain
     
     if ( parent != nil )
-        [parent->_childs addObject: self];
+        [[parent childsCreateIfNeeded] addObject: self];
     
     //_hash = 0;	//will be generated on demand (see FSItem.hash)
 	
@@ -1134,7 +1269,7 @@ enum
     NSString *name = [url getStringValue: NSURLNameKey];
     if ( name == nil )
         name = [url lastPathComponent];
-    _name = [name copy];
+    _name = DIXCopyUTF8Filename(name);
 	
 	BOOL isFolder = [url isDirectory];
     if ( isFolder )
@@ -1142,7 +1277,6 @@ enum
         _flags |= FSItemFlagDirectory;
         if ( [url isPackage] )
             _flags |= FSItemFlagPackage;
-        _childs = [[NSMutableArray<FSItem*> alloc] init];
     }
     else
     {
@@ -1166,20 +1300,31 @@ enum
     // A standalone root item stores its full path in _name. If it is being
     // inserted below a parent (e.g. after refreshing a subfolder), convert
     // that to the item's own name so path/name calculations remain correct.
-    if ( parent != nil && _parent == nil && _name != nil && [_name isAbsolutePath] )
+    if ( parent != nil && _parent == nil && _name != NULL && _name[0] == '/' )
     {
-        NSString *newName = [[_name lastPathComponent] copy];
-        [_name release];
-        _name = newName;
-        [_displayName release];
-        _displayName = nil;
-        [_fileURL release];
-        _fileURL = nil;
+        NSString *oldPath = DIXStringFromUTF8Filename(_name);
+        NSString *newName = [oldPath lastPathComponent];
+        char *copied = DIXCopyUTF8Filename(newName);
+        if ( copied != NULL )
+        {
+            free(_name);
+            _name = copied;
+        }
+        FSItemAuxiliary *aux = (FSItemAuxiliary *)_aux;
+        if ( aux != nil )
+        {
+            [aux->_displayName release];
+            aux->_displayName = nil;
+            [aux->_fileURL release];
+            aux->_fileURL = nil;
+        }
     }
     
 	_parent = parent; //weak reference (parents owns us)
 	
-	_delegate = nil; //we use our parent's delegate
+    FSItemAuxiliary *aux = (FSItemAuxiliary *)_aux;
+    if ( aux != nil )
+        aux->_delegate = nil; //we use our parent's delegate
 	
 	//_hash = 0; //our hash is now invalid as it depends on the path
 }
@@ -1187,6 +1332,9 @@ enum
 - (void) onParentDealloc
 {
 	_parent = nil;
+    FSItemAuxiliary *aux = (FSItemAuxiliary *)_aux;
+    if ( aux != nil )
+        aux->_delegate = nil;
 }
 
 - (void) loadChildrenAndSetKindStrings: (BOOL) setKindStrings
@@ -1205,7 +1353,7 @@ enum
     }
 
     [_childs release];
-    _childs = [[NSMutableArray alloc] init];
+    _childs = nil;
 
     //should the kind strings of our childs should be set initially?
 	//this an optimization
@@ -1392,20 +1540,25 @@ enum
 {
 	NSParameterAssert( newSize != nil );
 	
-	if ( _size != newSize )
+    FSItemAuxiliary *aux = [self auxiliaryCreateIfNeeded: YES];
+	if ( aux->_size != newSize )
 	{
-		[_size release];
-		_size = [newSize retain];
+		[aux->_size release];
+		aux->_size = [newSize retain];
 		
-		_sizeValue = [_size unsignedLongLongValue];
+		_sizeValue = [aux->_size unsignedLongLongValue];
 	}
 }
 
 - (void) setSizeValue: (unsigned long long) newSize
 {
 	_sizeValue = newSize;
-	[_size release];
-	_size = nil;
+    FSItemAuxiliary *aux = (FSItemAuxiliary *)_aux;
+    if ( aux != nil )
+    {
+        [aux->_size release];
+        aux->_size = nil;
+    }
 }
 
 - (void) childChanged: (FSItem*) child

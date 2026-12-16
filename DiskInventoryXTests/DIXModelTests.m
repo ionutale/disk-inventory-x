@@ -6,6 +6,8 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <limits.h>
+#include <mach/mach.h>
+#include <malloc/malloc.h>
 #import "FSItem.h"
 #import "FSItem-Utilities.h"
 #import "FileSystemDoc.h"
@@ -26,6 +28,16 @@
 @end
 
 extern BOOL g_testCancelLoadingPanel;
+
+
+static uint64_t DIXPhysicalFootprint(void)
+{
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if ( task_info( mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count ) == KERN_SUCCESS )
+        return info.phys_footprint;
+    return 0;
+}
 
 @interface DIXModelTests : XCTestCase
 {
@@ -673,6 +685,64 @@ extern BOOL g_testCancelLoadingPanel;
     XCTAssertEqual([scanned count], (NSUInteger)(result.files + result.folders + 1));
 }
 
+
+- (void) testScannerMemoryFootprint
+{
+    if ( getenv( "DIX_RUN_MEMORY_BENCHMARK" ) == NULL )
+        return;
+    NSUInteger totalFiles = 50000;
+    const char *envFiles = getenv( "DIX_BENCHMARK_FILES" );
+    if ( envFiles != NULL && strtoul( envFiles, NULL, 10 ) > 0 )
+        totalFiles = strtoul( envFiles, NULL, 10 );
+    NSUInteger dirs = MIN( (NSUInteger)50, totalFiles );
+    NSUInteger perDir = totalFiles / dirs;
+    NSUInteger actualFiles = dirs * perDir;
+    NSString *benchPath = [_fixtureRoot stringByAppendingPathComponent: @"membench"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath: benchPath withIntermediateDirectories: YES attributes: nil error: NULL];
+    const char *exts[] = { "txt", "d", "zzzzunknown", "o", "json" };
+    for ( NSUInteger d = 0; d < dirs; d++ )
+    {
+        NSString *dirPath = [benchPath stringByAppendingPathComponent: [NSString stringWithFormat: @"d%02lu", (unsigned long)d]];
+        [fm createDirectoryAtPath: dirPath withIntermediateDirectories: YES attributes: nil error: NULL];
+        const char *dirRep = [dirPath fileSystemRepresentation];
+        for ( NSUInteger i = 0; i < perDir; i++ )
+        {
+            char filePath[PATH_MAX];
+            snprintf( filePath, sizeof(filePath), "%s/f%05lu.%s", dirRep, (unsigned long)i, exts[i % 5] );
+            int fd = open( filePath, O_CREAT | O_WRONLY | O_TRUNC, 0644 );
+            if ( fd >= 0 )
+            {
+                write( fd, "x", 1 );
+                close( fd );
+            }
+        }
+    }
+    NSUInteger totalItems = actualFiles + dirs + 1;
+    uint64_t before = DIXPhysicalFootprint();
+    malloc_statistics_t mallocBefore = {0};
+    malloc_zone_statistics(malloc_default_zone(), &mallocBefore);
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    DirectoryScanner *scanner = [[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: benchPath]
+                                                         usePhysicalSize: NO
+                                                      showPackageContents: NO];
+    ScanResult *result = [scanner scanWithProgressHandler: nil];
+    XCTAssertEqual( (NSUInteger)result.files, actualFiles );
+    uint64_t after = DIXPhysicalFootprint();
+    malloc_statistics_t mallocAfter = {0};
+    malloc_zone_statistics(malloc_default_zone(), &mallocAfter);
+    uint64_t delta = after > before ? after - before : 0;
+    uint64_t mallocDelta = mallocAfter.size_in_use > mallocBefore.size_in_use ? mallocAfter.size_in_use - mallocBefore.size_in_use : 0;
+    unsigned long blocksDelta = mallocAfter.blocks_in_use > mallocBefore.blocks_in_use ? mallocAfter.blocks_in_use - mallocBefore.blocks_in_use : 0;
+    NSLog( @"DIXScannerMemory items=%lu footprint_delta=%.1fMB (%.1f B/item) malloc_live=%.1fMB (%.1f B/item, %lu blocks, %.1f blocks/item)",
+          (unsigned long)totalItems, delta / (1024.0 * 1024.0), (double)delta / (double)totalItems,
+          mallocDelta / (1024.0 * 1024.0), (double)mallocDelta / (double)totalItems,
+          blocksDelta, (double)blocksDelta / (double)totalItems );
+    XCTAssertLessThan( (double)mallocDelta / (double)totalItems, 180.0, @"Scanned item memory regressed" );
+    [scanner release];
+    [pool drain];
+}
+
 - (void) testDirectoryScannerPhysicalSizeParity
 {
     FSItem *referenceRoot = [[[FSItem alloc] initWithPath: _fixtureRoot] autorelease];
@@ -886,6 +956,31 @@ extern BOOL g_testCancelLoadingPanel;
     [defaults removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
 }
 
+- (void) testScannerDoesNotRetainFileURLsForUnknownTypes
+{
+    NSString *name1 = @"unknown-a.zzzzunknown";
+    NSString *name2 = @"unknown-b.zzzzunknown";
+    [[@"a" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [_fixtureRoot stringByAppendingPathComponent: name1] atomically: NO];
+    [[@"b" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [_fixtureRoot stringByAppendingPathComponent: name2] atomically: NO];
+
+    DirectoryScanner *scanner = [[[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: _fixtureRoot]
+                                                           usePhysicalSize: NO
+                                                        showPackageContents: NO] autorelease];
+    ScanResult *result = [scanner scanWithProgressHandler: nil];
+    FSItem *item1 = [self findRelativePath: name1 inItem: result.rootItem];
+    FSItem *item2 = [self findRelativePath: name2 inItem: result.rootItem];
+    XCTAssertNotNil(item1);
+    XCTAssertNotNil(item2);
+
+    Ivar auxIvar = class_getInstanceVariable([FSItem class], "_aux");
+    XCTAssertNotNil(auxIvar);
+    XCTAssertTrue(object_getIvar(item1, auxIvar) == nil);
+    XCTAssertTrue(object_getIvar(item2, auxIvar) == nil);
+    XCTAssertNotNil([item1 kindName]);
+    XCTAssertEqualObjects([item1 kindName], [item2 kindName]);
+    XCTAssertTrue([item1 kindName] == [item2 kindName]);
+}
+
 - (void) testSharedIconCache
 {
     FSItem *root = [self scanFixture];
@@ -903,10 +998,9 @@ extern BOOL g_testCancelLoadingPanel;
     XCTAssertEqual(iconA16, iconTop16);
     XCTAssertNotEqual(iconA16, [a iconWithSize: 32]);
 
-    // standard icons must not allocate per-item icon storage
-    Ivar iconsIvar = class_getInstanceVariable([FSItem class], "_icons");
-    XCTAssertTrue(object_getIvar(a, iconsIvar) == nil);
-    XCTAssertTrue(object_getIvar(top, iconsIvar) == nil);
+    // standard icons must not allocate per-item icon storage; compact node layout stays small
+    XCTAssertTrue(class_getInstanceVariable([FSItem class], "_icons") == NULL);
+    XCTAssertLessThanOrEqual(class_getInstanceSize([FSItem class]), (size_t)88);
 
 
 }

@@ -258,11 +258,15 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
     
     for ( ;; )
     {
+        NSAutoreleasePool *iterationPool = [[NSAutoreleasePool alloc] init];
         [condition lock];
         BOOL done = finished;
         [condition unlock];
         if ( done )
+        {
+            [iterationPool drain];
             break;
+        }
         
         if ( [_progressController cancelPressed] )
             [scanner requestCancel];
@@ -296,6 +300,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
         }
         
         [_progressController processEvents];
+        [iterationPool drain];
         usleep(50000);
     }
     [sizeFormatter release];
@@ -1067,60 +1072,65 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
     _lazyAllKindItems = nil;
 }
 
-- (void) buildLazyKindItemCachesIfNeeded
+- (void) collectItemsIntoSet: (NSMutableSet *) items matchingKindName: (NSString *) kindName
 {
-    if ( _lazyAllKindItems != nil && _lazyKindItemsByKind != nil )
-        return;
-    NSMutableDictionary *byKind = [NSMutableDictionary dictionary];
-    NSMutableSet *allItems = [NSMutableSet set];
     FSItem *root = [self zoomedItem];
-    if ( root != nil )
+    if ( root == nil )
+        return;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject: root];
+    while ( [stack count] > 0 )
     {
-        NSMutableArray *stack = [NSMutableArray arrayWithObject: root];
-        while ( [stack count] > 0 )
+        FSItem *item = [stack lastObject];
+        [stack removeLastObject];
+        if ( [self itemIsNode: item] )
         {
-            FSItem *item = [stack lastObject];
-            [stack removeLastObject];
-            if ( [self itemIsNode: item] )
+            for ( unsigned i = 0; i < [item childCount]; i++ )
+                [stack addObject: [item childAtIndex: i]];
+        }
+        else
+        {
+            if ( kindName == nil )
             {
-                for ( unsigned i = 0; i < [item childCount]; i++ )
-                    [stack addObject: [item childAtIndex: i]];
+                [items addObject: item];
             }
             else
             {
-                [allItems addObject: item];
                 NSString *itemKind = [item kindName];
                 if ( itemKind == nil )
                     itemKind = @"";
-                NSMutableSet *kindSet = [byKind objectForKey: itemKind];
-                if ( kindSet == nil )
-                {
-                    kindSet = [NSMutableSet set];
-                    [byKind setObject: kindSet forKey: itemKind];
-                }
-                [kindSet addObject: item];
+                if ( [itemKind isEqualToString: kindName] )
+                    [items addObject: item];
             }
         }
     }
-    [_lazyKindItemsByKind release];
-    _lazyKindItemsByKind = [byKind mutableCopy];
-    [_lazyAllKindItems release];
-    _lazyAllKindItems = [allItems copy];
 }
 
 - (NSSet *) itemsForKind: (NSString *) kindName
 {
     if ( kindName == nil )
         return [NSSet set];
-    [self buildLazyKindItemCachesIfNeeded];
+    if ( _lazyKindItemsByKind == nil )
+        _lazyKindItemsByKind = [[NSMutableDictionary alloc] init];
     NSSet *items = [_lazyKindItemsByKind objectForKey: kindName];
-    return items != nil ? items : [NSSet set];
+    if ( items != nil )
+        return items;
+    NSMutableSet *collected = [NSMutableSet set];
+    [self collectItemsIntoSet: collected matchingKindName: kindName];
+    NSSet *snapshot = [collected copy];
+    [_lazyKindItemsByKind setObject: snapshot forKey: kindName];
+    [snapshot release];
+    return snapshot;
 }
 
 - (NSSet *) allItemsForKindStatistics
 {
-    [self buildLazyKindItemCachesIfNeeded];
-    return _lazyAllKindItems != nil ? _lazyAllKindItems : [NSSet set];
+    if ( _lazyAllKindItems == nil )
+    {
+        NSMutableSet *collected = [NSMutableSet set];
+        [self collectItemsIntoSet: collected matchingKindName: nil];
+        _lazyAllKindItems = [collected copy];
+    }
+    return _lazyAllKindItems;
 }
 
 - (FileTypeColors*) fileTypeColors
