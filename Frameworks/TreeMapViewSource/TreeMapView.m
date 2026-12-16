@@ -31,6 +31,7 @@ NSString *TMVTouchedItem = @"TreeMapViewTouchedItem"; //key for touched item in 
 - (NSString *) accessibilityLabelForItem: (id) item;
 - (void) activateSelectedRenderer;
 - (void) invalidateAccessibilityElements;
+- (BOOL) canSelectItem: (id) item;
 
 @end
 
@@ -76,6 +77,8 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
     if ( _treeMapView == nil || _renderer == nil )
         return NO;
     id item = [_renderer item];
+    if ( ![_treeMapView canSelectItem: item] )
+        return NO;
     id delegate = [_treeMapView delegate];
     if ( item != nil && [delegate respondsToSelector: @selector(treeMapView:activateItem:)] )
         [delegate treeMapView: _treeMapView activateItem: item];
@@ -313,7 +316,7 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
     for ( TMVItem *renderer in items )
     {
         id item = [renderer item];
-        if ( item == nil )
+        if ( item == nil || ![self canSelectItem: item] )
             continue;
         NSString *label = [self accessibilityLabelForItem: item];
         if ( [label length] == 0 )
@@ -411,6 +414,10 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
 
     //find the hitted item
     TMVItem* renderer = [_rootItemRenderer hitTest: point];
+
+    //a renderer carrying a non-selectable item must not change the selection
+    if ( renderer != nil && ![self canSelectItem: [renderer item]] )
+        return;
 
     if ( renderer != _selectedRenderer )
     {
@@ -514,6 +521,10 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
 
 - (void) selectItemByCellId: (TMVCellId) cellId
 {
+    //ignore non-selectable items; nil is still accepted to clear the selection
+    if ( cellId != nil && ![self canSelectItem: [cellId item]] )
+        return;
+
     if ( cellId != _selectedRenderer )
     {
         _selectedRenderer = cellId;
@@ -999,7 +1010,7 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
 {
     if ( item == nil )
         return;
-    if ( [item item] != nil )
+    if ( [item item] != nil && [self canSelectItem: [item item]] )
     {
         NSRect rect = [self convertRectFromBackingRespectingFlipped: [item rect]];
         if ( NSWidth( rect ) >= 4.0 && NSHeight( rect ) >= 4.0 )
@@ -1029,11 +1040,22 @@ static CGFloat TMVRelativeLuminance(NSColor *color)
     _accessibilityNeedsRebuild = YES;
 }
 
+- (BOOL) canSelectItem: (id) item
+{
+    if ( item == nil )
+        return NO;
+    if ( delegate != nil && [delegate respondsToSelector: @selector(treeMapView:shouldSelectItem:)] )
+        return [delegate treeMapView: self shouldSelectItem: item];
+    return YES;
+}
+
 - (void) activateSelectedRenderer
 {
     if ( _selectedRenderer == nil )
         return;
     id item = [_selectedRenderer item];
+    if ( ! [self canSelectItem: item] )
+        return;
     if ( delegate != nil && [delegate respondsToSelector: @selector(treeMapView:activateItem:)] )
         [delegate treeMapView: self activateItem: item];
 }
