@@ -17,6 +17,7 @@
 #import "FSItem.h"
 
 @class DIXFileInfoView;
+@class DIXNodeSnapshot;
 
 @interface InfoPanelController : NSObject
 {
@@ -32,6 +33,7 @@
 - (void) showPanel;
 - (void) hidePanel;
 - (void) showPanelWithFSItem: (FSItem*) fsItem;
+- (void) showPanelWithNode: (DIXNodeSnapshot*) node;
 - (NSWindow*) panel;
 
 @end

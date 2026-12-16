@@ -6,6 +6,8 @@
 #import "DIXScanStore.h"
 #import "DIXNodeSnapshot.h"
 #import "DIXTreeMapSnapshot.h"
+#import "DIXModelChange.h"
+#import "DIXSQLiteScanner.h"
 #import "FileKindStatistic.h"
 #import <sqlite3.h>
 #import <dispatch/dispatch.h>
@@ -479,6 +481,518 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
 - (void)dix_setParent: (DIXTreeMapNode *) parent;
 @end
 
+#pragma mark -----------------mutation SQL helpers-----------------------
+
+static NSError *DIXStoreMutationError(sqlite3 *db, NSString *context)
+{
+    NSString *message = context ?: @"Database mutation failed";
+    if ( db != NULL )
+    {
+        const char *text = sqlite3_errmsg(db);
+        if ( text != NULL )
+        {
+            NSString *sqlMessage = [NSString stringWithUTF8String: text];
+            if ( [sqlMessage length] > 0 )
+                message = [NSString stringWithFormat: @"%@: %@", context ?: @"Database mutation failed", sqlMessage];
+        }
+    }
+    return DIXStoreMakeError(DIXScanStoreErrorSQL, message);
+}
+
+static BOOL DIXStoreExecSQL(sqlite3 *db, NSString *sql, NSError **error)
+{
+    char *message = NULL;
+    int rc = sqlite3_exec(db, [sql UTF8String], NULL, NULL, &message);
+    if ( rc != SQLITE_OK )
+    {
+        if ( error != NULL )
+        {
+            NSString *msg = message != NULL ? [NSString stringWithUTF8String: message] : @"SQL execution failed";
+            *error = DIXStoreMakeError(DIXScanStoreErrorSQL, msg ?: @"SQL execution failed");
+        }
+        if ( message != NULL )
+            sqlite3_free(message);
+        return NO;
+    }
+    if ( message != NULL )
+        sqlite3_free(message);
+    return YES;
+}
+
+static BOOL DIXStorePrepareSQL(sqlite3 *db, NSString *sql, sqlite3_stmt **outStmt, NSError **error)
+{
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db, [sql UTF8String], -1, &stmt, NULL);
+    if ( rc != SQLITE_OK )
+    {
+        if ( stmt != NULL )
+            sqlite3_finalize(stmt);
+        if ( error != NULL )
+            *error = DIXStoreMutationError(db, @"Preparing mutation statement");
+        return NO;
+    }
+    *outStmt = stmt;
+    return YES;
+}
+
+static BOOL DIXStoreBindVal(sqlite3_stmt *stmt, int index, id value)
+{
+    if ( value == nil || value == [NSNull null] )
+        return sqlite3_bind_null(stmt, index) == SQLITE_OK;
+    if ( [value isKindOfClass: [NSString class]] )
+        return DIXStoreBindString(stmt, index, (NSString *)value);
+    if ( [value isKindOfClass: [NSNumber class]] )
+        return sqlite3_bind_int64(stmt, index, [(NSNumber *)value longLongValue]) == SQLITE_OK;
+    return DIXStoreBindString(stmt, index, [value description]);
+}
+
+static BOOL DIXStoreStepDone(sqlite3_stmt *stmt, sqlite3 *db, NSString *context, NSError **error)
+{
+    int rc = sqlite3_step(stmt);
+    sqlite3_reset(stmt);
+    sqlite3_clear_bindings(stmt);
+    if ( rc != SQLITE_DONE )
+    {
+        if ( error != NULL )
+            *error = DIXStoreMutationError(db, context);
+        return NO;
+    }
+    return YES;
+}
+
+// Computes per-kind contributions matching the scanner's whole-root kind_stats
+// semantics for the subtree rooted at path (inclusive of path itself).
+static NSDictionary *DIXStoreKindContributionsForSubtree(sqlite3 *db, NSString *path, NSError **error)
+{
+    NSString *lower = [path isEqualToString: @"/"] ? @"/" : [path stringByAppendingString: @"/"];
+    NSString *upper = [path isEqualToString: @"/"] ? @"0" : [path stringByAppendingString: @"0"];
+    NSString *sql =
+        @"SELECT n.kind_id, "
+         "SUM(CASE WHEN (n.flags & 1)=0 THEN 1 ELSE 0 END), "
+         "SUM(CASE WHEN (n.flags & 1)=0 THEN n.logical_size ELSE 0 END), "
+         "SUM(CASE WHEN (n.flags & 1)=0 THEN n.physical_size ELSE 0 END), "
+         "SUM(CASE WHEN ((n.flags & 1)=0 OR (n.flags & 2)!=0) AND NOT (n.inside_package=1 AND n.package_ancestor_id IS NOT NULL AND n.package_ancestor_id != 1) THEN 1 ELSE 0 END), "
+         "SUM(CASE WHEN ((n.flags & 1)=0 OR (n.flags & 2)!=0) AND NOT (n.inside_package=1 AND n.package_ancestor_id IS NOT NULL AND n.package_ancestor_id != 1) THEN n.logical_size ELSE 0 END), "
+         "SUM(CASE WHEN ((n.flags & 1)=0 OR (n.flags & 2)!=0) AND NOT (n.inside_package=1 AND n.package_ancestor_id IS NOT NULL AND n.package_ancestor_id != 1) THEN n.physical_size ELSE 0 END) "
+         "FROM nodes n WHERE (n.path = ?1 OR (n.path >= ?2 AND n.path < ?3)) GROUP BY n.kind_id;";
+    sqlite3_stmt *stmt = NULL;
+    if ( !DIXStorePrepareSQL(db, sql, &stmt, error) )
+        return nil;
+    if ( !DIXStoreBindString(stmt, 1, path) ||
+         !DIXStoreBindString(stmt, 2, lower) ||
+         !DIXStoreBindString(stmt, 3, upper) )
+    {
+        if ( error != NULL )
+            *error = DIXStoreMutationError(db, @"Binding kind contributions");
+        sqlite3_finalize(stmt);
+        return nil;
+    }
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    while ( true )
+    {
+        int rc = sqlite3_step(stmt);
+        if ( rc == SQLITE_ROW )
+        {
+            int64_t kindID = sqlite3_column_int64(stmt, 0);
+            unsigned long long countAll = (unsigned long long)sqlite3_column_int64(stmt, 1);
+            unsigned long long logicalAll = (unsigned long long)sqlite3_column_int64(stmt, 2);
+            unsigned long long physicalAll = (unsigned long long)sqlite3_column_int64(stmt, 3);
+            unsigned long long countNoPkg = (unsigned long long)sqlite3_column_int64(stmt, 4);
+            unsigned long long logicalNoPkg = (unsigned long long)sqlite3_column_int64(stmt, 5);
+            unsigned long long physicalNoPkg = (unsigned long long)sqlite3_column_int64(stmt, 6);
+            if ( countAll == 0 && countNoPkg == 0 )
+                continue;
+            NSArray *values = [NSArray arrayWithObjects:
+                [NSNumber numberWithUnsignedLongLong: countAll],
+                [NSNumber numberWithUnsignedLongLong: logicalAll],
+                [NSNumber numberWithUnsignedLongLong: physicalAll],
+                [NSNumber numberWithUnsignedLongLong: countNoPkg],
+                [NSNumber numberWithUnsignedLongLong: logicalNoPkg],
+                [NSNumber numberWithUnsignedLongLong: physicalNoPkg], nil];
+            [result setObject: values forKey: [NSNumber numberWithLongLong: kindID]];
+        }
+        else if ( rc == SQLITE_DONE )
+            break;
+        else
+        {
+            if ( error != NULL )
+                *error = DIXStoreMutationError(db, @"Reading kind contributions");
+            sqlite3_finalize(stmt);
+            return nil;
+        }
+    }
+    sqlite3_finalize(stmt);
+    return result;
+}
+
+static BOOL DIXStoreAdjustKindStats(sqlite3 *db, NSDictionary *contributions, BOOL add, NSError **error)
+{
+    if ( [contributions count] == 0 )
+        return YES;
+    sqlite3_stmt *insertStmt = NULL;
+    sqlite3_stmt *updateStmt = NULL;
+    NSString *updateSQL = add
+        ? @"UPDATE kind_stats SET count_all=count_all+?2, logical_all=logical_all+?3, physical_all=physical_all+?4, "
+           "count_no_pkg=count_no_pkg+?5, logical_no_pkg=logical_no_pkg+?6, physical_no_pkg=physical_no_pkg+?7 WHERE kind_id=?1;"
+        : @"UPDATE kind_stats SET count_all=MAX(0,count_all-?2), logical_all=MAX(0,logical_all-?3), physical_all=MAX(0,physical_all-?4), "
+           "count_no_pkg=MAX(0,count_no_pkg-?5), logical_no_pkg=MAX(0,logical_no_pkg-?6), physical_no_pkg=MAX(0,physical_no_pkg-?7) WHERE kind_id=?1;";
+    if ( add && !DIXStorePrepareSQL(db, @"INSERT OR IGNORE INTO kind_stats (kind_id) VALUES (?1);", &insertStmt, error) )
+        return NO;
+    if ( !DIXStorePrepareSQL(db, updateSQL, &updateStmt, error) )
+    {
+        if ( insertStmt != NULL )
+            sqlite3_finalize(insertStmt);
+        return NO;
+    }
+    BOOL ok = YES;
+    for ( NSNumber *kindKey in contributions )
+    {
+        NSArray *values = [contributions objectForKey: kindKey];
+        if ( add )
+        {
+            sqlite3_reset(insertStmt);
+            sqlite3_clear_bindings(insertStmt);
+            sqlite3_bind_int64(insertStmt, 1, [kindKey longLongValue]);
+            if ( !DIXStoreStepDone(insertStmt, db, @"Inserting kind stats placeholder", error) )
+            {
+                ok = NO;
+                break;
+            }
+        }
+        sqlite3_reset(updateStmt);
+        sqlite3_clear_bindings(updateStmt);
+        BOOL bound = sqlite3_bind_int64(updateStmt, 1, [kindKey longLongValue]) == SQLITE_OK;
+        for ( NSUInteger i = 0; i < 6 && bound; i++ )
+            bound = sqlite3_bind_int64(updateStmt, (int)i + 2, [[values objectAtIndex: i] longLongValue]) == SQLITE_OK;
+        if ( !bound || !DIXStoreStepDone(updateStmt, db, @"Updating kind stats", error) )
+        {
+            if ( bound && error != NULL && *error == nil )
+                *error = DIXStoreMutationError(db, @"Updating kind stats");
+            ok = NO;
+            break;
+        }
+    }
+    if ( insertStmt != NULL )
+        sqlite3_finalize(insertStmt);
+    if ( updateStmt != NULL )
+        sqlite3_finalize(updateStmt);
+    if ( !ok )
+        return NO;
+    if ( !add && !DIXStoreExecSQL(db, @"DELETE FROM kind_stats WHERE count_all <= 0 AND count_no_pkg <= 0;", error) )
+        return NO;
+    return YES;
+}
+
+static BOOL DIXStoreRebuildKindStats(sqlite3 *db, NSError **error)
+{
+    NSString *sql =
+        @"DELETE FROM kind_stats;"
+         "INSERT INTO kind_stats (kind_id, count_all, logical_all, physical_all, count_no_pkg, logical_no_pkg, physical_no_pkg) "
+         "SELECT n.kind_id, "
+         "SUM(CASE WHEN (n.flags & 1)=0 THEN 1 ELSE 0 END), "
+         "SUM(CASE WHEN (n.flags & 1)=0 THEN n.logical_size ELSE 0 END), "
+         "SUM(CASE WHEN (n.flags & 1)=0 THEN n.physical_size ELSE 0 END), "
+         "SUM(CASE WHEN ((n.flags & 1)=0 OR (n.flags & 2)!=0) AND NOT (n.inside_package=1 AND n.package_ancestor_id IS NOT NULL AND n.package_ancestor_id != 1) THEN 1 ELSE 0 END), "
+         "SUM(CASE WHEN ((n.flags & 1)=0 OR (n.flags & 2)!=0) AND NOT (n.inside_package=1 AND n.package_ancestor_id IS NOT NULL AND n.package_ancestor_id != 1) THEN n.logical_size ELSE 0 END), "
+         "SUM(CASE WHEN ((n.flags & 1)=0 OR (n.flags & 2)!=0) AND NOT (n.inside_package=1 AND n.package_ancestor_id IS NOT NULL AND n.package_ancestor_id != 1) THEN n.physical_size ELSE 0 END) "
+         "FROM nodes n WHERE n.id != 1 GROUP BY n.kind_id;"
+         "DELETE FROM kind_stats WHERE count_all <= 0 AND count_no_pkg <= 0;";
+    return DIXStoreExecSQL(db, sql, error);
+}
+
+static BOOL DIXStoreSetMetaValue(sqlite3 *db, NSString *key, NSString *value, NSError **error)
+{
+    sqlite3_stmt *stmt = NULL;
+    if ( !DIXStorePrepareSQL(db, @"INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2);", &stmt, error) )
+        return NO;
+    BOOL ok = DIXStoreBindString(stmt, 1, key) && DIXStoreBindString(stmt, 2, value ?: @"");
+    if ( !ok )
+    {
+        if ( error != NULL )
+            *error = DIXStoreMutationError(db, @"Binding meta value");
+        sqlite3_finalize(stmt);
+        return NO;
+    }
+    ok = DIXStoreStepDone(stmt, db, @"Updating meta value", error);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+static NSString *DIXStoreReadMetaValue(sqlite3 *db, NSString *key)
+{
+    sqlite3_stmt *stmt = NULL;
+    if ( sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key = ?1 LIMIT 1;", -1, &stmt, NULL) != SQLITE_OK )
+        return nil;
+    NSString *value = nil;
+    if ( DIXStoreBindString(stmt, 1, key) && sqlite3_step(stmt) == SQLITE_ROW )
+        value = [[DIXStoreStringFromColumn(stmt, 0) copy] autorelease];
+    sqlite3_finalize(stmt);
+    return value;
+}
+
+static NSString *DIXStoreReadStagingMeta(sqlite3 *db, NSString *key)
+{
+    sqlite3_stmt *stmt = NULL;
+    if ( sqlite3_prepare_v2(db, "SELECT value FROM staging.meta WHERE key = ?1 LIMIT 1;", -1, &stmt, NULL) != SQLITE_OK )
+        return nil;
+    NSString *value = nil;
+    if ( DIXStoreBindString(stmt, 1, key) && sqlite3_step(stmt) == SQLITE_ROW )
+        value = [[DIXStoreStringFromColumn(stmt, 0) copy] autorelease];
+    sqlite3_finalize(stmt);
+    return value;
+}
+
+static BOOL DIXStoreAdjustChildCount(sqlite3 *db, DIXNodeID nodeID, long long delta, NSError **error)
+{
+    if ( nodeID <= 0 )
+        return YES;
+    sqlite3_stmt *stmt = NULL;
+    if ( !DIXStorePrepareSQL(db, @"UPDATE nodes SET child_count=MAX(0, child_count+?2) WHERE id=?1;", &stmt, error) )
+        return NO;
+    BOOL ok = sqlite3_bind_int64(stmt, 1, nodeID) == SQLITE_OK &&
+              sqlite3_bind_int64(stmt, 2, delta) == SQLITE_OK &&
+              DIXStoreStepDone(stmt, db, @"Updating child count", error);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+static BOOL DIXStoreAdjustAncestorTotals(sqlite3 *db, DIXNodeID startNodeID,
+                                          long long deltaLogical, long long deltaPhysical,
+                                          NSError **error)
+{
+    if ( startNodeID <= 0 )
+        return YES;
+    sqlite3_stmt *updateStmt = NULL;
+    sqlite3_stmt *parentStmt = NULL;
+    if ( !DIXStorePrepareSQL(db,
+            @"UPDATE nodes SET logical_size=MAX(0, logical_size+?2), physical_size=MAX(0, physical_size+?3) WHERE id=?1;",
+            &updateStmt, error) )
+        return NO;
+    if ( !DIXStorePrepareSQL(db, @"SELECT parent_id FROM nodes WHERE id=?1 LIMIT 1;", &parentStmt, error) )
+    {
+        sqlite3_finalize(updateStmt);
+        return NO;
+    }
+    BOOL ok = YES;
+    DIXNodeID current = startNodeID;
+    NSUInteger guard = 0;
+    while ( current > 0 && guard++ < 1000000 )
+    {
+        sqlite3_reset(updateStmt);
+        sqlite3_clear_bindings(updateStmt);
+        sqlite3_bind_int64(updateStmt, 1, current);
+        sqlite3_bind_int64(updateStmt, 2, deltaLogical);
+        sqlite3_bind_int64(updateStmt, 3, deltaPhysical);
+        if ( !DIXStoreStepDone(updateStmt, db, @"Updating ancestor totals", error) )
+        {
+            ok = NO;
+            break;
+        }
+        sqlite3_reset(parentStmt);
+        sqlite3_clear_bindings(parentStmt);
+        sqlite3_bind_int64(parentStmt, 1, current);
+        int rc = sqlite3_step(parentStmt);
+        DIXNodeID parentID = 0;
+        if ( rc == SQLITE_ROW )
+        {
+            if ( sqlite3_column_type(parentStmt, 0) != SQLITE_NULL )
+                parentID = (DIXNodeID)sqlite3_column_int64(parentStmt, 0);
+        }
+        else if ( rc != SQLITE_DONE )
+        {
+            if ( error != NULL )
+                *error = DIXStoreMutationError(db, @"Reading ancestor parent");
+            ok = NO;
+        }
+        sqlite3_reset(parentStmt);
+        sqlite3_clear_bindings(parentStmt);
+        if ( !ok )
+            break;
+        current = parentID;
+    }
+    sqlite3_finalize(updateStmt);
+    sqlite3_finalize(parentStmt);
+    return ok;
+}
+
+static DIXNodeID DIXStoreNextNodeID(sqlite3 *db)
+{
+    NSString *nextValue = DIXStoreReadMetaValue(db, @"next_id");
+    long long metaNext = nextValue != nil ? [nextValue longLongValue] : 1;
+    sqlite3_stmt *stmt = NULL;
+    long long maxID = 0;
+    if ( sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(id), 0) FROM nodes;", -1, &stmt, NULL) == SQLITE_OK )
+    {
+        if ( sqlite3_step(stmt) == SQLITE_ROW )
+            maxID = sqlite3_column_int64(stmt, 0);
+        sqlite3_finalize(stmt);
+    }
+    long long candidate = metaNext > maxID + 1 ? metaNext : maxID + 1;
+    if ( candidate < 2 )
+        candidate = 2;
+    return (DIXNodeID)candidate;
+}
+
+static void DIXStoreDeleteScanErrorsAndSkippedUnderPath(sqlite3 *db, NSString *path)
+{
+    NSString *lower = [path isEqualToString: @"/"] ? @"/" : [path stringByAppendingString: @"/"];
+    NSString *upper = [path isEqualToString: @"/"] ? @"0" : [path stringByAppendingString: @"0"];
+    const char *tables[] = { "scan_errors", "skipped_paths" };
+    for ( NSUInteger t = 0; t < 2; t++ )
+    {
+        NSString *sql = [NSString stringWithFormat: @"DELETE FROM %s WHERE path = ?1 OR (path >= ?2 AND path < ?3);", tables[t]];
+        sqlite3_stmt *stmt = NULL;
+        if ( sqlite3_prepare_v2(db, [sql UTF8String], -1, &stmt, NULL) == SQLITE_OK )
+        {
+            DIXStoreBindString(stmt, 1, path);
+            DIXStoreBindString(stmt, 2, lower);
+            DIXStoreBindString(stmt, 3, upper);
+            sqlite3_step(stmt);
+            sqlite3_finalize(stmt);
+        }
+    }
+}
+
+static BOOL DIXStoreCopyScanErrorsAndSkippedFromStaging(sqlite3 *db, NSString *oldPath, BOOL isRoot, NSError **error)
+{
+    if ( isRoot )
+    {
+        if ( !DIXStoreExecSQL(db, @"DELETE FROM scan_errors; DELETE FROM skipped_paths;", error) )
+            return NO;
+    }
+    const char *tables[] = { "scan_errors", "skipped_paths" };
+    for ( NSUInteger t = 0; t < 2; t++ )
+    {
+        NSString *columns = t == 0 ? @"path, reason" : @"path";
+        NSString *selectSQL = [NSString stringWithFormat: @"SELECT %s FROM staging.%s ORDER BY id;", [columns UTF8String], tables[t]];
+        NSString *insertSQL = [NSString stringWithFormat: @"INSERT INTO %s (%s) VALUES (?1%@);",
+                               tables[t], [columns UTF8String], t == 0 ? @", ?2" : @""];
+        sqlite3_stmt *selectStmt = NULL;
+        sqlite3_stmt *insertStmt = NULL;
+        if ( !DIXStorePrepareSQL(db, selectSQL, &selectStmt, error) )
+            return NO;
+        if ( !DIXStorePrepareSQL(db, insertSQL, &insertStmt, error) )
+        {
+            sqlite3_finalize(selectStmt);
+            return NO;
+        }
+        BOOL ok = YES;
+        while ( true )
+        {
+            int rc = sqlite3_step(selectStmt);
+            if ( rc == SQLITE_ROW )
+            {
+                NSString *path = DIXStoreStringFromColumn(selectStmt, 0);
+                NSString *reason = t == 0 ? DIXStoreStringFromColumn(selectStmt, 1) : nil;
+                sqlite3_reset(insertStmt);
+                sqlite3_clear_bindings(insertStmt);
+                BOOL bound = DIXStoreBindString(insertStmt, 1, path);
+                if ( t == 0 )
+                    bound = bound && DIXStoreBindString(insertStmt, 2, reason);
+                if ( !bound || !DIXStoreStepDone(insertStmt, db, @"Copying scan issues from staging", error) )
+                {
+                    ok = NO;
+                    break;
+                }
+            }
+            else if ( rc == SQLITE_DONE )
+                break;
+            else
+            {
+                if ( error != NULL )
+                    *error = DIXStoreMutationError(db, @"Reading staging scan issues");
+                ok = NO;
+                break;
+            }
+        }
+        sqlite3_finalize(selectStmt);
+        sqlite3_finalize(insertStmt);
+        if ( !ok )
+            return NO;
+    }
+    return YES;
+}
+
+typedef struct
+{
+    BOOL found;
+    DIXNodeID nodeID;
+    DIXNodeID parentID;
+    NSString *name;
+    NSString *path;
+    DIXNodeID kindID;
+    DIXNodeFlags flags;
+    long long logicalSize;
+    long long physicalSize;
+    long long childCount;
+    DIXNodeID packageAncestorID;
+    BOOL insidePackage;
+} DIXStoreMutableNodeRow;
+
+static BOOL DIXStoreReadMutableNodeRow(sqlite3_stmt *stmt, DIXStoreMutableNodeRow *row)
+{
+    memset(row, 0, sizeof(*row));
+    if ( sqlite3_step(stmt) != SQLITE_ROW )
+        return YES;
+    row->found = YES;
+    row->nodeID = (DIXNodeID)sqlite3_column_int64(stmt, 0);
+    if ( sqlite3_column_type(stmt, 1) != SQLITE_NULL )
+        row->parentID = (DIXNodeID)sqlite3_column_int64(stmt, 1);
+    row->name = [[DIXStoreStringFromColumn(stmt, 2) copy] autorelease];
+    row->path = [[DIXStoreStringFromColumn(stmt, 3) copy] autorelease];
+    row->kindID = (DIXNodeID)sqlite3_column_int64(stmt, 4);
+    row->flags = (DIXNodeFlags)(uint64_t)sqlite3_column_int64(stmt, 5);
+    row->logicalSize = (long long)sqlite3_column_int64(stmt, 6);
+    row->physicalSize = (long long)sqlite3_column_int64(stmt, 7);
+    row->childCount = (long long)sqlite3_column_int64(stmt, 8);
+    if ( sqlite3_column_type(stmt, 9) != SQLITE_NULL )
+        row->packageAncestorID = (DIXNodeID)sqlite3_column_int64(stmt, 9);
+    row->insidePackage = sqlite3_column_int(stmt, 10) != 0;
+    sqlite3_reset(stmt);
+    sqlite3_clear_bindings(stmt);
+    return YES;
+}
+
+static BOOL DIXStoreLoadMutableNodeRowByID(sqlite3 *db, DIXNodeID nodeID, DIXStoreMutableNodeRow *row, NSError **error)
+{
+    sqlite3_stmt *stmt = NULL;
+    if ( !DIXStorePrepareSQL(db,
+            @"SELECT id, parent_id, name, path, kind_id, flags, logical_size, physical_size, child_count, package_ancestor_id, inside_package "
+             "FROM nodes WHERE id = ?1 LIMIT 1;",
+            &stmt, error) )
+        return NO;
+    if ( !DIXStoreBindVal(stmt, 1, [NSNumber numberWithLongLong: nodeID]) )
+    {
+        if ( error != NULL )
+            *error = DIXStoreMutationError(db, @"Binding node ID lookup");
+        sqlite3_finalize(stmt);
+        return NO;
+    }
+    DIXStoreReadMutableNodeRow(stmt, row);
+    sqlite3_finalize(stmt);
+    return YES;
+}
+
+static BOOL DIXStoreLoadMutableNodeRowByPath(sqlite3 *db, NSString *path, DIXStoreMutableNodeRow *row, NSError **error)
+{
+    sqlite3_stmt *stmt = NULL;
+    if ( !DIXStorePrepareSQL(db,
+            @"SELECT id, parent_id, name, path, kind_id, flags, logical_size, physical_size, child_count, package_ancestor_id, inside_package "
+             "FROM nodes WHERE path = ?1 LIMIT 1;",
+            &stmt, error) )
+        return NO;
+    if ( !DIXStoreBindString(stmt, 1, path) )
+    {
+        if ( error != NULL )
+            *error = DIXStoreMutationError(db, @"Binding node path lookup");
+        sqlite3_finalize(stmt);
+        return NO;
+    }
+    DIXStoreReadMutableNodeRow(stmt, row);
+    sqlite3_finalize(stmt);
+    return YES;
+}
+
 @interface DIXScanStore () {
     NSURL *_databaseURL;
     dispatch_queue_t _queue;
@@ -527,6 +1041,23 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                                                   options:(DIXTreeMapOptions)options
                                                     token:(DIXQueryToken *)token
                                                     error:(NSError **)error;
+- (BOOL)performStagingMergeAtURL:(NSURL *)stagingURL
+                   replacingPath:(NSString *)oldPath
+                        targetID:(DIXNodeID)targetID
+                        parentID:(DIXNodeID)parentID
+                          isRoot:(BOOL)isRoot
+                         options:(DIXViewOptions)options
+                           token:(DIXQueryToken *)token
+                 outNewTargetID:(DIXNodeID *)outNewTargetID
+                 outNewParentID:(DIXNodeID *)outNewParentID
+                           error:(NSError **)error;
+- (BOOL)performTrashOperationsWithItems:(NSArray *)items
+                         resultingURLs:(NSArray *)newFileURLs
+                                options:(DIXViewOptions)options
+                           zoomedNodeID:(DIXNodeID)zoomedID
+                                  token:(DIXQueryToken *)token
+                                changes:(NSMutableArray *)changes
+                                  error:(NSError **)error;
 @end
 
 static int DIXStoreProgressCallback(void *context)
@@ -583,6 +1114,11 @@ static int DIXStoreProgressCallback(void *context)
         _queue = NULL;
     }
     [super dealloc];
+}
+
+- (NSURL *) databaseURL
+{
+    return _databaseURL;
 }
 
 - (DIXQueryToken *) newQueryToken
@@ -1124,6 +1660,96 @@ static int DIXStoreProgressCallback(void *context)
                 if ( rc == SQLITE_ROW )
                 {
                     snapshot = DIXStoreSnapshotFromRow(stmt, lookupOptions, DIXRootNodeID, _rootPath);
+                    [self endProgress];
+                    [self resetStatement: stmt];
+                    break;
+                }
+                [self endProgress];
+                [self resetStatement: stmt];
+                if ( rc != SQLITE_DONE )
+                {
+                    if ( [self isTokenOrCloseCancelled: token] )
+                        error = [self cancelledError];
+                    else
+                        error = [self sqlErrorWithContext: @"Looking up path"];
+                    break;
+                }
+                if ( !nearestAncestor )
+                    break;
+                if ( [candidate isEqualToString: @"/"] )
+                    break;
+                NSString *parent = [candidate stringByDeletingLastPathComponent];
+                if ( [parent length] == 0 || [parent isEqualToString: candidate] )
+                    break;
+                candidate = parent;
+            }
+        }
+        if ( ![self isClosedError: error] && [self isTokenOrCloseCancelled: token] )
+        {
+            snapshot = nil;
+            error = [self cancelledError];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ( completion != nil )
+            {
+                if ( [self isClosedError: error] )
+                    completion(nil, error);
+                else if ( [self isTokenOrCloseCancelled: token] )
+                    completion(nil, [self cancelledError]);
+                else
+                    completion(snapshot, error);
+            }
+            [self unregisterActiveToken: token];
+        });
+        [pool drain];
+    });
+}
+
+- (void) fetchPathNodeIDForPath: (NSString *) path
+                nearestAncestor: (BOOL) nearestAncestor
+                        options: (DIXViewOptions) options
+                   zoomedNodeID: (DIXNodeID) zoomedID
+                          token: (DIXQueryToken *) token
+                     completion: (void (^)(DIXNodeSnapshot *snapshot, NSError *error)) completion
+{
+    [self registerActiveToken: token];
+    dispatch_async(_queue, ^{
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        NSError *error = nil;
+        DIXNodeSnapshot *snapshot = nil;
+        if ( _closed )
+            error = [self closedError];
+        else if ( [self isTokenOrCloseCancelled: token] )
+            error = [self cancelledError];
+        else if ( ![self openDatabaseIfNeeded: &error] )
+        {
+        }
+        else
+        {
+            NSString *candidate = [[path copy] autorelease];
+            NSString *sql = [DIXStoreSelectNodeSQL stringByAppendingString: @"WHERE n.path = ?1 LIMIT 1;"];
+            while ( [candidate length] > 0 )
+            {
+                if ( [self isTokenOrCloseCancelled: token] )
+                {
+                    error = [self cancelledError];
+                    snapshot = nil;
+                    break;
+                }
+                sqlite3_stmt *stmt = [self statementForSQL: sql error: &error];
+                if ( stmt == NULL )
+                    break;
+                if ( !DIXStoreBindString(stmt, 1, candidate) )
+                {
+                    error = [self sqlErrorWithContext: @"Binding path lookup"];
+                    [self resetStatement: stmt];
+                    break;
+                }
+                [self beginProgressForToken: token];
+                int rc = sqlite3_step(stmt);
+                if ( rc == SQLITE_ROW )
+                {
+                    snapshot = DIXStoreSnapshotFromRow(stmt, options, zoomedID, _rootPath);
                     [self endProgress];
                     [self resetStatement: stmt];
                     break;
@@ -2011,7 +2637,1371 @@ static int DIXStoreProgressCallback(void *context)
     });
 }
 
-#pragma mark -----------------close-----------------------
+#pragma mark -----------------staging merge / trash mutations-----------------------
+
+- (BOOL) performStagingMergeAtURL: (NSURL *) stagingURL
+                    replacingPath: (NSString *) oldPath
+                         targetID: (DIXNodeID) targetID
+                         parentID: (DIXNodeID) parentID
+                           isRoot: (BOOL) isRoot
+                          options: (DIXViewOptions) options
+                            token: (DIXQueryToken *) token
+                  outNewTargetID: (DIXNodeID *) outNewTargetID
+                  outNewParentID: (DIXNodeID *) outNewParentID
+                            error: (NSError **) error
+{
+    if ( _closed )
+    {
+        if ( error != NULL )
+            *error = [self closedError];
+        return NO;
+    }
+    if ( [self isTokenOrCloseCancelled: token] )
+    {
+        if ( error != NULL )
+            *error = [self cancelledError];
+        return NO;
+    }
+    if ( ![self openDatabaseIfNeeded: error] )
+        return NO;
+    if ( stagingURL == nil || ![[NSFileManager defaultManager] fileExistsAtPath: [stagingURL path]] )
+    {
+        if ( error != NULL )
+            *error = DIXStoreMakeError(DIXScanStoreErrorDatabaseUnavailable, @"Staging scan database is unavailable");
+        return NO;
+    }
+
+    NSError *localError = nil;
+    BOOL ok = YES;
+    BOOL attached = NO;
+    BOOL inTransaction = NO;
+    sqlite3_stmt *attachStmt = NULL;
+    sqlite3_stmt *kindSelectStmt = NULL;
+    sqlite3_stmt *kindInsertStmt = NULL;
+    sqlite3_stmt *stagingKindsStmt = NULL;
+    sqlite3_stmt *stagedRootStmt = NULL;
+    sqlite3_stmt *stagedNodesStmt = NULL;
+    sqlite3_stmt *nodeInsertStmt = NULL;
+    sqlite3_stmt *deleteStmt = NULL;
+    sqlite3_stmt *rootUpdateStmt = NULL;
+    sqlite3_stmt *targetRowStmt = NULL;
+    sqlite3_stmt *parentRowStmt = NULL;
+    sqlite3_stmt *countsStmt = NULL;
+
+    if ( !DIXStorePrepareSQL(_db, @"ATTACH DATABASE ?1 AS staging;", &attachStmt, &localError) )
+    {
+        ok = NO;
+        goto cleanup;
+    }
+    if ( !DIXStoreBindString(attachStmt, 1, [stagingURL path]) ||
+         !DIXStoreStepDone(attachStmt, _db, @"Attaching staging database", &localError) )
+    {
+        ok = NO;
+        goto cleanup;
+    }
+    sqlite3_finalize(attachStmt);
+    attachStmt = NULL;
+    attached = YES;
+
+    if ( !DIXStoreExecSQL(_db, @"BEGIN IMMEDIATE;", &localError) )
+    {
+        ok = NO;
+        goto cleanup;
+    }
+    inTransaction = YES;
+
+    // Map staging kinds onto live kind IDs (inserting new kind names).
+    NSMutableDictionary *liveKindIDByName = [NSMutableDictionary dictionary];
+    if ( !DIXStorePrepareSQL(_db, @"SELECT id, name FROM main.kinds;", &kindSelectStmt, &localError) )
+    {
+        ok = NO;
+        goto cleanup;
+    }
+    while ( true )
+    {
+        int rc = sqlite3_step(kindSelectStmt);
+        if ( rc == SQLITE_ROW )
+        {
+            NSString *name = DIXStoreStringFromColumn(kindSelectStmt, 1);
+            NSNumber *kindID = [NSNumber numberWithLongLong: sqlite3_column_int64(kindSelectStmt, 0)];
+            [liveKindIDByName setObject: kindID forKey: name];
+        }
+        else if ( rc == SQLITE_DONE )
+            break;
+        else
+        {
+            localError = DIXStoreMutationError(_db, @"Reading live kinds");
+            ok = NO;
+            break;
+        }
+    }
+    sqlite3_finalize(kindSelectStmt);
+    kindSelectStmt = NULL;
+    if ( !ok )
+        goto cleanup;
+
+    if ( !DIXStorePrepareSQL(_db, @"INSERT INTO main.kinds (name) VALUES (?1);", &kindInsertStmt, &localError) ||
+         !DIXStorePrepareSQL(_db, @"SELECT id, name FROM staging.kinds ORDER BY id;", &stagingKindsStmt, &localError) )
+    {
+        ok = NO;
+        goto cleanup;
+    }
+    NSMutableDictionary *stagedKindIDMap = [NSMutableDictionary dictionary];
+    while ( true )
+    {
+        int rc = sqlite3_step(stagingKindsStmt);
+        if ( rc == SQLITE_ROW )
+        {
+            int64_t stagedKindID = sqlite3_column_int64(stagingKindsStmt, 0);
+            NSString *name = DIXStoreStringFromColumn(stagingKindsStmt, 1);
+            NSNumber *liveKindID = [liveKindIDByName objectForKey: name];
+            if ( liveKindID == nil )
+            {
+                sqlite3_reset(kindInsertStmt);
+                sqlite3_clear_bindings(kindInsertStmt);
+                if ( !DIXStoreBindString(kindInsertStmt, 1, name) ||
+                     !DIXStoreStepDone(kindInsertStmt, _db, @"Inserting live kind", &localError) )
+                {
+                    ok = NO;
+                    break;
+                }
+                liveKindID = [NSNumber numberWithLongLong: sqlite3_last_insert_rowid(_db)];
+                [liveKindIDByName setObject: liveKindID forKey: name];
+            }
+            [stagedKindIDMap setObject: liveKindID forKey: [NSNumber numberWithLongLong: stagedKindID]];
+        }
+        else if ( rc == SQLITE_DONE )
+            break;
+        else
+        {
+            localError = DIXStoreMutationError(_db, @"Reading staging kinds");
+            ok = NO;
+            break;
+        }
+    }
+    sqlite3_finalize(stagingKindsStmt);
+    stagingKindsStmt = NULL;
+    sqlite3_finalize(kindInsertStmt);
+    kindInsertStmt = NULL;
+    if ( !ok )
+        goto cleanup;
+
+    // Read the live target row (and parent context for subfolder replacement).
+    DIXNodeID liveTargetID = isRoot ? DIXRootNodeID : targetID;
+    DIXNodeID liveParentID = 0;
+    NSString *oldTargetPath = nil;
+    DIXNodeID oldTargetRowParentID = 0;
+    DIXNodeID oldTargetKindID = 0;
+    DIXNodeFlags oldTargetFlags = 0;
+    long long oldTargetLogical = 0;
+    long long oldTargetPhysical = 0;
+    long long oldTargetChildCount = 0;
+    DIXNodeFlags liveParentFlags = 0;
+    BOOL liveParentInside = NO;
+    DIXNodeID liveParentPkgAncestor = 0;
+
+    if ( !DIXStorePrepareSQL(_db,
+            @"SELECT parent_id, name, path, kind_id, flags, logical_size, physical_size, child_count FROM nodes WHERE id = ?1 LIMIT 1;",
+            &targetRowStmt, &localError) )
+    {
+        ok = NO;
+        goto cleanup;
+    }
+    sqlite3_bind_int64(targetRowStmt, 1, liveTargetID);
+    int targetRC = sqlite3_step(targetRowStmt);
+    if ( targetRC == SQLITE_ROW )
+    {
+        if ( sqlite3_column_type(targetRowStmt, 0) != SQLITE_NULL )
+            oldTargetRowParentID = (DIXNodeID)sqlite3_column_int64(targetRowStmt, 0);
+        oldTargetPath = [[DIXStoreStringFromColumn(targetRowStmt, 2) copy] autorelease];
+        oldTargetKindID = (DIXNodeID)sqlite3_column_int64(targetRowStmt, 3);
+        oldTargetFlags = (DIXNodeFlags)(uint64_t)sqlite3_column_int64(targetRowStmt, 4);
+        oldTargetLogical = (long long)sqlite3_column_int64(targetRowStmt, 5);
+        oldTargetPhysical = (long long)sqlite3_column_int64(targetRowStmt, 6);
+        oldTargetChildCount = (long long)sqlite3_column_int64(targetRowStmt, 7);
+    }
+    else if ( targetRC == SQLITE_DONE )
+    {
+        localError = DIXStoreMakeError(DIXScanStoreErrorNotFound, @"Refresh target row was not found");
+        ok = NO;
+    }
+    else
+    {
+        localError = DIXStoreMutationError(_db, @"Reading refresh target row");
+        ok = NO;
+    }
+    sqlite3_finalize(targetRowStmt);
+    targetRowStmt = NULL;
+    if ( !ok )
+        goto cleanup;
+    if ( [oldTargetPath length] == 0 )
+    {
+        localError = DIXStoreMakeError(DIXScanStoreErrorNotFound, @"Refresh target path is unavailable");
+        ok = NO;
+        goto cleanup;
+    }
+    if ( oldPath != nil && ![oldPath isEqualToString: oldTargetPath] )
+    {
+        // The live row path is authoritative for subtree bounds.
+        oldPath = oldTargetPath;
+    }
+
+    if ( !isRoot )
+    {
+        liveParentID = parentID > 0 ? parentID : oldTargetRowParentID;
+        if ( liveParentID <= 0 )
+        {
+            localError = DIXStoreMakeError(DIXScanStoreErrorNotFound, @"Refresh target has no parent");
+            ok = NO;
+            goto cleanup;
+        }
+        if ( !DIXStorePrepareSQL(_db,
+                @"SELECT flags, inside_package, package_ancestor_id FROM nodes WHERE id = ?1 LIMIT 1;",
+                &parentRowStmt, &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+        sqlite3_bind_int64(parentRowStmt, 1, liveParentID);
+        int parentRC = sqlite3_step(parentRowStmt);
+        if ( parentRC == SQLITE_ROW )
+        {
+            liveParentFlags = (DIXNodeFlags)(uint64_t)sqlite3_column_int64(parentRowStmt, 0);
+            liveParentInside = sqlite3_column_int(parentRowStmt, 1) != 0;
+            if ( sqlite3_column_type(parentRowStmt, 2) != SQLITE_NULL )
+                liveParentPkgAncestor = (DIXNodeID)sqlite3_column_int64(parentRowStmt, 2);
+            if ( (liveParentFlags & DIXNodeFlagDirectory) == 0 )
+            {
+                localError = DIXStoreMakeError(DIXScanStoreErrorNotFound, @"Refresh target parent is not a directory");
+                ok = NO;
+            }
+        }
+        else if ( parentRC == SQLITE_DONE )
+        {
+            localError = DIXStoreMakeError(DIXScanStoreErrorNotFound, @"Refresh target parent was not found");
+            ok = NO;
+        }
+        else
+        {
+            localError = DIXStoreMutationError(_db, @"Reading refresh parent row");
+            ok = NO;
+        }
+        sqlite3_finalize(parentRowStmt);
+        parentRowStmt = NULL;
+        if ( !ok )
+            goto cleanup;
+    }
+
+    // Capture old subtree contributions/counts before deletion.
+    NSDictionary *oldContributions = nil;
+    long long oldSubtreeFiles = 0;
+    long long oldSubtreeFolders = 0;
+    if ( !isRoot )
+    {
+        oldContributions = DIXStoreKindContributionsForSubtree(_db, oldTargetPath, &localError);
+        if ( oldContributions == nil )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+        NSString *lower = [oldTargetPath isEqualToString: @"/"] ? @"/" : [oldTargetPath stringByAppendingString: @"/"];
+        NSString *upper = [oldTargetPath isEqualToString: @"/"] ? @"0" : [oldTargetPath stringByAppendingString: @"0"];
+        if ( !DIXStorePrepareSQL(_db,
+                @"SELECT COALESCE(SUM(CASE WHEN (flags & 1)=0 THEN 1 ELSE 0 END), 0), "
+                 "COALESCE(SUM(CASE WHEN (flags & 1)!=0 THEN 1 ELSE 0 END), 0) FROM nodes "
+                 "WHERE (path = ?1 OR (path >= ?2 AND path < ?3));",
+                &countsStmt, &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+        DIXStoreBindString(countsStmt, 1, oldTargetPath);
+        DIXStoreBindString(countsStmt, 2, lower);
+        DIXStoreBindString(countsStmt, 3, upper);
+        if ( sqlite3_step(countsStmt) == SQLITE_ROW )
+        {
+            oldSubtreeFiles = sqlite3_column_int64(countsStmt, 0);
+            oldSubtreeFolders = sqlite3_column_int64(countsStmt, 1);
+        }
+        else
+        {
+            localError = DIXStoreMutationError(_db, @"Counting old refresh subtree");
+            ok = NO;
+        }
+        sqlite3_finalize(countsStmt);
+        countsStmt = NULL;
+        if ( !ok )
+            goto cleanup;
+    }
+
+    // Read the staging root row (always ID 1 in the staging database).
+    if ( !DIXStorePrepareSQL(_db,
+            @"SELECT name, path, kind_id, flags, logical_size, physical_size, child_count "
+             "FROM staging.nodes WHERE id = 1 LIMIT 1;",
+            &stagedRootStmt, &localError) )
+    {
+        ok = NO;
+        goto cleanup;
+    }
+    int stagedRootRC = sqlite3_step(stagedRootStmt);
+    if ( stagedRootRC != SQLITE_ROW )
+    {
+        localError = stagedRootRC == SQLITE_DONE
+            ? DIXStoreMakeError(DIXScanStoreErrorDatabaseUnavailable, @"Staging database has no root row")
+            : DIXStoreMutationError(_db, @"Reading staging root row");
+        sqlite3_finalize(stagedRootStmt);
+        stagedRootStmt = NULL;
+        ok = NO;
+        goto cleanup;
+    }
+    NSString *stagedRootName = [[DIXStoreStringFromColumn(stagedRootStmt, 0) copy] autorelease];
+    NSString *stagedRootPath = [[DIXStoreStringFromColumn(stagedRootStmt, 1) copy] autorelease];
+    DIXNodeID stagedRootKindID = (DIXNodeID)sqlite3_column_int64(stagedRootStmt, 2);
+    DIXNodeFlags stagedRootFlags = (DIXNodeFlags)(uint64_t)sqlite3_column_int64(stagedRootStmt, 3);
+    long long stagedRootLogical = (long long)sqlite3_column_int64(stagedRootStmt, 4);
+    long long stagedRootPhysical = (long long)sqlite3_column_int64(stagedRootStmt, 5);
+    long long stagedRootChildCount = (long long)sqlite3_column_int64(stagedRootStmt, 6);
+    sqlite3_finalize(stagedRootStmt);
+    stagedRootStmt = NULL;
+
+    NSNumber *stagedRootKindLiveNumber = [stagedKindIDMap objectForKey: [NSNumber numberWithLongLong: stagedRootKindID]];
+    if ( stagedRootKindLiveNumber == nil )
+    {
+        localError = DIXStoreMakeError(DIXScanStoreErrorDatabaseUnavailable, @"Staging root kind is missing");
+        ok = NO;
+        goto cleanup;
+    }
+
+    if ( !DIXStorePrepareSQL(_db,
+            @"INSERT INTO nodes (id, parent_id, name, path, kind_id, flags, logical_size, physical_size, child_count, package_ancestor_id, inside_package) "
+             "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);",
+            &nodeInsertStmt, &localError) )
+    {
+        ok = NO;
+        goto cleanup;
+    }
+
+    DIXNodeID nextID = DIXStoreNextNodeID(_db);
+    NSMutableDictionary *stagedIDMap = [NSMutableDictionary dictionary];
+    NSMutableDictionary *liveContextByID = [NSMutableDictionary dictionary];
+    DIXNodeID newTargetID = 0;
+    DIXNodeID newParentIDOut = 0;
+    long long newSubtreeFiles = 0;
+    long long newSubtreeFolders = 0;
+    long long newRootLogical = 0;
+    long long newRootPhysical = 0;
+    NSString *newTargetPath = nil;
+
+    if ( isRoot )
+    {
+        if ( !DIXStorePrepareSQL(_db,
+                @"UPDATE nodes SET parent_id = NULL, name = ?1, path = ?2, kind_id = ?3, flags = ?4, "
+                 "logical_size = ?5, physical_size = ?6, child_count = ?7, package_ancestor_id = NULL, inside_package = 0 WHERE id = 1;",
+                &rootUpdateStmt, &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+        BOOL bound = DIXStoreBindString(rootUpdateStmt, 1, stagedRootName) &&
+                     DIXStoreBindString(rootUpdateStmt, 2, stagedRootPath) &&
+                     sqlite3_bind_int64(rootUpdateStmt, 3, [stagedRootKindLiveNumber longLongValue]) == SQLITE_OK &&
+                     sqlite3_bind_int64(rootUpdateStmt, 4, (int64_t)stagedRootFlags) == SQLITE_OK &&
+                     sqlite3_bind_int64(rootUpdateStmt, 5, (int64_t)stagedRootLogical) == SQLITE_OK &&
+                     sqlite3_bind_int64(rootUpdateStmt, 6, (int64_t)stagedRootPhysical) == SQLITE_OK &&
+                     sqlite3_bind_int64(rootUpdateStmt, 7, (int64_t)stagedRootChildCount) == SQLITE_OK;
+        if ( !bound || !DIXStoreStepDone(rootUpdateStmt, _db, @"Updating live root row", &localError) )
+        {
+            if ( bound && localError == nil )
+                localError = DIXStoreMutationError(_db, @"Updating live root row");
+            ok = NO;
+            goto cleanup;
+        }
+        sqlite3_finalize(rootUpdateStmt);
+        rootUpdateStmt = NULL;
+
+        if ( !DIXStorePrepareSQL(_db, @"DELETE FROM nodes WHERE id != 1;", &deleteStmt, &localError) ||
+             !DIXStoreStepDone(deleteStmt, _db, @"Deleting old descendants", &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+        sqlite3_finalize(deleteStmt);
+        deleteStmt = NULL;
+
+        [stagedIDMap setObject: [NSNumber numberWithLongLong: DIXRootNodeID] forKey: [NSNumber numberWithLongLong: 1]];
+        [liveContextByID setObject: [NSArray arrayWithObjects:
+                [NSNumber numberWithLongLong: (long long)stagedRootFlags],
+                [NSNumber numberWithBool: NO],
+                [NSNull null], nil]
+                            forKey: [NSNumber numberWithLongLong: DIXRootNodeID]];
+        newTargetID = DIXRootNodeID;
+        newParentIDOut = 0;
+        newRootLogical = stagedRootLogical;
+        newRootPhysical = stagedRootPhysical;
+        newTargetPath = stagedRootPath;
+
+        if ( !DIXStorePrepareSQL(_db,
+                @"SELECT id, parent_id, name, path, kind_id, flags, logical_size, physical_size, child_count "
+                 "FROM staging.nodes WHERE id != 1 ORDER BY id;",
+                &stagedNodesStmt, &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+    }
+    else
+    {
+        if ( !DIXStorePrepareSQL(_db, @"DELETE FROM nodes WHERE id = ?1;", &deleteStmt, &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+        sqlite3_bind_int64(deleteStmt, 1, liveTargetID);
+        if ( !DIXStoreStepDone(deleteStmt, _db, @"Deleting old refresh subtree", &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+        sqlite3_finalize(deleteStmt);
+        deleteStmt = NULL;
+
+        NSNumber *parentKey = [NSNumber numberWithLongLong: liveParentID];
+        [liveContextByID setObject: [NSArray arrayWithObjects:
+                [NSNumber numberWithLongLong: (long long)liveParentFlags],
+                [NSNumber numberWithBool: liveParentInside],
+                liveParentPkgAncestor > 0 ? [NSNumber numberWithLongLong: liveParentPkgAncestor] : [NSNull null], nil]
+                            forKey: parentKey];
+        newParentIDOut = liveParentID;
+        newTargetPath = stagedRootPath;
+
+        if ( !DIXStorePrepareSQL(_db,
+                @"SELECT id, parent_id, name, path, kind_id, flags, logical_size, physical_size, child_count "
+                 "FROM staging.nodes ORDER BY id;",
+                &stagedNodesStmt, &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+    }
+
+    // Iterate staging rows in pre-order (parent before child) and insert with
+    // fresh live IDs and recomputed live package ancestry.
+    while ( true )
+    {
+        int rc = sqlite3_step(stagedNodesStmt);
+        if ( rc == SQLITE_ROW )
+        {
+            DIXNodeID stagedNodeID = (DIXNodeID)sqlite3_column_int64(stagedNodesStmt, 0);
+            DIXNodeID stagedParentID = 0;
+            BOOL hasStagedParent = sqlite3_column_type(stagedNodesStmt, 1) != SQLITE_NULL;
+            if ( hasStagedParent )
+                stagedParentID = (DIXNodeID)sqlite3_column_int64(stagedNodesStmt, 1);
+            NSString *name = DIXStoreStringFromColumn(stagedNodesStmt, 2);
+            NSString *path = DIXStoreStringFromColumn(stagedNodesStmt, 3);
+            DIXNodeID stagedKindID = (DIXNodeID)sqlite3_column_int64(stagedNodesStmt, 4);
+            DIXNodeFlags flags = (DIXNodeFlags)(uint64_t)sqlite3_column_int64(stagedNodesStmt, 5);
+            long long logicalSize = (long long)sqlite3_column_int64(stagedNodesStmt, 6);
+            long long physicalSize = (long long)sqlite3_column_int64(stagedNodesStmt, 7);
+            long long childCount = (long long)sqlite3_column_int64(stagedNodesStmt, 8);
+
+            NSNumber *liveParentKey = nil;
+            if ( !isRoot && stagedNodeID == 1 && !hasStagedParent )
+                liveParentKey = [NSNumber numberWithLongLong: liveParentID];
+            else
+            {
+                NSNumber *mappedParent = [stagedIDMap objectForKey: [NSNumber numberWithLongLong: stagedParentID]];
+                if ( mappedParent == nil && isRoot )
+                    mappedParent = [stagedIDMap objectForKey: [NSNumber numberWithLongLong: 1]];
+                liveParentKey = mappedParent;
+            }
+            NSArray *parentContext = liveParentKey != nil ? [liveContextByID objectForKey: liveParentKey] : nil;
+            NSNumber *liveKindNumber = [stagedKindIDMap objectForKey: [NSNumber numberWithLongLong: stagedKindID]];
+            if ( liveParentKey == nil || parentContext == nil || liveKindNumber == nil )
+            {
+                localError = DIXStoreMutationError(_db, @"Inconsistent staging subtree");
+                ok = NO;
+                break;
+            }
+
+            DIXNodeFlags parentFlags = (DIXNodeFlags)[[parentContext objectAtIndex: 0] unsignedLongLongValue];
+            BOOL parentInside = [[parentContext objectAtIndex: 1] boolValue];
+            id parentPkgObject = [parentContext objectAtIndex: 2];
+            DIXNodeID parentPkgAncestor = parentPkgObject == [NSNull null] ? 0 : (DIXNodeID)[parentPkgObject longLongValue];
+            BOOL parentIsPackage = (parentFlags & DIXNodeFlagPackage) != 0;
+            BOOL newInside = parentInside || parentIsPackage;
+            DIXNodeID newPkgAncestor = parentIsPackage ? (DIXNodeID)[liveParentKey longLongValue] : parentPkgAncestor;
+
+            DIXNodeID newID = nextID++;
+            sqlite3_reset(nodeInsertStmt);
+            sqlite3_clear_bindings(nodeInsertStmt);
+            BOOL bound = DIXStoreBindVal(nodeInsertStmt, 1, [NSNumber numberWithLongLong: newID]) &&
+                         DIXStoreBindVal(nodeInsertStmt, 2, liveParentKey) &&
+                         DIXStoreBindString(nodeInsertStmt, 3, name) &&
+                         DIXStoreBindString(nodeInsertStmt, 4, path) &&
+                         DIXStoreBindVal(nodeInsertStmt, 5, liveKindNumber) &&
+                         DIXStoreBindVal(nodeInsertStmt, 6, [NSNumber numberWithLongLong: (long long)flags]) &&
+                         DIXStoreBindVal(nodeInsertStmt, 7, [NSNumber numberWithLongLong: logicalSize]) &&
+                         DIXStoreBindVal(nodeInsertStmt, 8, [NSNumber numberWithLongLong: physicalSize]) &&
+                         DIXStoreBindVal(nodeInsertStmt, 9, [NSNumber numberWithLongLong: childCount]) &&
+                         DIXStoreBindVal(nodeInsertStmt, 10, newPkgAncestor > 0 ? [NSNumber numberWithLongLong: newPkgAncestor] : nil) &&
+                         DIXStoreBindVal(nodeInsertStmt, 11, [NSNumber numberWithLongLong: newInside ? 1 : 0]);
+            if ( !bound || !DIXStoreStepDone(nodeInsertStmt, _db, @"Inserting refreshed node", &localError) )
+            {
+                if ( bound && localError == nil )
+                    localError = DIXStoreMutationError(_db, @"Inserting refreshed node");
+                ok = NO;
+                break;
+            }
+
+            NSNumber *newIDKey = [NSNumber numberWithLongLong: newID];
+            [stagedIDMap setObject: newIDKey forKey: [NSNumber numberWithLongLong: stagedNodeID]];
+            [liveContextByID setObject: [NSArray arrayWithObjects:
+                    [NSNumber numberWithLongLong: (long long)flags],
+                    [NSNumber numberWithBool: newInside],
+                    newPkgAncestor > 0 ? [NSNumber numberWithLongLong: newPkgAncestor] : [NSNull null], nil]
+                                forKey: newIDKey];
+            if ( !isRoot )
+            {
+                if ( stagedNodeID == 1 )
+                {
+                    newTargetID = newID;
+                    newRootLogical = logicalSize;
+                    newRootPhysical = physicalSize;
+                    newTargetPath = path;
+                }
+                if ( (flags & DIXNodeFlagDirectory) == 0 )
+                    newSubtreeFiles++;
+                else
+                    newSubtreeFolders++;
+            }
+        }
+        else if ( rc == SQLITE_DONE )
+            break;
+        else
+        {
+            localError = DIXStoreMutationError(_db, @"Reading staging nodes");
+            ok = NO;
+            break;
+        }
+    }
+    sqlite3_finalize(stagedNodesStmt);
+    stagedNodesStmt = NULL;
+    sqlite3_finalize(nodeInsertStmt);
+    nodeInsertStmt = NULL;
+    if ( !ok )
+        goto cleanup;
+    if ( newTargetID <= 0 )
+    {
+        localError = DIXStoreMakeError(DIXScanStoreErrorDatabaseUnavailable, @"Staging subtree had no root row");
+        ok = NO;
+        goto cleanup;
+    }
+
+    if ( isRoot )
+    {
+        if ( !DIXStoreRebuildKindStats(_db, &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+        NSString *stagingFiles = DIXStoreReadStagingMeta(_db, @"total_files");
+        NSString *stagingFolders = DIXStoreReadStagingMeta(_db, @"total_folders");
+        NSString *stagingBytes = DIXStoreReadStagingMeta(_db, @"total_bytes");
+        NSString *stagingElapsed = DIXStoreReadStagingMeta(_db, @"elapsed");
+        if ( !DIXStoreSetMetaValue(_db, @"total_files", stagingFiles ?: @"0", &localError) ||
+             !DIXStoreSetMetaValue(_db, @"total_folders", stagingFolders ?: @"0", &localError) ||
+             !DIXStoreSetMetaValue(_db, @"total_bytes", stagingBytes ?: @"0", &localError) ||
+             !DIXStoreSetMetaValue(_db, @"next_id", [NSString stringWithFormat: @"%lld", (long long)nextID], &localError) ||
+             !DIXStoreSetMetaValue(_db, @"scan_physical_size", options.usePhysicalSize ? @"1" : @"0", &localError) ||
+             !DIXStoreSetMetaValue(_db, @"scan_show_packages", options.showPackageContents ? @"1" : @"0", &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+        if ( stagingElapsed != nil &&
+             !DIXStoreSetMetaValue(_db, @"elapsed", stagingElapsed, &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+        if ( !DIXStoreCopyScanErrorsAndSkippedFromStaging(_db, oldTargetPath, YES, &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+    }
+    else
+    {
+        if ( !DIXStoreAdjustKindStats(_db, oldContributions, NO, &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+        NSDictionary *newContributions = DIXStoreKindContributionsForSubtree(_db, oldTargetPath, &localError);
+        if ( newContributions == nil )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+        if ( !DIXStoreAdjustKindStats(_db, newContributions, YES, &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+
+        long long deltaLogical = newRootLogical - oldTargetLogical;
+        long long deltaPhysical = newRootPhysical - oldTargetPhysical;
+        if ( !DIXStoreAdjustAncestorTotals(_db, liveParentID, deltaLogical, deltaPhysical, &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+
+        NSString *liveFilesString = DIXStoreReadMetaValue(_db, @"total_files");
+        NSString *liveFoldersString = DIXStoreReadMetaValue(_db, @"total_folders");
+        NSString *liveBytesString = DIXStoreReadMetaValue(_db, @"total_bytes");
+        long long liveFiles = liveFilesString != nil ? [liveFilesString longLongValue] : 0;
+        long long liveFolders = liveFoldersString != nil ? [liveFoldersString longLongValue] : 0;
+        long long liveBytes = liveBytesString != nil ? [liveBytesString longLongValue] : 0;
+        long long oldSelected = options.usePhysicalSize ? oldTargetPhysical : oldTargetLogical;
+        long long newSelected = options.usePhysicalSize ? newRootPhysical : newRootLogical;
+        liveFiles += newSubtreeFiles - oldSubtreeFiles;
+        liveFolders += newSubtreeFolders - oldSubtreeFolders;
+        liveBytes += newSelected - oldSelected;
+        if ( liveFiles < 0 ) liveFiles = 0;
+        if ( liveFolders < 0 ) liveFolders = 0;
+        if ( liveBytes < 0 ) liveBytes = 0;
+        if ( !DIXStoreSetMetaValue(_db, @"total_files", [NSString stringWithFormat: @"%lld", liveFiles], &localError) ||
+             !DIXStoreSetMetaValue(_db, @"total_folders", [NSString stringWithFormat: @"%lld", liveFolders], &localError) ||
+             !DIXStoreSetMetaValue(_db, @"total_bytes", [NSString stringWithFormat: @"%lld", liveBytes], &localError) ||
+             !DIXStoreSetMetaValue(_db, @"next_id", [NSString stringWithFormat: @"%lld", (long long)nextID], &localError) ||
+             !DIXStoreSetMetaValue(_db, @"scan_physical_size", options.usePhysicalSize ? @"1" : @"0", &localError) ||
+             !DIXStoreSetMetaValue(_db, @"scan_show_packages", options.showPackageContents ? @"1" : @"0", &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+
+        DIXStoreDeleteScanErrorsAndSkippedUnderPath(_db, oldTargetPath);
+        if ( !DIXStoreCopyScanErrorsAndSkippedFromStaging(_db, oldTargetPath, NO, &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+    }
+
+    if ( [self isTokenOrCloseCancelled: token] )
+    {
+        localError = [self cancelledError];
+        ok = NO;
+        goto cleanup;
+    }
+    if ( !DIXStoreExecSQL(_db, @"COMMIT;", &localError) )
+    {
+        ok = NO;
+        goto cleanup;
+    }
+    inTransaction = NO;
+    if ( outNewTargetID != NULL )
+        *outNewTargetID = newTargetID;
+    if ( outNewParentID != NULL )
+        *outNewParentID = newParentIDOut;
+
+cleanup:
+    if ( !ok && inTransaction )
+    {
+        sqlite3_exec(_db, "ROLLBACK;", NULL, NULL, NULL);
+        inTransaction = NO;
+    }
+    if ( attachStmt != NULL ) sqlite3_finalize(attachStmt);
+    if ( kindSelectStmt != NULL ) sqlite3_finalize(kindSelectStmt);
+    if ( kindInsertStmt != NULL ) sqlite3_finalize(kindInsertStmt);
+    if ( stagingKindsStmt != NULL ) sqlite3_finalize(stagingKindsStmt);
+    if ( stagedRootStmt != NULL ) sqlite3_finalize(stagedRootStmt);
+    if ( stagedNodesStmt != NULL ) sqlite3_finalize(stagedNodesStmt);
+    if ( nodeInsertStmt != NULL ) sqlite3_finalize(nodeInsertStmt);
+    if ( deleteStmt != NULL ) sqlite3_finalize(deleteStmt);
+    if ( rootUpdateStmt != NULL ) sqlite3_finalize(rootUpdateStmt);
+    if ( targetRowStmt != NULL ) sqlite3_finalize(targetRowStmt);
+    if ( parentRowStmt != NULL ) sqlite3_finalize(parentRowStmt);
+    if ( countsStmt != NULL ) sqlite3_finalize(countsStmt);
+    if ( attached )
+        sqlite3_exec(_db, "DETACH DATABASE staging;", NULL, NULL, NULL);
+    if ( !ok && error != NULL )
+        *error = localError;
+    return ok;
+}
+
+
+- (BOOL) performTrashOperationsWithItems: (NSArray *) items
+                         resultingURLs: (NSArray *) newFileURLs
+                                options: (DIXViewOptions) options
+                           zoomedNodeID: (DIXNodeID) zoomedID
+                                  token: (DIXQueryToken *) token
+                                changes: (NSMutableArray *) changes
+                                  error: (NSError **) error
+{
+    if ( _closed )
+    {
+        if ( error != NULL )
+            *error = [self closedError];
+        return NO;
+    }
+    if ( [self isTokenOrCloseCancelled: token] )
+    {
+        if ( error != NULL )
+            *error = [self cancelledError];
+        return NO;
+    }
+    if ( ![self openDatabaseIfNeeded: error] )
+        return NO;
+
+    NSError *localError = nil;
+    BOOL ok = TRUE;
+    BOOL inTransaction = NO;
+    if ( !DIXStoreExecSQL(_db, @"BEGIN IMMEDIATE;", &localError) )
+    {
+        if ( error != NULL )
+            *error = localError;
+        return NO;
+    }
+    inTransaction = YES;
+
+    for ( NSUInteger i = 0; i < [items count]; i++ )
+    {
+        id itemObject = [items objectAtIndex: i];
+        if ( ![itemObject isKindOfClass: [DIXNodeSnapshot class]] )
+            continue;
+        DIXNodeSnapshot *itemSnapshot = (DIXNodeSnapshot *)itemObject;
+        if ( itemSnapshot.isSpecialItem || itemSnapshot.nodeID <= 0 || itemSnapshot.nodeID == DIXRootNodeID )
+            continue;
+
+        DIXStoreMutableNodeRow row;
+        if ( !DIXStoreLoadMutableNodeRowByID(_db, itemSnapshot.nodeID, &row, &localError) )
+        {
+            ok = NO;
+            break;
+        }
+        if ( !row.found )
+            continue;
+
+        NSURL *newURL = nil;
+        if ( i < [newFileURLs count] )
+        {
+            id urlObject = [newFileURLs objectAtIndex: i];
+            if ( [urlObject isKindOfClass: [NSURL class]] )
+                newURL = (NSURL *)urlObject;
+        }
+
+        NSError *snapshotError = nil;
+        DIXNodeSnapshot *oldSnapshot = [self snapshotForNodeID: row.nodeID
+                                                       options: options
+                                                      zoomedID: zoomedID
+                                                         token: token
+                                                         error: &snapshotError];
+        if ( oldSnapshot == nil )
+        {
+            localError = [self isTokenOrCloseCancelled: token] ? [self cancelledError]
+                                                               : (snapshotError ?: DIXStoreMutationError(_db, @"Reading trash item snapshot"));
+            ok = NO;
+            break;
+        }
+
+        BOOL canMove = NO;
+        DIXStoreMutableNodeRow destinationParent;
+        memset(&destinationParent, 0, sizeof(destinationParent));
+        if ( newURL != nil && [newURL isFileURL] && [[newURL path] length] > 0 )
+        {
+            NSString *newPath = [newURL path];
+            NSString *destinationParentPath = [newPath stringByDeletingLastPathComponent];
+            NSString *itemPrefix = [row.path stringByAppendingString: @"/"];
+            BOOL destinationInsideItem = [destinationParentPath length] == 0 ||
+                                          [destinationParentPath isEqualToString: row.path] ||
+                                          [destinationParentPath hasPrefix: itemPrefix];
+            if ( !destinationInsideItem && [newPath length] > [destinationParentPath length] )
+            {
+                DIXStoreMutableNodeRow candidate;
+                if ( !DIXStoreLoadMutableNodeRowByPath(_db, destinationParentPath, &candidate, &localError) )
+                {
+                    ok = NO;
+                    break;
+                }
+                if ( candidate.found && (candidate.flags & DIXNodeFlagDirectory) != 0 &&
+                     candidate.nodeID != row.nodeID &&
+                     ![candidate.path isEqualToString: row.path] &&
+                     ![candidate.path hasPrefix: itemPrefix] )
+                {
+                    destinationParent = candidate;
+                    canMove = YES;
+                }
+            }
+        }
+
+        if ( canMove )
+        {
+            NSString *newPath = [newURL path];
+            NSString *newName = [newPath lastPathComponent];
+            DIXNodeID oldParentID = row.parentID;
+            DIXNodeID newParentID = destinationParent.nodeID;
+            BOOL parentIsPackage = (destinationParent.flags & DIXNodeFlagPackage) != 0;
+            BOOL rootInside = destinationParent.insidePackage || parentIsPackage;
+            DIXNodeID rootPkgAncestor = parentIsPackage ? newParentID : destinationParent.packageAncestorID;
+
+            sqlite3_stmt *updateStmt = NULL;
+            if ( !DIXStorePrepareSQL(_db,
+                    @"UPDATE nodes SET parent_id = ?1, name = ?2, path = ?3, inside_package = ?4, package_ancestor_id = ?5 WHERE id = ?6;",
+                    &updateStmt, &localError) )
+            {
+                ok = NO;
+                break;
+            }
+            BOOL bound = DIXStoreBindVal(updateStmt, 1, [NSNumber numberWithLongLong: newParentID]) &&
+                         DIXStoreBindString(updateStmt, 2, newName) &&
+                         DIXStoreBindString(updateStmt, 3, newPath) &&
+                         DIXStoreBindVal(updateStmt, 4, [NSNumber numberWithLongLong: rootInside ? 1 : 0]) &&
+                         DIXStoreBindVal(updateStmt, 5, rootPkgAncestor > 0 ? [NSNumber numberWithLongLong: rootPkgAncestor] : nil) &&
+                         DIXStoreBindVal(updateStmt, 6, [NSNumber numberWithLongLong: row.nodeID]);
+            if ( !bound || !DIXStoreStepDone(updateStmt, _db, @"Moving trash node", &localError) )
+            {
+                if ( bound && localError == nil )
+                    localError = DIXStoreMutationError(_db, @"Moving trash node");
+                sqlite3_finalize(updateStmt);
+                ok = NO;
+                break;
+            }
+            sqlite3_finalize(updateStmt);
+
+            // Rewrite descendant paths under the new prefix.
+            NSString *oldPrefix = [row.path stringByAppendingString: @"/"];
+            NSString *oldUpper = [row.path stringByAppendingString: @"0"];
+            NSString *newPrefix = [newPath stringByAppendingString: @"/"];
+            NSString *newUpper = [newPath stringByAppendingString: @"0"];
+            if ( !DIXStorePrepareSQL(_db,
+                    @"UPDATE nodes SET path = ?1 || substr(path, length(?2) + 1) WHERE path >= ?2 AND path < ?3;",
+                    &updateStmt, &localError) )
+            {
+                ok = NO;
+                break;
+            }
+            bound = DIXStoreBindString(updateStmt, 1, newPrefix) &&
+                    DIXStoreBindString(updateStmt, 2, oldPrefix) &&
+                    DIXStoreBindString(updateStmt, 3, oldUpper);
+            if ( !bound || !DIXStoreStepDone(updateStmt, _db, @"Rewriting moved subtree paths", &localError) )
+            {
+                if ( bound && localError == nil )
+                    localError = DIXStoreMutationError(_db, @"Rewriting moved subtree paths");
+                sqlite3_finalize(updateStmt);
+                ok = NO;
+                break;
+            }
+            sqlite3_finalize(updateStmt);
+
+            // Recompute package ancestry for all descendants relative to the new parent context.
+            NSMutableDictionary *contextByID = [NSMutableDictionary dictionary];
+            [contextByID setObject: [NSArray arrayWithObjects:
+                    [NSNumber numberWithLongLong: (long long)row.flags],
+                    [NSNumber numberWithBool: rootInside],
+                    rootPkgAncestor > 0 ? [NSNumber numberWithLongLong: rootPkgAncestor] : [NSNull null], nil]
+                            forKey: [NSNumber numberWithLongLong: row.nodeID]];
+
+            sqlite3_stmt *selectStmt = NULL;
+            sqlite3_stmt *contextUpdateStmt = NULL;
+            if ( !DIXStorePrepareSQL(_db,
+                    @"SELECT id, parent_id, flags FROM nodes WHERE path >= ?1 AND path < ?2 ORDER BY id;",
+                    &selectStmt, &localError) ||
+                 !DIXStorePrepareSQL(_db,
+                    @"UPDATE nodes SET inside_package = ?1, package_ancestor_id = ?2 WHERE id = ?3;",
+                    &contextUpdateStmt, &localError) )
+            {
+                if ( selectStmt != NULL ) sqlite3_finalize(selectStmt);
+                if ( contextUpdateStmt != NULL ) sqlite3_finalize(contextUpdateStmt);
+                ok = NO;
+                break;
+            }
+            DIXStoreBindString(selectStmt, 1, newPrefix);
+            DIXStoreBindString(selectStmt, 2, newUpper);
+            BOOL contextOK = YES;
+            while ( true )
+            {
+                int rc = sqlite3_step(selectStmt);
+                if ( rc == SQLITE_ROW )
+                {
+                    DIXNodeID descendantID = (DIXNodeID)sqlite3_column_int64(selectStmt, 0);
+                    DIXNodeID parentID = (DIXNodeID)sqlite3_column_int64(selectStmt, 1);
+                    DIXNodeFlags flags = (DIXNodeFlags)(uint64_t)sqlite3_column_int64(selectStmt, 2);
+                    NSArray *parentContext = [contextByID objectForKey: [NSNumber numberWithLongLong: parentID]];
+                    if ( parentContext == nil )
+                    {
+                        localError = DIXStoreMutationError(_db, @"Missing moved subtree parent context");
+                        contextOK = NO;
+                        break;
+                    }
+                    DIXNodeFlags pFlags = (DIXNodeFlags)[[parentContext objectAtIndex: 0] unsignedLongLongValue];
+                    BOOL pInside = [[parentContext objectAtIndex: 1] boolValue];
+                    id pPkgObject = [parentContext objectAtIndex: 2];
+                    DIXNodeID pPkg = pPkgObject == [NSNull null] ? 0 : (DIXNodeID)[pPkgObject longLongValue];
+                    BOOL pIsPackage = (pFlags & DIXNodeFlagPackage) != 0;
+                    BOOL childInside = pInside || pIsPackage;
+                    DIXNodeID childPkg = pIsPackage ? parentID : pPkg;
+
+                    sqlite3_reset(contextUpdateStmt);
+                    sqlite3_clear_bindings(contextUpdateStmt);
+                    sqlite3_bind_int64(contextUpdateStmt, 1, childInside ? 1 : 0);
+                    if ( childPkg > 0 )
+                        sqlite3_bind_int64(contextUpdateStmt, 2, childPkg);
+                    else
+                        sqlite3_bind_null(contextUpdateStmt, 2);
+                    sqlite3_bind_int64(contextUpdateStmt, 3, descendantID);
+                    if ( !DIXStoreStepDone(contextUpdateStmt, _db, @"Updating moved package ancestry", &localError) )
+                    {
+                        contextOK = NO;
+                        break;
+                    }
+                    [contextByID setObject: [NSArray arrayWithObjects:
+                            [NSNumber numberWithLongLong: (long long)flags],
+                            [NSNumber numberWithBool: childInside],
+                            childPkg > 0 ? [NSNumber numberWithLongLong: childPkg] : [NSNull null], nil]
+                                    forKey: [NSNumber numberWithLongLong: descendantID]];
+                }
+                else if ( rc == SQLITE_DONE )
+                    break;
+                else
+                {
+                    localError = DIXStoreMutationError(_db, @"Reading moved subtree");
+                    contextOK = NO;
+                    break;
+                }
+            }
+            sqlite3_finalize(selectStmt);
+            sqlite3_finalize(contextUpdateStmt);
+            if ( !contextOK )
+            {
+                ok = NO;
+                break;
+            }
+
+            if ( oldParentID != newParentID && oldParentID > 0 )
+            {
+                if ( !DIXStoreAdjustChildCount(_db, oldParentID, -1, &localError) ||
+                     !DIXStoreAdjustChildCount(_db, newParentID, 1, &localError) ||
+                     !DIXStoreAdjustAncestorTotals(_db, oldParentID, -row.logicalSize, -row.physicalSize, &localError) ||
+                     !DIXStoreAdjustAncestorTotals(_db, newParentID, row.logicalSize, row.physicalSize, &localError) )
+                {
+                    ok = NO;
+                    break;
+                }
+            }
+
+            DIXNodeSnapshot *newSnapshot = [self snapshotForNodeID: row.nodeID
+                                                           options: options
+                                                          zoomedID: zoomedID
+                                                             token: token
+                                                             error: &snapshotError];
+            if ( newSnapshot == nil )
+            {
+                localError = [self isTokenOrCloseCancelled: token] ? [self cancelledError]
+                                                                   : (snapshotError ?: DIXStoreMutationError(_db, @"Reading moved item snapshot"));
+                ok = NO;
+                break;
+            }
+            DIXNodeSnapshot *newParentSnapshot = [self snapshotForNodeID: newParentID
+                                                                  options: options
+                                                                 zoomedID: zoomedID
+                                                                    token: token
+                                                                    error: &snapshotError];
+            DIXNodeSnapshot *oldParentSnapshot = nil;
+            if ( oldParentID == newParentID )
+                oldParentSnapshot = newParentSnapshot;
+            else
+                oldParentSnapshot = [self snapshotForNodeID: oldParentID
+                                                    options: options
+                                                   zoomedID: zoomedID
+                                                      token: token
+                                                      error: &snapshotError];
+            if ( newParentSnapshot == nil || oldParentSnapshot == nil )
+            {
+                localError = [self isTokenOrCloseCancelled: token] ? [self cancelledError]
+                                                                   : (snapshotError ?: DIXStoreMutationError(_db, @"Reading moved parent snapshot"));
+                ok = NO;
+                break;
+            }
+            DIXModelChange *change = [DIXModelChange moveChangeForItem: newSnapshot
+                                                            fromParent: oldParentSnapshot
+                                                                 index: 0
+                                                              toParent: newParentSnapshot
+                                                              newIndex: 0];
+            change.oldItem = oldSnapshot;
+            change.oldItemID = oldSnapshot.nodeID;
+            change.newItem = newSnapshot;
+            change.newItemID = newSnapshot.nodeID;
+            change.itemID = newSnapshot.nodeID;
+            change.parent = newParentSnapshot;
+            change.parentID = newParentSnapshot.nodeID;
+            change.oldParentID = oldParentID;
+            change.newParentID = newParentID;
+            [changes addObject: change];
+        }
+        else
+        {
+            DIXNodeID oldParentID = row.parentID;
+            if ( oldParentID <= 0 )
+                continue;
+
+            NSDictionary *oldContributions = DIXStoreKindContributionsForSubtree(_db, row.path, &localError);
+            if ( oldContributions == nil )
+            {
+                ok = NO;
+                break;
+            }
+            NSString *lower = [row.path isEqualToString: @"/"] ? @"/" : [row.path stringByAppendingString: @"/"];
+            NSString *upper = [row.path isEqualToString: @"/"] ? @"0" : [row.path stringByAppendingString: @"0"];
+            long long oldSubtreeFiles = 0;
+            long long oldSubtreeFolders = 0;
+            sqlite3_stmt *countStmt = NULL;
+            if ( !DIXStorePrepareSQL(_db,
+                    @"SELECT COALESCE(SUM(CASE WHEN (flags & 1)=0 THEN 1 ELSE 0 END), 0), "
+                     "COALESCE(SUM(CASE WHEN (flags & 1)!=0 THEN 1 ELSE 0 END), 0) FROM nodes "
+                     "WHERE (path = ?1 OR (path >= ?2 AND path < ?3));",
+                    &countStmt, &localError) )
+            {
+                ok = NO;
+                break;
+            }
+            DIXStoreBindString(countStmt, 1, row.path);
+            DIXStoreBindString(countStmt, 2, lower);
+            DIXStoreBindString(countStmt, 3, upper);
+            if ( sqlite3_step(countStmt) == SQLITE_ROW )
+            {
+                oldSubtreeFiles = sqlite3_column_int64(countStmt, 0);
+                oldSubtreeFolders = sqlite3_column_int64(countStmt, 1);
+            }
+            else
+            {
+                localError = DIXStoreMutationError(_db, @"Counting removed subtree");
+                sqlite3_finalize(countStmt);
+                ok = NO;
+                break;
+            }
+            sqlite3_finalize(countStmt);
+
+            sqlite3_stmt *deleteStmt = NULL;
+            if ( !DIXStorePrepareSQL(_db, @"DELETE FROM nodes WHERE id = ?1;", &deleteStmt, &localError) )
+            {
+                ok = NO;
+                break;
+            }
+            sqlite3_bind_int64(deleteStmt, 1, row.nodeID);
+            if ( !DIXStoreStepDone(deleteStmt, _db, @"Removing trash subtree", &localError) )
+            {
+                sqlite3_finalize(deleteStmt);
+                ok = NO;
+                break;
+            }
+            sqlite3_finalize(deleteStmt);
+
+            if ( !DIXStoreAdjustKindStats(_db, oldContributions, NO, &localError) ||
+                 !DIXStoreAdjustChildCount(_db, oldParentID, -1, &localError) ||
+                 !DIXStoreAdjustAncestorTotals(_db, oldParentID, -row.logicalSize, -row.physicalSize, &localError) )
+            {
+                if ( localError == nil )
+                    localError = DIXStoreMutationError(_db, @"Updating removal totals");
+                ok = NO;
+                break;
+            }
+
+            NSString *liveFilesString = DIXStoreReadMetaValue(_db, @"total_files");
+            NSString *liveFoldersString = DIXStoreReadMetaValue(_db, @"total_folders");
+            NSString *liveBytesString = DIXStoreReadMetaValue(_db, @"total_bytes");
+            long long liveFiles = liveFilesString != nil ? [liveFilesString longLongValue] : 0;
+            long long liveFolders = liveFoldersString != nil ? [liveFoldersString longLongValue] : 0;
+            long long liveBytes = liveBytesString != nil ? [liveBytesString longLongValue] : 0;
+            liveFiles -= oldSubtreeFiles;
+            liveFolders -= oldSubtreeFolders;
+            liveBytes -= options.usePhysicalSize ? row.physicalSize : row.logicalSize;
+            if ( liveFiles < 0 ) liveFiles = 0;
+            if ( liveFolders < 0 ) liveFolders = 0;
+            if ( liveBytes < 0 ) liveBytes = 0;
+            if ( !DIXStoreSetMetaValue(_db, @"total_files", [NSString stringWithFormat: @"%lld", liveFiles], &localError) ||
+                 !DIXStoreSetMetaValue(_db, @"total_folders", [NSString stringWithFormat: @"%lld", liveFolders], &localError) ||
+                 !DIXStoreSetMetaValue(_db, @"total_bytes", [NSString stringWithFormat: @"%lld", liveBytes], &localError) )
+            {
+                ok = NO;
+                break;
+            }
+            DIXStoreDeleteScanErrorsAndSkippedUnderPath(_db, row.path);
+
+            NSError *parentSnapshotError = nil;
+            DIXNodeSnapshot *parentSnapshot = [self snapshotForNodeID: oldParentID
+                                                              options: options
+                                                             zoomedID: zoomedID
+                                                                token: token
+                                                                error: &parentSnapshotError];
+            if ( parentSnapshot == nil )
+            {
+                localError = [self isTokenOrCloseCancelled: token] ? [self cancelledError]
+                                                                   : (parentSnapshotError ?: DIXStoreMutationError(_db, @"Reading removal parent snapshot"));
+                ok = NO;
+                break;
+            }
+            DIXModelChange *change = [DIXModelChange removeChangeForItem: oldSnapshot
+                                                                  parent: parentSnapshot
+                                                                   index: 0];
+            change.oldItem = oldSnapshot;
+            change.oldItemID = oldSnapshot.nodeID;
+            change.itemID = oldSnapshot.nodeID;
+            change.parentID = oldParentID;
+            [changes addObject: change];
+        }
+    }
+
+    if ( ok && [self isTokenOrCloseCancelled: token] )
+    {
+        localError = [self cancelledError];
+        ok = NO;
+    }
+    if ( ok )
+    {
+        if ( !DIXStoreExecSQL(_db, @"COMMIT;", &localError) )
+            ok = NO;
+        else
+            inTransaction = NO;
+    }
+    if ( !ok && inTransaction )
+    {
+        sqlite3_exec(_db, "ROLLBACK;", NULL, NULL, NULL);
+        [changes removeAllObjects];
+    }
+    if ( !ok && error != NULL )
+        *error = localError;
+    return ok;
+}
+
+- (void) mergeStagingDatabaseAtURL: (NSURL *) stagingURL
+                    replacingPath: (NSString *) oldPath
+                         targetID: (DIXNodeID) targetID
+                         parentID: (DIXNodeID) parentID
+                           isRoot: (BOOL) isRoot
+                          options: (DIXViewOptions) options
+                     zoomedNodeID: (DIXNodeID) zoomedID
+                            token: (DIXQueryToken *) token
+                       completion: (DIXStagingMergeCompletion) completion
+{
+    [self registerActiveToken: token];
+    dispatch_async(_queue, ^{
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        NSError *error = nil;
+        DIXNodeID newTargetID = isRoot ? DIXRootNodeID : targetID;
+        DIXNodeID newParentID = parentID;
+        DIXNodeSnapshot *newTargetSnapshot = nil;
+        DIXNodeSnapshot *newParentSnapshot = nil;
+        DIXNodeSnapshot *newRootSnapshot = nil;
+        if ( _closed )
+            error = [self closedError];
+        else if ( [self isTokenOrCloseCancelled: token] )
+            error = [self cancelledError];
+        else
+        {
+            BOOL merged = [self performStagingMergeAtURL: stagingURL
+                                           replacingPath: oldPath
+                                                targetID: targetID
+                                                parentID: parentID
+                                                  isRoot: isRoot
+                                                 options: options
+                                                   token: token
+                                         outNewTargetID: &newTargetID
+                                         outNewParentID: &newParentID
+                                                   error: &error];
+            if ( merged && !_closed && ![self isTokenOrCloseCancelled: token] )
+            {
+                DIXNodeID effectiveZoomedID = (zoomedID == (isRoot ? DIXRootNodeID : targetID)) ? newTargetID : zoomedID;
+                newTargetSnapshot = [self snapshotForNodeID: newTargetID
+                                                    options: options
+                                                   zoomedID: effectiveZoomedID
+                                                      token: token
+                                                      error: &error];
+                if ( newTargetSnapshot == nil )
+                {
+                    // Keep the committed refresh result available even if a
+                    // snapshot fetch failed; error remains set for the caller.
+                }
+                if ( !isRoot && newParentID > 0 )
+                    newParentSnapshot = [self snapshotForNodeID: newParentID
+                                                        options: options
+                                                       zoomedID: effectiveZoomedID
+                                                          token: token
+                                                          error: NULL];
+                if ( newTargetID == DIXRootNodeID )
+                    newRootSnapshot = newTargetSnapshot;
+                else
+                    newRootSnapshot = [self snapshotForNodeID: DIXRootNodeID
+                                                      options: options
+                                                     zoomedID: effectiveZoomedID
+                                                        token: token
+                                                        error: NULL];
+            }
+        }
+        if ( stagingURL != nil )
+            DIXRemoveScanDatabaseFilesInTempRoot(stagingURL);
+        if ( ![self isClosedError: error] && [self isTokenOrCloseCancelled: token] )
+        {
+            newTargetSnapshot = nil;
+            newParentSnapshot = nil;
+            newRootSnapshot = nil;
+            error = [self cancelledError];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ( completion != nil )
+                completion(newTargetSnapshot, newParentSnapshot, newRootSnapshot,
+                           isRoot ? DIXRootNodeID : targetID, newTargetID, error);
+            [self unregisterActiveToken: token];
+        });
+        [pool drain];
+    });
+}
+
+- (void) applyTrashOperationsWithItems: (NSArray<DIXNodeSnapshot *> *) items
+                       resultingURLs: (NSArray *) newFileURLs
+                              options: (DIXViewOptions) options
+                         zoomedNodeID: (DIXNodeID) zoomedID
+                                token: (DIXQueryToken *) token
+                           completion: (DIXTrashMutationCompletion) completion
+{
+    [self registerActiveToken: token];
+    dispatch_async(_queue, ^{
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        NSError *error = nil;
+        NSMutableArray *changes = [NSMutableArray array];
+        DIXNodeSnapshot *newRootSnapshot = nil;
+        if ( _closed )
+            error = [self closedError];
+        else if ( [self isTokenOrCloseCancelled: token] )
+            error = [self cancelledError];
+        else
+        {
+            BOOL ok = [self performTrashOperationsWithItems: items
+                                            resultingURLs: newFileURLs
+                                                   options: options
+                                              zoomedNodeID: zoomedID
+                                                     token: token
+                                                   changes: changes
+                                                     error: &error];
+            if ( ok && !_closed && ![self isTokenOrCloseCancelled: token] )
+            {
+                newRootSnapshot = [self snapshotForNodeID: DIXRootNodeID
+                                                  options: options
+                                                 zoomedID: zoomedID
+                                                    token: token
+                                                    error: NULL];
+            }
+            else if ( !ok )
+            {
+                [changes removeAllObjects];
+            }
+        }
+        if ( ![self isClosedError: error] && [self isTokenOrCloseCancelled: token] )
+        {
+            [changes removeAllObjects];
+            newRootSnapshot = nil;
+            error = [self cancelledError];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ( completion != nil )
+                completion(changes, newRootSnapshot, error);
+            [self unregisterActiveToken: token];
+        });
+        [pool drain];
+    });
+}
+
+- (void) fetchScanErrorsWithCompletion: (void (^)(NSArray<DIXScanErrorEntry *> *errors, NSError *error)) completion
+{
+    dispatch_async(_queue, ^{
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        NSError *error = nil;
+        NSMutableArray *errors = [NSMutableArray array];
+        if ( _closed )
+            error = [self closedError];
+        else if ( [self openDatabaseIfNeeded: &error] )
+        {
+            sqlite3_stmt *stmt = NULL;
+            if ( !DIXStorePrepareSQL(_db, @"SELECT path, reason FROM scan_errors ORDER BY id;", &stmt, &error) )
+            {
+            }
+            else
+            {
+                while ( true )
+                {
+                    int rc = sqlite3_step(stmt);
+                    if ( rc == SQLITE_ROW )
+                    {
+                        NSString *path = DIXStoreStringFromColumn(stmt, 0);
+                        NSString *reason = DIXStoreStringFromColumn(stmt, 1);
+                        [errors addObject: [DIXScanErrorEntry entryWithPath: path reason: reason]];
+                    }
+                    else if ( rc == SQLITE_DONE )
+                        break;
+                    else
+                    {
+                        error = DIXStoreMutationError(_db, @"Fetching scan errors");
+                        break;
+                    }
+                }
+                sqlite3_finalize(stmt);
+                if ( error != nil )
+                    [errors removeAllObjects];
+            }
+        }
+        NSArray *result = [NSArray arrayWithArray: errors];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ( completion != nil )
+                completion(result, error);
+        });
+        [pool drain];
+    });
+}
+
+- (void) fetchSkippedPathsWithCompletion: (void (^)(NSArray<NSString *> *paths, NSError *error)) completion
+{
+    dispatch_async(_queue, ^{
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        NSError *error = nil;
+        NSMutableArray *paths = [NSMutableArray array];
+        if ( _closed )
+            error = [self closedError];
+        else if ( [self openDatabaseIfNeeded: &error] )
+        {
+            sqlite3_stmt *stmt = NULL;
+            if ( !DIXStorePrepareSQL(_db, @"SELECT path FROM skipped_paths ORDER BY id;", &stmt, &error) )
+            {
+            }
+            else
+            {
+                while ( true )
+                {
+                    int rc = sqlite3_step(stmt);
+                    if ( rc == SQLITE_ROW )
+                        [paths addObject: DIXStoreStringFromColumn(stmt, 0)];
+                    else if ( rc == SQLITE_DONE )
+                        break;
+                    else
+                    {
+                        error = DIXStoreMutationError(_db, @"Fetching skipped paths");
+                        break;
+                    }
+                }
+                sqlite3_finalize(stmt);
+                if ( error != nil )
+                    [paths removeAllObjects];
+            }
+        }
+        NSArray *result = [NSArray arrayWithArray: paths];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ( completion != nil )
+                completion(result, error);
+        });
+        [pool drain];
+    });
+}
 
 - (void) closeWithCompletion: (void (^)(void)) completion
 {

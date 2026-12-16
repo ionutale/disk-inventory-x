@@ -15,6 +15,7 @@ BOOL g_testCancelLoadingPanel = NO;
 - (void) showPanel {}
 - (void) hidePanel {}
 - (void) showPanelWithFSItem: (FSItem *) fsItem {}
+- (void) showPanelWithNode: (DIXNodeSnapshot *) node {}
 - (NSWindow *) panel { return nil; }
 @end
 

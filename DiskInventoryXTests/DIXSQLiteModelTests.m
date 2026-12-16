@@ -2891,4 +2891,74 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertFalse([rootSlashChild displayFolderName] == nil);
 }
 
+- (void) testStoreStagingMergeFailureRollsBackAndCleansStaging
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *databaseURL = [self newDatabaseURL];
+    DIXScanStore *store = [self scannedStoreWithDatabaseURL: databaseURL usePhysicalSize: NO showPackageContents: NO];
+    NSString *dbPath = [databaseURL path];
+    long long nodeCountBefore = DIXTestCount(dbPath, @"SELECT COUNT(*) FROM nodes;", nil);
+    NSString *subPath = [_fixtureRoot stringByAppendingPathComponent: @"sub"];
+    NSDictionary *subRow = DIXTestFindRow(DIXTestFetchRows(dbPath, @"SELECT id, path FROM nodes;", nil), @"path", subPath);
+    XCTAssertNotNil(subRow);
+    DIXNodeID subID = (DIXNodeID)[[subRow objectForKey: @"id"] longLongValue];
+
+    NSError *createError = nil;
+    NSURL *stagingDirectoryURL = DIXCreateTemporaryScanDirectoryURL(&createError);
+    XCTAssertNotNil(stagingDirectoryURL);
+    XCTAssertNil(createError);
+    if ( stagingDirectoryURL == nil )
+        return;
+    [_tempScanDirs addObject: stagingDirectoryURL];
+    NSURL *badStagingURL = [stagingDirectoryURL URLByAppendingPathComponent: @"bad.sqlite"];
+    XCTAssertTrue([[@"not a sqlite database" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [badStagingURL path] atomically: NO]);
+
+    DIXQueryToken *token = [store newQueryToken];
+    DIXNodeSnapshot *newTarget = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [store mergeStagingDatabaseAtURL: badStagingURL
+                           replacingPath: subPath
+                                targetID: subID
+                                parentID: DIXRootNodeID
+                                  isRoot: NO
+                                 options: DIXViewOptionsMake(NO, NO)
+                            zoomedNodeID: DIXRootNodeID
+                                   token: token
+                              completion: ^(DIXNodeSnapshot *nt, DIXNodeSnapshot *np, DIXNodeSnapshot *nr,
+                                            DIXNodeID oid, DIXNodeID nid, NSError *e) {
+            callback(nt, e);
+        }];
+    }];
+    XCTAssertTrue(_lastAsyncOnMain);
+    XCTAssertNil(newTarget);
+    XCTAssertNotNil(_lastAsyncError);
+    XCTAssertEqual(_lastAsyncError.code, DIXScanStoreErrorSQL);
+    XCTAssertEqual(DIXTestCount(dbPath, @"SELECT COUNT(*) FROM nodes;", nil), nodeCountBefore);
+    XCTAssertNotNil(DIXTestFindRow(DIXTestFetchRows(dbPath, @"SELECT id, path FROM nodes;", nil), @"path", subPath));
+    XCTAssertFalse([fm fileExistsAtPath: [badStagingURL path]]);
+    XCTAssertFalse([fm fileExistsAtPath: [stagingDirectoryURL path]]);
+
+    // A missing staging file fails safely without touching live rows.
+    NSURL *missingStagingURL = [stagingDirectoryURL URLByAppendingPathComponent: @"missing.sqlite"];
+    DIXNodeSnapshot *missingTarget = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [store mergeStagingDatabaseAtURL: missingStagingURL
+                           replacingPath: subPath
+                                targetID: subID
+                                parentID: DIXRootNodeID
+                                  isRoot: NO
+                                 options: DIXViewOptionsMake(NO, NO)
+                            zoomedNodeID: DIXRootNodeID
+                                   token: token
+                              completion: ^(DIXNodeSnapshot *nt, DIXNodeSnapshot *np, DIXNodeSnapshot *nr,
+                                            DIXNodeID oid, DIXNodeID nid, NSError *e) {
+            callback(nt, e);
+        }];
+    }];
+    XCTAssertNil(missingTarget);
+    XCTAssertNotNil(_lastAsyncError);
+    XCTAssertEqual(DIXTestCount(dbPath, @"SELECT COUNT(*) FROM nodes;", nil), nodeCountBefore);
+
+    [self closeStore: store deleteDatabase: YES];
+    [token release];
+}
+
 @end

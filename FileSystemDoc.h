@@ -14,35 +14,44 @@
 
 //
 
-
 #import <Cocoa/Cocoa.h>
-#import "FSItem.h"
 #import "Preferences.h"
 #import "LoadingPanelController.h"
 #import "FileTypeColors.h"
 #import "FileKindStatistic.h"
-#import "FSItemChange.h"
+#import "DIXScanStore.h"
+#import "DIXNodeSnapshot.h"
+#import "DIXModelChange.h"
 
-@class DirectoryScanner;
+@class DIXNodePage;
+@class DIXTreeMapSnapshot;
+@class DIXSQLiteScanner;
+@class DIXScanErrorEntry;
 
 @interface FileSystemDoc : NSDocument
 {
-    FSItem *_rootItem;
-    FSItem *_selectedItem;
+    DIXScanStore *_scanStore;
+    DIXNodeSnapshot *_rootItem;
+    DIXNodeSnapshot *_selectedItem;
     NSMutableArray *_zoomStack;
-    NSMutableDictionary *_fileKindStatistics;	//dictionary: kind name -> FileKindStatistic
-	NSMutableDictionary *_viewOptions;
-	FileTypeColors *_kindColors;
-	
-	//these variables are used during the initial directory scan
-	LoadingPanelController *_progressController;
-	NSMutableArray *_directoryStack;
-    DirectoryScanner *_activeScanner;
-    NSArray *_scanErrors;
-    NSArray *_scanSkippedPaths;
-    NSMutableDictionary *_lazyKindItems;
-    NSMutableDictionary *_lazyKindItemsByKind;
-    NSSet *_lazyAllKindItems;
+    NSMutableDictionary *_fileKindStatistics; // dictionary: kind name -> FileKindStatistic
+    NSMutableDictionary *_viewOptions;
+    FileTypeColors *_kindColors;
+
+    //these variables are used during the initial directory scan / refresh
+    LoadingPanelController *_progressController;
+    DIXSQLiteScanner *_activeScanner;
+    NSMutableArray *_scanErrors;
+    NSMutableArray *_scanSkippedPaths;
+    NSUInteger _scanErrorCount;
+    NSUInteger _scanSkippedCount;
+
+    NSUInteger _generation;
+    NSHashTable *_registeredTokens;
+    DIXQueryToken *_kindStatisticsToken;
+    BOOL _mutationInProgress;
+    NSMutableArray *_pendingMutationBlocks;
+    BOOL _closed;
 }
 
 - (BOOL) showPhysicalFileSize;
@@ -56,52 +65,83 @@
 - (BOOL) ignoreCreatorCode;
 - (void) setIgnoreCreatorCode: (BOOL) ignoreIt;
 
-- (BOOL) itemIsNode: (FSItem*) item; //helper method; returns YES/NO for packages depending on the showPackageContents-Flag
+- (DIXScanStore *) scanStore;
 
-- (FSItem*) rootItem;
+// Returns a retained (+1) query token registered with the document.
+// Bumping the document generation (zoom/view-option/refresh/delete/close)
+// cancels all issued tokens. The caller must release the returned token.
+- (DIXQueryToken *) newQueryToken;
+- (NSUInteger) generation;
 
-- (BOOL) moveItemToTrash: (FSItem*) item error:(NSError **)error;//will post a "FSItemsChangedNotification"
+- (BOOL) itemIsNode: (DIXNodeSnapshot *) item; //helper method; returns YES/NO for packages depending on the showPackageContents-Flag
+
+- (DIXNodeSnapshot *) rootItem;
+- (DIXNodeSnapshot *) zoomedItem;
+- (void) zoomIntoItem: (DIXNodeSnapshot *) item; //will post a "ZoomedItemChangedNotification"
+- (void) zoomOutToItem: (DIXNodeSnapshot *) item;
+- (void) zoomOutOneStep;
+- (NSArray *) zoomStack;
+
+- (DIXNodeSnapshot *) selectedItem;
+- (void) setSelectedItem: (DIXNodeSnapshot *) item; //will post a "GlobalSelectionChangedNotification"
+
+- (void)fetchNodeWithID: (DIXNodeID) nodeID
+                  token: (DIXQueryToken *) token
+             completion: (void (^)(DIXNodeSnapshot *snapshot, NSError *error)) completion;
+
+- (void)fetchChildrenOfNodeID: (DIXNodeID) parentID
+                       offset: (NSUInteger) offset
+                        limit: (NSUInteger) limit
+                        token: (DIXQueryToken *) token
+                   completion: (void (^)(DIXNodePage *page, NSError *error)) completion;
+
+- (void)fetchSelectionPageForKindName: (NSString *) kindName
+                           searchText: (NSString *) searchText
+                               scopes: (DIXSearchScope) scopes
+                      sortDescriptors: (NSArray *) sortDescriptors
+                               offset: (NSUInteger) offset
+                                limit: (NSUInteger) limit
+                                token: (DIXQueryToken *) token
+                           completion: (void (^)(DIXNodePage *page, NSError *error)) completion;
+
+- (void)fetchKindStatisticsWithCompletion: (void (^)(void)) completion;
+- (void)fetchKindStatisticsWithToken: (DIXQueryToken *) token
+                          completion: (void (^)(void)) completion;
+
+- (void)fetchTreeMapSnapshotForBoundsSize: (NSSize) size
+                                    token: (DIXQueryToken *) token
+                               completion: (void (^)(DIXTreeMapSnapshot *snapshot, NSError *error)) completion;
+
+- (void)refreshItem: (DIXNodeSnapshot *) item
+         completion: (void (^)(BOOL changed)) completion;
 
 // Performs only the file system operation; safe to call from a background thread.
 // On success, *newFileInTrash is retained (+1) if the item was moved to a trash folder.
-+ (BOOL) moveItemAtURLToTrash: (NSURL*) itemURL
-                 resultingURL: (NSURL* _Nullable * _Nullable) newFileInTrash
-                       error: (NSError* _Nullable * _Nullable) error;
-
-// Updates the data model after a successful file system operation; call on the main thread.
-// Will post a "FSItemsChangedNotification".
-- (void) itemMovedToTrash: (FSItem*) item
-              originalURL: (NSURL*) originalURL
-           resultingURL: (NSURL* _Nullable) newFileInTrash;
++ (BOOL) moveItemAtURLToTrash: (NSURL *) itemURL
+                 resultingURL: (NSURL * _Nullable * _Nullable) newFileInTrash
+                       error: (NSError * _Nullable * _Nullable) error;
 
 // Batch variant for successful filesystem operations; newFileURLs contains NSURL or NSNull per item.
-- (void) itemsMovedToTrash: (NSArray *) items resultingURLs: (NSArray *) newFileURLs;
+// Updates the data model on the main thread and posts a "FSItemsChangedNotification"
+// carrying a DIXModelChange batch under DIXModelChangeKey.
+- (void) itemsMovedToTrash: (NSArray *) items
+            resultingURLs: (NSArray *) newFileURLs
+               completion: (void (^)(void)) completion;
 
-- (void) refreshItem: (FSItem*) item;//will post a "FSItemsChangedNotification"
+- (FileKindStatistic *) kindStatisticForItem: (DIXNodeSnapshot *) item;
+- (FileKindStatistic *) kindStatisticForKind: (NSString *) kindName;
+- (NSDictionary *) kindStatistics;
 
-- (FSItem*) zoomedItem;
-- (void) zoomIntoItem: (FSItem*) item; //will post a "ZoomedItemChangedNotification"
-- (void) zoomOutToItem: (FSItem*) item;
-- (void) zoomOutOneStep;
-- (NSArray*) zoomStack;
-
-- (FSItem*) selectedItem;
-- (void) setSelectedItem: (FSItem*) item; //will post a "GlobalSelectionChangedNotification"
-
-- (FileKindStatistic*) kindStatisticForItem: (FSItem*) item;
-- (FileKindStatistic*) kindStatisticForKind: (NSString*) kindName;
-- (NSDictionary*) kindStatistics;
-- (NSSet *) itemsForKind: (NSString *) kindName;
-- (NSSet *) allItemsForKindStatistics;
-
-- (FileTypeColors*) fileTypeColors;
-
-- (void) refreshFileKindStatistics;
+- (FileTypeColors *) fileTypeColors;
 
 - (NSArray *) scanErrors;
 - (NSUInteger) scanErrorCount;
 - (NSUInteger) scanSkippedCount;
 - (NSArray *) scanSkippedPaths;
+- (void)fetchScanErrorsWithCompletion: (void (^)(NSArray<DIXScanErrorEntry *> *errors, NSError *error)) completion;
+- (void)fetchSkippedPathsWithCompletion: (void (^)(NSArray<NSString *> *paths, NSError *error)) completion;
+
+- (void)closeDocumentStoreWithCompletion: (void (^)(void)) completion;
 
 @end
 
@@ -111,7 +151,7 @@ extern NSString *DocKeySelectedItem;
 /* FileSystemDoc Notifications */
 extern NSString *GlobalSelectionChangedNotification; //userInfo contains new and old selection
 extern NSString *ZoomedItemChangedNotification; //userInfo contains new and old zoomed item
-extern NSString *FSItemsChangedNotification; //some items are modified, deleted or added; userInfo is nil
+extern NSString *FSItemsChangedNotification; //userInfo contains DIXModelChange under DIXModelChangeKey
 extern NSString *ViewOptionChangedNotification; //the name of the changed option is stored in userInfo for key ChangedViewOption (see next line)
 extern NSString *ChangedViewOption;
 extern NSString *NewItem;

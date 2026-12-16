@@ -1,3 +1,11 @@
+//
+//  DIXModelTests.m
+//  Disk Inventory X
+//
+//  Document/model tests for the SQLite-backed async document facade plus
+//  retained non-FSItem fixture tests.
+//
+
 #import <XCTest/XCTest.h>
 #import <objc/runtime.h>
 #include <sys/stat.h>
@@ -6,37 +14,78 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <limits.h>
-#include <mach/mach.h>
-#include <malloc/malloc.h>
-#import "FSItem.h"
-#import "FSItem-Utilities.h"
 #import "FileSystemDoc.h"
-#import "FSItemIndex.h"
-#import "NSURL-Extensions.h"
-#import "DirectoryScanner.h"
+#import "DIXNodeSnapshot.h"
+#import "DIXScanStore.h"
+#import "DIXSQLiteScanner.h"
+#import "DIXModelChange.h"
+#import "DIXTreeMapSnapshot.h"
+#import "FileKindStatistic.h"
 #import "ScanSettings.h"
 #import "DirectoryDeleter.h"
 #import "RecentLocations.h"
 #import "AppsForItem.h"
-
-@interface FSItem (TestPrivate)
-- (id) initWithURL: (NSURL *) url parent: (FSItem *) parent setKindString: (BOOL) setKindString usePhysicalSize: (BOOL) usePhysicalSize;
-@end
-
-@interface FileSystemDoc (TestPrivate)
-- (ScanResult *) runScanOfURL: (NSURL *) rootURL progressWindow: (NSWindow *) window;
-@end
+#import "NSURL-Extensions.h"
+#import "Preferences.h"
 
 extern BOOL g_testCancelLoadingPanel;
 
-
-static uint64_t DIXPhysicalFootprint(void)
+@interface DIXTestKVOObserver : NSObject
 {
-    task_vm_info_data_t info;
-    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    if ( task_info( mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count ) == KERN_SUCCESS )
-        return info.phys_footprint;
-    return 0;
+    void (^_block)(NSString *keyPath, id object, NSDictionary *change);
+}
+- (instancetype)initWithBlock:(void (^)(NSString *keyPath, id object, NSDictionary *change))block;
+@end
+
+@implementation DIXTestKVOObserver
+
+- (instancetype)initWithBlock:(void (^)(NSString *keyPath, id object, NSDictionary *change))block
+{
+    self = [super init];
+    if ( self != nil )
+        _block = [block copy];
+    return self;
+}
+
+- (void)dealloc
+{
+    [_block release];
+    [super dealloc];
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary *)change
+                       context:(void *)context
+{
+    if ( _block != nil )
+        _block(keyPath, object, change);
+}
+
+@end
+
+static BOOL DIXTestWriteString(NSString *path, NSString *string)
+{
+    NSData *data = [string dataUsingEncoding: NSUTF8StringEncoding];
+    int fd = open([path fileSystemRepresentation], O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if ( fd < 0 )
+        return NO;
+    const uint8_t *bytes = [data bytes];
+    NSUInteger remaining = [data length];
+    NSUInteger offset = 0;
+    while ( remaining > 0 )
+    {
+        ssize_t written = write(fd, bytes + offset, remaining);
+        if ( written <= 0 )
+        {
+            close(fd);
+            return NO;
+        }
+        offset += (NSUInteger)written;
+        remaining -= (NSUInteger)written;
+    }
+    close(fd);
+    return YES;
 }
 
 @interface DIXModelTests : XCTestCase
@@ -61,13 +110,14 @@ static uint64_t DIXPhysicalFootprint(void)
     [fm createDirectoryAtPath: [root stringByAppendingPathComponent: @"My.app/Contents"]
   withIntermediateDirectories: YES attributes: nil error: NULL];
 
-    [[@"hello" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [root stringByAppendingPathComponent: @"sub/a.txt"] atomically: NO];
-    [[@"world!" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [root stringByAppendingPathComponent: @"sub/b.txt"] atomically: NO];
-    [[@"top" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [root stringByAppendingPathComponent: @"top.txt"] atomically: NO];
-    [[@"secret" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [root stringByAppendingPathComponent: @".hidden/secret"] atomically: NO];
-    [[@"plist" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [root stringByAppendingPathComponent: @"My.app/Contents/info.plist"] atomically: NO];
-    [[@"unicode" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [root stringByAppendingPathComponent: @"café.txt"] atomically: NO];
-    [[@"plain" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [root stringByAppendingPathComponent: @"plainfile"] atomically: NO];
+    XCTAssertTrue(DIXTestWriteString([root stringByAppendingPathComponent: @"sub/a.txt"], @"hello"));
+    XCTAssertTrue(DIXTestWriteString([root stringByAppendingPathComponent: @"sub/b.txt"], @"world!"));
+    XCTAssertTrue(DIXTestWriteString([root stringByAppendingPathComponent: @"top.txt"], @"top"));
+    XCTAssertTrue(DIXTestWriteString([root stringByAppendingPathComponent: @".hidden/secret"], @"secret"));
+    XCTAssertTrue(DIXTestWriteString([root stringByAppendingPathComponent: @"My.app/Contents/info.plist"], @"plist"));
+    XCTAssertTrue(DIXTestWriteString([root stringByAppendingPathComponent: @"My.app/Contents/extra.json"], @"{\"x\":1}"));
+    XCTAssertTrue(DIXTestWriteString([root stringByAppendingPathComponent: @"café.txt"], @"unicode"));
+    XCTAssertTrue(DIXTestWriteString([root stringByAppendingPathComponent: @"plainfile"], @"plain"));
 
     [fm createSymbolicLinkAtPath: [root stringByAppendingPathComponent: @"link.txt"]
              withDestinationPath: @"top.txt" error: NULL];
@@ -75,975 +125,1414 @@ static uint64_t DIXPhysicalFootprint(void)
     return root;
 }
 
+- (BOOL) writeRelativePath: (NSString *) relative contents: (NSString *) contents
+{
+    NSString *fullPath = [_fixtureRoot stringByAppendingPathComponent: relative];
+    NSString *parent = [fullPath stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath: parent withIntermediateDirectories: YES attributes: nil error: NULL];
+    return DIXTestWriteString(fullPath, contents);
+}
+
 - (void) setUp
 {
     [super setUp];
-    _fixtureRoot = [self makeFixture];
+    _fixtureRoot = [[self makeFixture] retain];
+    DIXClearCancelledOpenFlag();
+    g_testCancelLoadingPanel = NO;
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
 }
 
 - (void) tearDown
 {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    chmod([[_fixtureRoot stringByAppendingPathComponent: @"locked"] fileSystemRepresentation], 0755);
+    chmod([[_fixtureRoot stringByAppendingPathComponent: @"locked/deep"] fileSystemRepresentation], 0755);
+    chmod([[_fixtureRoot stringByAppendingPathComponent: @"partial"] fileSystemRepresentation], 0755);
+    g_testCancelLoadingPanel = NO;
+    DIXClearCancelledOpenFlag();
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
     if ( _fixtureRoot != nil )
-    {
-        chmod([[_fixtureRoot stringByAppendingPathComponent: @"locked"] fileSystemRepresentation], 0755);
-        chmod([[_fixtureRoot stringByAppendingPathComponent: @"locked/deep"] fileSystemRepresentation], 0755);
-    }
-    if ( _fixtureRoot != nil )
-        [[NSFileManager defaultManager] removeItemAtPath: _fixtureRoot error: NULL];
+        [fm removeItemAtPath: _fixtureRoot error: NULL];
+    [_fixtureRoot release];
     _fixtureRoot = nil;
     [super tearDown];
 }
 
-- (FSItem *) scanFixture
+#pragma mark ----------------- document test helpers -------------------
+
+- (void) configureLogicalHiddenOptionsForDoc: (FileSystemDoc *) doc
 {
-    FSItem *root = [[[FSItem alloc] initWithPath: _fixtureRoot] autorelease];
-    [root loadChildren];
-    return root;
+    [doc setShowPhysicalFileSize: NO];
+    [doc setShowPackageContents: NO];
+    [doc setShowFreeSpace: NO];
+    [doc setShowOtherSpace: NO];
+    [doc setIgnoreCreatorCode: NO];
 }
 
-- (FSItem *) findRelativePath: (NSString *) relativePath inItem: (FSItem *) item
+- (FileSystemDoc *) newScannedDocument
 {
-    FSItem *current = item;
-    for ( NSString *component in [relativePath pathComponents] )
-    {
-        if ( [component isEqualToString: @"/"] || [component length] == 0 )
-            continue;
-        FSItem *found = nil;
-        NSString *normalizedComponent = [component precomposedStringWithCanonicalMapping];
-        for ( unsigned i = 0; i < [current childCount]; i++ )
-        {
-            FSItem *child = [current childAtIndex: i];
-            if ( [[[child name] precomposedStringWithCanonicalMapping] isEqualToString: normalizedComponent] )
-            {
-                found = child;
-                break;
-            }
-        }
-        if ( found == nil )
-            return nil;
-        current = found;
-    }
-    return current;
-}
-
-- (FileSystemDoc *) documentWithRoot: (FSItem *) root
-{
-    FileSystemDoc *doc = [[[FileSystemDoc alloc] init] autorelease];
-    object_setIvar(doc, class_getInstanceVariable([FileSystemDoc class], "_rootItem"), [root retain]);
+    FileSystemDoc *doc = [[FileSystemDoc alloc] init];
+    [self configureLogicalHiddenOptionsForDoc: doc];
+    XCTAssertTrue([doc readFromFile: _fixtureRoot ofType: nil], @"initial scan failed");
     return doc;
 }
 
-- (void) testScanMetadata
+- (id) waitForAsync: (void (^)(void (^callback)(id result, NSError *error))) start
+              error: (NSError **) outError
+             onMain: (BOOL *) outOnMain
 {
-    FSItem *root = [self scanFixture];
+    __block id blockResult = nil;
+    __block NSError *blockError = nil;
+    __block BOOL onMain = NO;
+    XCTestExpectation *expectation = [self expectationWithDescription: @"async operation"];
+    start(^(id result, NSError *error) {
+        onMain = [NSThread isMainThread];
+        blockResult = [result retain];
+        blockError = [error retain];
+        [expectation fulfill];
+    });
+    [self waitForExpectationsWithTimeout: 20.0 handler: nil];
+    if ( outError != NULL )
+        *outError = [blockError autorelease];
+    else
+        [blockError release];
+    if ( outOnMain != NULL )
+        *outOnMain = onMain;
+    return [blockResult autorelease];
+}
+
+- (void) waitForKVOChangeOnObject: (id) object
+                          keyPath: (NSString *) keyPath
+                           action: (void (^)(void)) action
+{
+    XCTestExpectation *expectation = [self expectationWithDescription: [@"KVO " stringByAppendingString: keyPath]];
+    __block BOOL fulfilled = NO;
+    DIXTestKVOObserver *observer = [[DIXTestKVOObserver alloc] initWithBlock: ^(NSString *kp, id obj, NSDictionary *change) {
+        if ( !fulfilled )
+        {
+            fulfilled = YES;
+            [expectation fulfill];
+        }
+    }];
+    [object addObserver: observer forKeyPath: keyPath options: 0 context: NULL];
+    if ( action != nil )
+        action();
+    [self waitForExpectationsWithTimeout: 20.0 handler: nil];
+    [object removeObserver: observer forKeyPath: keyPath];
+    [observer release];
+}
+
+- (NSDictionary *) waitForNotificationNamed: (NSString *) name
+                                     object: (id) object
+                                     action: (void (^)(void)) action
+{
+    __block NSDictionary *userInfo = nil;
+    XCTestExpectation *expectation = [self expectationWithDescription: name];
+    id observer = [[NSNotificationCenter defaultCenter] addObserverForName: name
+                                                                     object: object
+                                                                      queue: nil
+                                                                  usingBlock: ^(NSNotification *note) {
+        if ( userInfo == nil )
+            userInfo = [[note userInfo] copy];
+        [expectation fulfill];
+    }];
+    if ( action != nil )
+        action();
+    [self waitForExpectationsWithTimeout: 20.0 handler: nil];
+    [[NSNotificationCenter defaultCenter] removeObserver: observer];
+    return [userInfo autorelease];
+}
+
+- (BOOL) waitUntilCondition: (BOOL (^)(void)) condition timeout: (NSTimeInterval) timeout
+{
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow: timeout];
+    while ( !condition() && [deadline timeIntervalSinceNow] > 0 )
+        [[NSRunLoop currentRunLoop] runMode: NSDefaultRunLoopMode
+                                 beforeDate: [NSDate dateWithTimeIntervalSinceNow: 0.02]];
+    return condition();
+}
+
+- (DIXNodeSnapshot *) fetchNodeAtRelativePath: (NSString *) relativePath doc: (FileSystemDoc *) doc
+{
+    NSString *fullPath = [relativePath length] > 0
+        ? [_fixtureRoot stringByAppendingPathComponent: relativePath]
+        : _fixtureRoot;
+    DIXQueryToken *token = [doc newQueryToken];
+    NSError *error = nil;
+    BOOL onMain = NO;
+    DIXNodeSnapshot *snapshot = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [[doc scanStore] fetchPathNodeIDForPath: fullPath
+                                nearestAncestor: NO
+                                          token: token
+                                     completion: ^(DIXNodeSnapshot *s, NSError *e) { callback(s, e); }];
+    } error: &error onMain: &onMain];
+    [token release];
+    XCTAssertNil(error);
+    XCTAssertTrue(onMain);
+    return snapshot;
+}
+
+- (NSArray<DIXNodeSnapshot *> *) fetchAllChildrenOfNodeID: (DIXNodeID) parentID
+                                                       doc: (FileSystemDoc *) doc
+                                                     limit: (NSUInteger) limit
+{
+    NSMutableArray *rows = [NSMutableArray array];
+    DIXQueryToken *token = [doc newQueryToken];
+    NSUInteger offset = 0;
+    NSUInteger guard = 0;
+    while ( guard++ < 10000 )
+    {
+        NSError *error = nil;
+        BOOL onMain = NO;
+        DIXNodePage *page = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+            [doc fetchChildrenOfNodeID: parentID offset: offset limit: limit token: token
+                            completion: ^(DIXNodePage *p, NSError *e) { callback(p, e); }];
+        } error: &error onMain: &onMain];
+        XCTAssertNil(error);
+        XCTAssertTrue(onMain);
+        XCTAssertNotNil(page);
+        if ( page == nil )
+            break;
+        XCTAssertEqual(page.offset, offset);
+        [rows addObjectsFromArray: page.rows];
+        if ( !page.hasMore )
+            break;
+        XCTAssertEqual([page.rows count], limit);
+        offset += [page.rows count];
+    }
+    XCTAssertLessThan(guard, 10000u, @"paging did not terminate");
+    [token release];
+    return rows;
+}
+
+- (NSArray<DIXNodeSnapshot *> *) fetchAllSelectionRowsWithSearchText: (NSString *) searchText
+                                                             scopes: (DIXSearchScope) scopes
+                                                            options: (NSDictionary *) ignored
+                                                                doc: (FileSystemDoc *) doc
+{
+    NSMutableArray *rows = [NSMutableArray array];
+    DIXQueryToken *token = [doc newQueryToken];
+    NSUInteger offset = 0;
+    NSUInteger guard = 0;
+    while ( guard++ < 10000 )
+    {
+        NSError *error = nil;
+        BOOL onMain = NO;
+        DIXNodePage *page = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+            [doc fetchSelectionPageForKindName: nil searchText: searchText scopes: scopes
+                               sortDescriptors: nil offset: offset limit: 2 token: token
+                                    completion: ^(DIXNodePage *p, NSError *e) { callback(p, e); }];
+        } error: &error onMain: &onMain];
+        XCTAssertNil(error);
+        XCTAssertTrue(onMain);
+        XCTAssertNotNil(page);
+        if ( page == nil )
+            break;
+        [rows addObjectsFromArray: page.rows];
+        if ( !page.hasMore )
+            break;
+        offset += [page.rows count];
+    }
+    XCTAssertLessThan(guard, 10000u, @"selection paging did not terminate");
+    [token release];
+    return rows;
+}
+
+- (NSArray *) tempScanDirectoryNames
+{
+    NSArray *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath: DIXTempScanRootPath() error: NULL];
+    return names != nil ? [names sortedArrayUsingSelector: @selector(compare:)] : @[];
+}
+
+#pragma mark ----------------- document tests -------------------
+
+- (void) testDocumentInitialScanAdoptsSQLiteStoreAndSummaries
+{
+    XCTAssertTrue([self writeRelativePath: @"skipme/nested/skip.txt" contents: @"skip"]);
+    XCTAssertTrue([self writeRelativePath: @"locked/deep/file.txt" contents: @"hidden"]);
+    NSString *lockedPath = [_fixtureRoot stringByAppendingPathComponent: @"locked"];
+    XCTAssertEqual(chmod([lockedPath fileSystemRepresentation], 0000), 0);
+    [ScanSettings setExcludedPatterns: @[ @"skipme" ]];
+
+    DIXClearCancelledOpenFlag();
+    FileSystemDoc *doc = [[FileSystemDoc alloc] init];
+    [self configureLogicalHiddenOptionsForDoc: doc];
+    XCTAssertTrue([doc readFromFile: _fixtureRoot ofType: nil]);
+
+    DIXScanStore *store = [doc scanStore];
+    XCTAssertNotNil(store);
+    XCTAssertNotNil(store.databaseURL);
+    XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath: [store.databaseURL path]]);
+
+    DIXNodeSnapshot *root = [doc rootItem];
     XCTAssertNotNil(root);
-    XCTAssertTrue([root isFolder]);
-    XCTAssertEqualObjects([root path], _fixtureRoot);
+    XCTAssertEqual(root.nodeID, DIXRootNodeID);
+    XCTAssertEqual(root.parentID, DIXInvalidNodeID);
+    XCTAssertEqualObjects(root.path, _fixtureRoot);
+    XCTAssertEqualObjects(root.rootPath, _fixtureRoot);
+    XCTAssertTrue(root.isFolder);
+    XCTAssertFalse(root.isPackage);
+    XCTAssertGreaterThan([[root kindName] length], 0u);
+    XCTAssertEqual(root.sizeValue, root.logicalSize);
+    XCTAssertGreaterThan(root.logicalSize, 0ULL);
+    XCTAssertEqual(root.childCount, 8u); // sub, .hidden, My.app, top.txt, cafe.txt, plainfile, link.txt, locked
+    XCTAssertEqualObjects([[doc zoomedItem] path], root.path);
+    XCTAssertTrue([[doc zoomedItem] isEqual: root]);
+    XCTAssertNil([doc selectedItem]);
+    XCTAssertEqual([[doc zoomStack] count], 0u);
+    XCTAssertEqualObjects([doc fileName], _fixtureRoot);
+    XCTAssertTrue([[doc displayName] rangeOfString: [root displayName]].location != NSNotFound);
 
-    FSItem *a = [self findRelativePath: @"sub/a.txt" inItem: root];
-    FSItem *b = [self findRelativePath: @"sub/b.txt" inItem: root];
-    FSItem *top = [self findRelativePath: @"top.txt" inItem: root];
-    FSItem *pkg = [self findRelativePath: @"My.app" inItem: root];
-    FSItem *plist = [self findRelativePath: @"My.app/Contents/info.plist" inItem: root];
-    FSItem *link = [self findRelativePath: @"link.txt" inItem: root];
-    FSItem *unicode = [self findRelativePath: @"café.txt" inItem: root];
-    FSItem *hidden = [self findRelativePath: @".hidden/secret" inItem: root];
-    FSItem *plain = [self findRelativePath: @"plainfile" inItem: root];
+    XCTAssertGreaterThanOrEqual([doc scanErrorCount], 1u);
+    XCTAssertEqual([doc scanSkippedCount], 1u);
+    XCTAssertGreaterThanOrEqual([[doc scanErrors] count], 1u);
+    DIXScanErrorEntry *lockedError = nil;
+    for ( DIXScanErrorEntry *entry in [doc scanErrors] )
+    {
+        if ( [[entry path] isEqualToString: lockedPath] )
+            lockedError = entry;
+    }
+    XCTAssertNotNil(lockedError);
+    XCTAssertGreaterThan([[lockedError reason] length], 0u);
+    XCTAssertEqual([[doc scanSkippedPaths] count], 1u);
+    XCTAssertEqualObjects([[[doc scanSkippedPaths] firstObject] lastPathComponent], @"skipme");
 
+    if ( [[doc kindStatistics] count] == 0 )
+        [self waitForKVOChangeOnObject: doc keyPath: @"kindStatistics" action: nil];
+    XCTAssertGreaterThan([[doc kindStatistics] count], 0u);
+    NSArray *rootChildren = [self fetchAllChildrenOfNodeID: root.nodeID doc: doc limit: 2];
+    XCTAssertEqual([rootChildren count], root.childCount);
+    XCTAssertFalse(DIXConsumeCancelledOpenFlag());
+
+    [doc release];
+    chmod([lockedPath fileSystemRepresentation], 0755);
+}
+
+- (void) testDocumentInitialScanCancellationLeavesEmptyAndCleansDB
+{
+    NSArray *tempBefore = [self tempScanDirectoryNames];
+    DIXClearCancelledOpenFlag();
+    FileSystemDoc *doc = [[FileSystemDoc alloc] init];
+    [self configureLogicalHiddenOptionsForDoc: doc];
+    g_testCancelLoadingPanel = YES;
+    BOOL ok = [doc readFromFile: _fixtureRoot ofType: nil];
+    g_testCancelLoadingPanel = NO;
+
+    XCTAssertFalse(ok);
+    XCTAssertTrue(DIXConsumeCancelledOpenFlag());
+    XCTAssertFalse(DIXConsumeCancelledOpenFlag());
+    XCTAssertNil([doc rootItem]);
+    XCTAssertNil([doc zoomedItem]);
+    XCTAssertNil([doc selectedItem]);
+    XCTAssertNil([doc scanStore]);
+    XCTAssertEqual([[doc kindStatistics] count], 0u);
+    XCTAssertEqual([doc scanErrorCount], 0u);
+    XCTAssertEqual([doc scanSkippedCount], 0u);
+    Ivar progressIvar = class_getInstanceVariable([FileSystemDoc class], "_progressController");
+    Ivar scannerIvar = class_getInstanceVariable([FileSystemDoc class], "_activeScanner");
+    XCTAssertTrue(progressIvar != NULL);
+    XCTAssertTrue(scannerIvar != NULL);
+    XCTAssertTrue(object_getIvar(doc, progressIvar) == nil);
+    XCTAssertTrue(object_getIvar(doc, scannerIvar) == nil);
+    XCTAssertEqualObjects([self tempScanDirectoryNames], tempBefore);
+
+    [doc release];
+}
+
+- (void) testDocumentFetchChildrenPagingAndViewOptionReload
+{
+    FileSystemDoc *doc = [self newScannedDocument];
+    DIXNodeSnapshot *root = [doc rootItem];
+
+    DIXQueryToken *token = [doc newQueryToken];
+    NSError *error = nil;
+    BOOL onMain = NO;
+    DIXNodePage *page1 = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [doc fetchChildrenOfNodeID: root.nodeID offset: 0 limit: 1 token: token
+                        completion: ^(DIXNodePage *p, NSError *e) { callback(p, e); }];
+    } error: &error onMain: &onMain];
+    XCTAssertNil(error);
+    XCTAssertTrue(onMain);
+    XCTAssertNotNil(page1);
+    XCTAssertEqual(page1.offset, 0u);
+    XCTAssertEqual([page1.rows count], 1u);
+    XCTAssertTrue(page1.hasMore);
+
+    DIXNodePage *page2 = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [doc fetchChildrenOfNodeID: root.nodeID offset: 1 limit: 1 token: token
+                        completion: ^(DIXNodePage *p, NSError *e) { callback(p, e); }];
+    } error: &error onMain: &onMain];
+    XCTAssertNil(error);
+    XCTAssertEqual(page2.offset, 1u);
+    XCTAssertEqual([page2.rows count], 1u);
+    XCTAssertNotEqual([[page1.rows objectAtIndex: 0] nodeID], [[page2.rows objectAtIndex: 0] nodeID]);
+    [token release];
+
+    NSArray *allRootChildren = [self fetchAllChildrenOfNodeID: root.nodeID doc: doc limit: 2];
+    XCTAssertEqual([allRootChildren count], root.childCount);
+    NSMutableSet *seenIDs = [NSMutableSet set];
+    for ( DIXNodeSnapshot *child in allRootChildren )
+    {
+        NSNumber *key = [NSNumber numberWithLongLong: child.nodeID];
+        XCTAssertFalse([seenIDs containsObject: key]);
+        [seenIDs addObject: key];
+    }
+
+    DIXNodeSnapshot *app = nil;
+    DIXNodeSnapshot *sub = nil;
+    for ( DIXNodeSnapshot *child in allRootChildren )
+    {
+        if ( [child.name isEqualToString: @"My.app"] )
+            app = child;
+        if ( [child.name isEqualToString: @"sub"] )
+            sub = child;
+    }
+    XCTAssertNotNil(app);
+    XCTAssertNotNil(sub);
+    XCTAssertTrue(app.isPackage);
+    XCTAssertEqual(app.childCount, 0u, @"hidden package must have no effective children");
+    NSArray *hiddenPackageChildren = [self fetchAllChildrenOfNodeID: app.nodeID doc: doc limit: 10];
+    XCTAssertEqual([hiddenPackageChildren count], 0u);
+
+    NSArray *subChildrenLogical = [self fetchAllChildrenOfNodeID: sub.nodeID doc: doc limit: 10];
+    XCTAssertEqual([subChildrenLogical count], 2u);
+    DIXNodeSnapshot *aLogical = nil;
+    for ( DIXNodeSnapshot *child in subChildrenLogical )
+    {
+        XCTAssertEqual(child.sizeValue, child.logicalSize);
+        if ( [child.name isEqualToString: @"a.txt"] )
+            aLogical = child;
+    }
+    XCTAssertNotNil(aLogical);
+    XCTAssertEqual(aLogical.logicalSize, 5ULL);
+    XCTAssertGreaterThan(aLogical.physicalSize, aLogical.logicalSize);
+
+    NSDictionary *optionInfo = [self waitForNotificationNamed: ViewOptionChangedNotification
+                                                        object: doc
+                                                        action: ^{ [doc setShowPhysicalFileSize: YES]; }];
+    XCTAssertEqualObjects([optionInfo objectForKey: ChangedViewOption], ShowPhysicalFileSize);
+
+    NSArray *subChildrenPhysical = [self fetchAllChildrenOfNodeID: sub.nodeID doc: doc limit: 10];
+    XCTAssertEqual([subChildrenPhysical count], 2u);
+    DIXNodeSnapshot *aPhysical = nil;
+    for ( DIXNodeSnapshot *child in subChildrenPhysical )
+    {
+        XCTAssertEqual(child.sizeValue, child.physicalSize);
+        if ( [child.name isEqualToString: @"a.txt"] )
+            aPhysical = child;
+    }
+    XCTAssertNotNil(aPhysical);
+    XCTAssertEqual(aPhysical.sizeValue, aLogical.physicalSize);
+    XCTAssertGreaterThan(aPhysical.sizeValue, aLogical.sizeValue);
+
+    optionInfo = [self waitForNotificationNamed: ViewOptionChangedNotification
+                                        object: doc
+                                        action: ^{ [doc setShowPackageContents: YES]; }];
+    XCTAssertEqualObjects([optionInfo objectForKey: ChangedViewOption], ShowPackageContents);
+
+    NSArray *shownPackageChildren = [self fetchAllChildrenOfNodeID: app.nodeID doc: doc limit: 10];
+    XCTAssertEqual([shownPackageChildren count], 1u);
+    XCTAssertEqualObjects([[shownPackageChildren objectAtIndex: 0] name], @"Contents");
+    XCTAssertTrue([[shownPackageChildren objectAtIndex: 0] insidePackage]);
+
+    DIXQueryToken *fetchToken = [doc newQueryToken];
+    DIXNodeSnapshot *appSnapshot = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [doc fetchNodeWithID: app.nodeID token: fetchToken
+                  completion: ^(DIXNodeSnapshot *s, NSError *e) { callback(s, e); }];
+    } error: &error onMain: &onMain];
+    [fetchToken release];
+    XCTAssertNil(error);
+    XCTAssertNotNil(appSnapshot);
+    XCTAssertEqual(appSnapshot.nodeID, app.nodeID);
+    XCTAssertEqual(appSnapshot.childCount, 1u);
+
+    // Generation/token invalidation drops a stale fetch after an option switch.
+    DIXQueryToken *staleToken = [doc newQueryToken];
+    XCTestExpectation *inverted = [self expectationWithDescription: @"stale completion dropped"];
+    inverted.inverted = YES;
+    __block BOOL staleCalled = NO;
+    [doc fetchChildrenOfNodeID: root.nodeID offset: 0 limit: 10 token: staleToken
+                    completion: ^(DIXNodePage *p, NSError *e) {
+        staleCalled = YES;
+        [inverted fulfill];
+    }];
+    [doc setShowPhysicalFileSize: NO];
+    [self waitForExpectationsWithTimeout: 0.5 handler: nil];
+    XCTAssertFalse(staleCalled);
+    XCTAssertTrue([staleToken isCancelled]);
+    [staleToken release];
+
+    // Explicit caller token cancellation also suppresses delivery.
+    DIXQueryToken *cancelledToken = [doc newQueryToken];
+    [cancelledToken cancel];
+    XCTestExpectation *cancelInverted = [self expectationWithDescription: @"cancelled completion dropped"];
+    cancelInverted.inverted = YES;
+    __block BOOL cancelCalled = NO;
+    [doc fetchChildrenOfNodeID: root.nodeID offset: 0 limit: 10 token: cancelledToken
+                    completion: ^(DIXNodePage *p, NSError *e) {
+        cancelCalled = YES;
+        [cancelInverted fulfill];
+    }];
+    [self waitForExpectationsWithTimeout: 0.5 handler: nil];
+    XCTAssertFalse(cancelCalled);
+    [cancelledToken release];
+
+    [doc release];
+}
+
+- (void) testDocumentTreeMapSnapshotAppliesZoomedRootAndOptions
+{
+    FileSystemDoc *doc = [self newScannedDocument];
+    DIXNodeSnapshot *sub = [self fetchNodeAtRelativePath: @"sub" doc: doc];
+    XCTAssertNotNil(sub);
+    [doc setShowFreeSpace: YES];
+    [doc setShowOtherSpace: YES];
+    [doc zoomIntoItem: sub];
+    DIXQueryToken *token = [doc newQueryToken];
+    NSError *error = nil;
+    BOOL onMain = NO;
+    DIXTreeMapSnapshot *snapshot = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [doc fetchTreeMapSnapshotForBoundsSize: NSMakeSize(100, 100) token: token
+                                    completion: ^(DIXTreeMapSnapshot *s, NSError *e) { callback(s, e); }];
+    } error: &error onMain: &onMain];
+    [token release];
+    XCTAssertNil(error);
+    XCTAssertTrue(onMain);
+    XCTAssertNotNil(snapshot);
+    XCTAssertEqual(snapshot.rootID, sub.nodeID);
+    XCTAssertNotNil(snapshot.rootNode);
+    XCTAssertEqual(snapshot.rootNode.snapshot.nodeID, sub.nodeID);
+    XCTAssertEqualObjects(snapshot.rootNode.snapshot.path, sub.path);
+    XCTAssertNotNil([snapshot nodeForNodeID: DIXFreeSpaceNodeID]);
+    XCTAssertNotNil([snapshot nodeForNodeID: DIXOtherSpaceNodeID]);
+    [doc release];
+}
+
+- (void) testDocumentSelectionAndZoomStateWithSnapshots
+{
+    FileSystemDoc *doc = [self newScannedDocument];
+    DIXNodeSnapshot *root = [doc rootItem];
+    DIXNodeSnapshot *sub = [self fetchNodeAtRelativePath: @"sub" doc: doc];
+    DIXNodeSnapshot *a = [self fetchNodeAtRelativePath: @"sub/a.txt" doc: doc];
+    DIXNodeSnapshot *pkg = [self fetchNodeAtRelativePath: @"My.app" doc: doc];
+    XCTAssertNotNil(root);
+    XCTAssertNotNil(sub);
+    XCTAssertNotNil(a);
+    XCTAssertNotNil(pkg);
+
+    __block NSUInteger selectionNotes = 0;
+    __block NSDictionary *lastSelectionInfo = nil;
+    id selectionObserver = [[NSNotificationCenter defaultCenter] addObserverForName: GlobalSelectionChangedNotification
+                                                                              object: doc
+                                                                               queue: nil
+                                                                           usingBlock: ^(NSNotification *note) {
+        selectionNotes++;
+        [lastSelectionInfo release];
+        lastSelectionInfo = [[note userInfo] copy];
+    }];
+
+    [doc setSelectedItem: sub];
+    XCTAssertEqual(selectionNotes, 1u);
+    XCTAssertTrue([lastSelectionInfo objectForKey: NewItem] == sub);
+    XCTAssertNil([lastSelectionInfo objectForKey: OldItem]);
+    XCTAssertTrue([[doc selectedItem] isEqual: sub]);
+
+    [self waitForKVOChangeOnObject: doc keyPath: DocKeySelectedItem action: ^{ [doc setSelectedItem: a]; }];
+    XCTAssertTrue([[doc selectedItem] isEqual: a]);
+    XCTAssertEqual(selectionNotes, 2u);
+
+    DIXNodeSnapshot *sameIdentityA = [self fetchNodeAtRelativePath: @"sub/a.txt" doc: doc];
+    XCTAssertNotNil(sameIdentityA);
+    XCTAssertFalse(sameIdentityA == a);
+    XCTAssertTrue([sameIdentityA isEqual: a]);
+    [doc setSelectedItem: sameIdentityA];
+    XCTAssertEqual(selectionNotes, 2u, @"equal nodeID/type selection must not post a change");
+
+    [doc setSelectedItem: nil];
+    XCTAssertNil([doc selectedItem]);
+    XCTAssertEqual(selectionNotes, 3u);
+    [[NSNotificationCenter defaultCenter] removeObserver: selectionObserver];
+    [lastSelectionInfo release];
+    lastSelectionInfo = nil;
+
+    __block NSUInteger zoomNotes = 0;
+    __block NSDictionary *lastZoomInfo = nil;
+    id zoomObserver = [[NSNotificationCenter defaultCenter] addObserverForName: ZoomedItemChangedNotification
+                                                                         object: doc
+                                                                          queue: nil
+                                                                      usingBlock: ^(NSNotification *note) {
+        zoomNotes++;
+        [lastZoomInfo release];
+        lastZoomInfo = [[note userInfo] copy];
+    }];
+
+    [doc zoomIntoItem: sub];
+    XCTAssertEqual(zoomNotes, 1u);
+    XCTAssertTrue([lastZoomInfo objectForKey: NewItem] == sub);
+    XCTAssertTrue([lastZoomInfo objectForKey: OldItem] == root);
+    XCTAssertTrue([[doc zoomedItem] isEqual: sub]);
+    XCTAssertEqual([[doc zoomStack] count], 1u);
+    XCTAssertTrue([[[doc zoomStack] lastObject] isEqual: sub]);
+    XCTAssertNil([doc selectedItem]);
+    XCTAssertTrue([doc itemIsNode: sub]);
+    XCTAssertFalse([doc itemIsNode: pkg]);
+
+    DIXNodeSnapshot *spec = [DIXNodeSnapshot specialItemWithType: DIXNodeTypeFreeSpace parentID: 1 size: 10];
+    XCTAssertFalse([doc itemIsNode: spec]);
+    XCTAssertFalse([doc itemIsNode: nil]);
+
+    [doc zoomIntoItem: pkg];
+    XCTAssertEqual(zoomNotes, 2u);
+    XCTAssertTrue([[doc zoomedItem] isEqual: pkg]);
+    XCTAssertTrue([doc itemIsNode: pkg], @"zoomed package root is always a node");
+    XCTAssertEqual([[doc zoomStack] count], 2u);
+
+    [doc zoomOutToItem: sub];
+    XCTAssertEqual(zoomNotes, 3u);
+    XCTAssertTrue([[doc zoomedItem] isEqual: sub]);
+    XCTAssertEqual([[doc zoomStack] count], 1u);
+
+    [doc zoomOutOneStep];
+    XCTAssertEqual(zoomNotes, 4u);
+    XCTAssertTrue([[doc zoomedItem] isEqual: root]);
+    XCTAssertEqual([[doc zoomStack] count], 0u);
+
+    // Stale fetch after zoom is dropped by generation/token cancellation.
+    DIXQueryToken *staleZoomToken = [doc newQueryToken];
+    XCTestExpectation *zoomInverted = [self expectationWithDescription: @"stale zoom fetch dropped"];
+    zoomInverted.inverted = YES;
+    __block BOOL staleZoomCalled = NO;
+    [doc fetchChildrenOfNodeID: root.nodeID offset: 0 limit: 5 token: staleZoomToken
+                    completion: ^(DIXNodePage *p, NSError *e) {
+        staleZoomCalled = YES;
+        [zoomInverted fulfill];
+    }];
+    [doc zoomIntoItem: sub];
+    [self waitForExpectationsWithTimeout: 0.5 handler: nil];
+    XCTAssertFalse(staleZoomCalled);
+    XCTAssertTrue([staleZoomToken isCancelled]);
+    [staleZoomToken release];
+
+    [[NSNotificationCenter defaultCenter] removeObserver: zoomObserver];
+    [lastZoomInfo release];
+    [doc release];
+}
+
+- (void) testDocumentKindStatisticsScopedToZoomedNodeAndOptions
+{
+    FileSystemDoc *doc = [self newScannedDocument];
+    DIXNodeSnapshot *root = [doc rootItem];
+    DIXNodeSnapshot *sub = [self fetchNodeAtRelativePath: @"sub" doc: doc];
+    DIXNodeSnapshot *a = [self fetchNodeAtRelativePath: @"sub/a.txt" doc: doc];
+    DIXNodeSnapshot *b = [self fetchNodeAtRelativePath: @"sub/b.txt" doc: doc];
+    DIXNodeSnapshot *top = [self fetchNodeAtRelativePath: @"top.txt" doc: doc];
+    DIXNodeSnapshot *pkg = [self fetchNodeAtRelativePath: @"My.app" doc: doc];
+    XCTAssertNotNil(sub);
     XCTAssertNotNil(a);
     XCTAssertNotNil(b);
     XCTAssertNotNil(top);
     XCTAssertNotNil(pkg);
-    XCTAssertNotNil(plist);
-    XCTAssertNotNil(link);
-    XCTAssertNotNil(unicode);
-    XCTAssertNotNil(hidden);
-    XCTAssertNotNil(plain);
 
-    XCTAssertFalse([a isFolder]);
-    XCTAssertFalse([a isPackage]);
-    XCTAssertGreaterThan([a sizeValue], 0ULL);
-    XCTAssertGreaterThan([b sizeValue], 0ULL);
-    XCTAssertTrue([pkg isFolder]);
-    XCTAssertTrue([pkg isPackage]);
-    XCTAssertTrue([link isAlias]);
-    XCTAssertFalse([link isFolder]);
-    XCTAssertEqualObjects([[unicode name] precomposedStringWithCanonicalMapping], @"café.txt");
-    XCTAssertTrue([[a kindName] length] > 0);
-    XCTAssertTrue([[pkg kindName] length] > 0);
-    XCTAssertEqualObjects([[pkg path] lastPathComponent], @"My.app");
-    XCTAssertTrue([[pkg path] hasPrefix: _fixtureRoot]);
-    XCTAssertGreaterThanOrEqual([root sizeValue], [a sizeValue] + [b sizeValue] + [top sizeValue]);
+    XCTestExpectation *initialStats = [self expectationWithDescription: @"initial kind stats"];
+    [doc fetchKindStatisticsWithCompletion: ^{ [initialStats fulfill]; }];
+    [self waitForExpectationsWithTimeout: 20.0 handler: nil];
 
-    // logical and physical size toggles both remain available for files
-    unsigned long long scannedLogical = [a sizeValue];
-    [root recalculateSize: NO updateParent: NO];
-    unsigned long long logical = [a sizeValue];
-    [root recalculateSize: YES updateParent: NO];
-    unsigned long long physical = [a sizeValue];
-    XCTAssertGreaterThan(logical, 0ULL);
-    XCTAssertGreaterThan(physical, 0ULL);
-    XCTAssertGreaterThanOrEqual(physical, logical);
-    XCTAssertEqual(scannedLogical, logical);
-}
-
-- (void) testPathLookupPrefixBoundary
-{
-    NSFileManager *fm = [NSFileManager defaultManager];
-    [fm createDirectoryAtPath: [_fixtureRoot stringByAppendingPathComponent: @"bar"]
-  withIntermediateDirectories: YES attributes: nil error: NULL];
-    [fm createDirectoryAtPath: [_fixtureRoot stringByAppendingPathComponent: @"barbaz"]
-  withIntermediateDirectories: YES attributes: nil error: NULL];
-    [[@"child" dataUsingEncoding: NSUTF8StringEncoding] writeToFile:
-     [_fixtureRoot stringByAppendingPathComponent: @"bar/inner.txt"] atomically: NO];
-
-    FSItem *root = [self scanFixture];
-    FSItem *bar = [self findRelativePath: @"bar" inItem: root];
-    FSItem *barbaz = [self findRelativePath: @"barbaz" inItem: root];
-    FSItem *inner = [self findRelativePath: @"bar/inner.txt" inItem: root];
-    XCTAssertNotNil(bar);
-    XCTAssertNotNil(barbaz);
-    XCTAssertNotNil(inner);
-
-    XCTAssertNil([bar findItemByAbsolutePath: [barbaz path] allowAncestors: NO]);
-    XCTAssertNil([bar findItemByAbsolutePath: [barbaz path] allowAncestors: YES]);
-    XCTAssertEqualObjects([bar findItemByAbsolutePath: [inner path] allowAncestors: NO], inner);
-    XCTAssertEqualObjects([bar findItemByAbsolutePath: [inner path] allowAncestors: YES], inner);
-    XCTAssertEqualObjects([bar findItemByAbsolutePath: [[inner path] stringByAppendingPathComponent: @"missing"] allowAncestors: YES], inner);
-    XCTAssertEqualObjects([root findItemByAbsolutePath: _fixtureRoot allowAncestors: NO], root);
-    XCTAssertEqualObjects([root findItemByAbsolutePath: [barbaz path] allowAncestors: NO], barbaz);
-}
-
-- (void) testSizeFallbackSelection
-{
-    NSNumber *fallback = [NSNumber numberWithUnsignedLongLong: 42];
-    NSNumber *primary = [NSNumber numberWithUnsignedLongLong: 7];
-    XCTAssertEqualObjects(DIXSelectNumberValue(primary, fallback), primary);
-    XCTAssertEqualObjects(DIXSelectNumberValue(nil, fallback), fallback);
-    XCTAssertNil(DIXSelectNumberValue(nil, nil));
-}
-
-- (void) testDeepTreeTraversalIsStackSafe
-{
-    NSString *fakeDirPath = [_fixtureRoot stringByAppendingPathComponent: @"sub"];
-    NSURL *fakeDirURL = [NSURL fileURLWithPath: fakeDirPath];
-    FSItem *root = [[[FSItem alloc] initWithPath: _fixtureRoot] autorelease];
-    FSItem *parent = root;
-    const NSUInteger depth = 3000;
-    for ( NSUInteger i = 0; i < depth; i++ )
+    NSDictionary *rootStats = [doc kindStatistics];
+    XCTAssertGreaterThan([rootStats count], 0u);
+    unsigned long long count = 0, size = 0;
+    for ( FileKindStatistic *stat in [rootStats allValues] )
     {
-        FSItem *node = [[FSItem alloc] initWithURL: fakeDirURL
-                                            parent: parent
-                                     setKindString: NO
-                                   usePhysicalSize: NO];
-        parent = node;
-        [node release];
+        count += [stat fileCount];
+        size += [stat size];
     }
-    NSURL *leafURL = [NSURL fileURLWithPath: [_fixtureRoot stringByAppendingPathComponent: @"top.txt"]];
-    FSItem *leaf = [[FSItem alloc] initWithURL: leafURL parent: parent setKindString: YES usePhysicalSize: NO];
-    [leaf release];
+    XCTAssertEqual(count, 8ULL); // 7 outside files + hidden package as one file
+    XCTAssertEqual(size, root.logicalSize);
 
-    [root recalculateSize: NO updateParent: NO];
-    XCTAssertGreaterThan([leaf sizeValue], 0ULL);
-    XCTAssertEqual([root deepFileCountIncludingPackages: YES], 1u);
-
-    NSMutableString *deepPath = [NSMutableString stringWithString: _fixtureRoot];
-    for ( NSUInteger i = 0; i < depth; i++ )
-        [deepPath appendString: @"/sub"];
-    [deepPath appendString: @"/top.txt"];
-    XCTAssertEqualObjects([root findItemByAbsolutePath: deepPath allowAncestors: NO], leaf);
-    XCTAssertEqualObjects([root findItemByAbsolutePath: [deepPath stringByAppendingPathComponent: @"missing"] allowAncestors: YES], leaf);
-
-    FileSystemDoc *doc = [self documentWithRoot: root];
-    [doc refreshFileKindStatistics];
-    FileKindStatistic *stat = [doc kindStatisticForItem: leaf];
-    XCTAssertNotNil(stat);
-    XCTAssertEqual([stat fileCount], 1u);
-}
-
-- (void) testKindStatistics
-{
-    FSItem *root = [self scanFixture];
-    FileSystemDoc *doc = [self documentWithRoot: root];
-    [doc refreshFileKindStatistics];
-
-    FSItem *a = [self findRelativePath: @"sub/a.txt" inItem: root];
-    FSItem *top = [self findRelativePath: @"top.txt" inItem: root];
-    XCTAssertNotNil(a);
-    XCTAssertNotNil(top);
-
-    NSString *kind = [a kindName];
-    XCTAssertEqualObjects(kind, [top kindName]);
-    FileKindStatistic *stat = [doc kindStatisticForKind: kind];
-    XCTAssertNotNil(stat);
-    XCTAssertGreaterThanOrEqual([stat fileCount], 2u);
-    XCTAssertGreaterThanOrEqual([stat size], [a sizeValue] + [top sizeValue]);
-    NSSet *kindItems = [doc itemsForKind: kind];
-    XCTAssertEqual(kindItems, [doc itemsForKind: kind]);
-    XCTAssertTrue([kindItems containsObject: a]);
-    XCTAssertTrue([kindItems containsObject: top]);
-    NSSet *allItems = [doc allItemsForKindStatistics];
-    XCTAssertEqual(allItems, [doc allItemsForKindStatistics]);
-    XCTAssertTrue([allItems containsObject: a]);
-    XCTAssertFalse([allItems containsObject: root]);
-}
-
-- (void) testDeleteModelUpdate
-{
-    FSItem *root = [self scanFixture];
-    FileSystemDoc *doc = [self documentWithRoot: root];
-    [doc refreshFileKindStatistics];
-
-    FSItem *sub = [self findRelativePath: @"sub" inItem: root];
-    XCTAssertNotNil(sub);
-    FSItem *a = [self findRelativePath: @"sub/a.txt" inItem: root];
-    NSString *kind = [a kindName];
-    FileKindStatistic *stat = [doc kindStatisticForKind: kind];
-    unsigned beforeCount = [stat fileCount];
-    unsigned long long beforeSize = [stat size];
-    NSSet *kindItems = [doc itemsForKind: kind];
-
-    [sub retain];
-    NSURL *originalURL = [[sub fileURL] retain];
-    NSURL *fakeNewURL = [[NSURL alloc] initFileURLWithPath: @"/nonexistent-trash-location/sub"];
-
-    __block FSItemChange *observedChange = nil;
-    id token = [[NSNotificationCenter defaultCenter] addObserverForName: FSItemsChangedNotification
-                                                                 object: doc
-                                                                  queue: nil
-                                                             usingBlock: ^(NSNotification *note) {
-        observedChange = [[[note userInfo] objectForKey: FSItemChangeKey] retain];
-    }];
-    NSUInteger oldIndex = [root indexOfChild: sub];
-    [doc itemMovedToTrash: sub originalURL: originalURL resultingURL: fakeNewURL];
-    [[NSNotificationCenter defaultCenter] removeObserver: token];
-    XCTAssertNotNil(observedChange);
-    XCTAssertEqual(observedChange.type, FSItemChangeRemove);
-    XCTAssertEqualObjects(observedChange.parent, root);
-    XCTAssertEqualObjects(observedChange.item, sub);
-    XCTAssertEqual(observedChange.index, oldIndex);
-    [observedChange release];
-
-    XCTAssertNil([self findRelativePath: @"sub" inItem: root]);
-    unsigned afterCount = [stat fileCount];
-    XCTAssertLessThan(afterCount, beforeCount);
-    XCTAssertLessThan([stat size], beforeSize);
-    NSSet *remainingItems = [doc itemsForKind: kind];
-    XCTAssertNotEqual(remainingItems, kindItems);
-    XCTAssertFalse([remainingItems containsObject: a]);
-
-    [sub release];
-    [originalURL release];
-    [fakeNewURL release];
-}
-
-- (void) testSearchIndex
-{
-    FSItem *root = [self scanFixture];
-    FileSystemDoc *doc = [self documentWithRoot: root];
-    [doc refreshFileKindStatistics];
-
-    NSMutableArray *items = [NSMutableArray array];
-    for ( unsigned i = 0; i < [root childCount]; i++ )
-        [items addObject: [root childAtIndex: i]];
-    FSItem *sub = [self findRelativePath: @"sub" inItem: root];
-    for ( unsigned i = 0; i < [sub childCount]; i++ )
-        [items addObject: [sub childAtIndex: i]];
-
-    FSItemIndex *index = [[[FSItemIndex alloc] initWithKindStatistics: [doc kindStatistics] itemProvider: doc] autorelease];
-    [index addItemsFromArray: items];
-
-    NSArray *nameResults = [index searchItems: @"a.txt" inIndex: FSItemIndexName];
-    XCTAssertTrue([nameResults containsObject: [self findRelativePath: @"sub/a.txt" inItem: root]]);
-    NSArray *pathResults = [index searchItems: @"sub" inIndex: FSItemIndexPath];
-    XCTAssertTrue([pathResults containsObject: [self findRelativePath: @"sub/b.txt" inItem: root]]);
-    NSArray *allResults = [index searchItems: @"txt" inIndex: FSItemIndexAll];
-    XCTAssertFalse([allResults count] == 0);
-    NSString *kind = [[self findRelativePath: @"sub/a.txt" inItem: root] kindName];
-    if ( [kind length] > 0 )
-    {
-        NSArray *kindResults = [index searchItems: kind inIndex: FSItemIndexKind];
-        XCTAssertTrue([kindResults containsObject: [self findRelativePath: @"sub/a.txt" inItem: root]]);
-    }
-
-    // index built from an explicit item snapshot supports kind search without a provider
-    FSItemIndex *snapshotIndex = [[[FSItemIndex alloc] initWithKindStatistics: [doc kindStatistics]] autorelease];
-    [snapshotIndex addItemsFromArray: items];
-    NSArray *snapshotKindResults = [snapshotIndex searchItems: @"text" inIndex: FSItemIndexKind];
-    XCTAssertTrue([snapshotKindResults containsObject: [self findRelativePath: @"sub/a.txt" inItem: root]]);
-
-    // cancellation-aware index build stops early when asked
-    __block NSUInteger checks = 0;
-    FSItemIndex *cancelIndex = [[[FSItemIndex alloc] initWithKindStatistics: [doc kindStatistics]] autorelease];
-    [cancelIndex addItemsFromArray: items cancelChecker: ^BOOL{
-        checks++;
-        return checks > 0;
-    }];
-    __block BOOL neverCancel = NO;
-    FSItemIndex *fullIndex = [[[FSItemIndex alloc] initWithKindStatistics: [doc kindStatistics]] autorelease];
-    [fullIndex addItemsFromArray: items cancelChecker: ^BOOL{ return neverCancel; }];
-    NSArray *fullNameResults = [fullIndex searchItems: @"a.txt" inIndex: FSItemIndexName];
-    XCTAssertTrue([fullNameResults containsObject: [self findRelativePath: @"sub/a.txt" inItem: root]]);
-}
-
-- (void) testDirectoryScannerProgressAndResult
-{
-    NSURL *rootURL = [NSURL fileURLWithPath: _fixtureRoot];
-    DirectoryScanner *scanner = [[[DirectoryScanner alloc] initWithRootURL: rootURL
-                                                           usePhysicalSize: NO
-                                                        showPackageContents: NO] autorelease];
-    NSMutableArray *events = [NSMutableArray array];
-    ScanResult *result = [scanner scanWithProgressHandler: ^(ScanProgress *progress) {
-        [events addObject: [[progress copy] autorelease]];
-    }];
-
-    XCTAssertNotNil(result);
-    XCTAssertFalse(result.cancelled);
-    XCTAssertNotNil(result.rootItem);
-    XCTAssertEqual(result.files, 8ULL);
-    XCTAssertEqual(result.folders, 4ULL);
-    XCTAssertGreaterThan(result.bytes, 0ULL);
-    XCTAssertNotNil(result.kindStatistics);
-    XCTAssertGreaterThanOrEqual([events count], 2u);
-
-    ScanProgress *first = [events firstObject];
-    ScanProgress *last = [events lastObject];
-    XCTAssertEqual(first.phase, ScanPhasePreparing);
-    XCTAssertEqualObjects(first.currentPath, _fixtureRoot);
-    XCTAssertEqual(last.phase, ScanPhaseFinished);
-    XCTAssertEqual(last.files, result.files);
-    XCTAssertEqual(last.folders, result.folders);
-    XCTAssertEqual(last.skippedCount, 0ULL);
-    XCTAssertEqual(last.errorCount, 0ULL);
-    XCTAssertNotNil(last.currentPath);
-    XCTAssertGreaterThanOrEqual(last.elapsed, 0.0);
-
-    unsigned long long previousFiles = 0;
-    unsigned long long previousFolders = 0;
-    ScanPhase previousPhase = ScanPhasePreparing;
-    BOOL sawEnumerating = NO, sawClassifying = NO;
-    for ( ScanProgress *event in events )
-    {
-        XCTAssertGreaterThanOrEqual(event.phase, previousPhase);
-        XCTAssertGreaterThanOrEqual(event.files, previousFiles);
-        XCTAssertGreaterThanOrEqual(event.folders, previousFolders);
-        XCTAssertGreaterThanOrEqual(event.elapsed, 0.0);
-        if ( event.phase == ScanPhaseEnumerating ) sawEnumerating = YES;
-        if ( event.phase == ScanPhaseClassifying ) sawClassifying = YES;
-        previousPhase = event.phase;
-        previousFiles = event.files;
-        previousFolders = event.folders;
-    }
-    XCTAssertTrue(sawEnumerating);
-    XCTAssertTrue(sawClassifying);
-}
-
-- (void) testDirectoryScannerCancellation
-{
-    NSURL *rootURL = [NSURL fileURLWithPath: _fixtureRoot];
-
-    // pre-cancelled scan returns a cancelled result and adopts no tree
-    DirectoryScanner *preCancelled = [[[DirectoryScanner alloc] initWithRootURL: rootURL
-                                                                usePhysicalSize: NO
-                                                             showPackageContents: NO] autorelease];
-    [preCancelled requestCancel];
-    ScanResult *preResult = [preCancelled scanWithProgressHandler: nil];
-    XCTAssertTrue(preResult.cancelled);
-    XCTAssertNil(preResult.rootItem);
-
-    // cancellation requested mid-scan stops enumeration and discards partial tree
-    DirectoryScanner *scanner = [[[DirectoryScanner alloc] initWithRootURL: rootURL
-                                                           usePhysicalSize: NO
-                                                        showPackageContents: NO] autorelease];
-    __block BOOL requested = NO;
-    NSMutableArray *events = [NSMutableArray array];
-    ScanResult *result = [scanner scanWithProgressHandler: ^(ScanProgress *progress) {
-        [events addObject: [[progress copy] autorelease]];
-        if ( !requested && progress.phase == ScanPhaseEnumerating && (progress.files + progress.folders) >= 1 )
-        {
-            requested = YES;
-            [scanner requestCancel];
-        }
-    }];
-    XCTAssertTrue(result.cancelled);
-    XCTAssertNil(result.rootItem);
-    XCTAssertEqual([[events lastObject] phase], ScanPhaseCancelled);
-}
-
-- (void) testRefreshSuccessUpdatesModelAndStats
-{
-    NSFileManager *fm = [NSFileManager defaultManager];
-    FSItem *root = [self scanFixture];
-    FileSystemDoc *doc = [self documentWithRoot: root];
-    [doc refreshFileKindStatistics];
-
-    FSItem *sub = [self findRelativePath: @"sub" inItem: root];
-    NSString *oldSubPath = [[sub path] copy];
-
-    // change filesystem: add a new file in sub and remove sub/a.txt
-    [[@"new file" dataUsingEncoding: NSUTF8StringEncoding] writeToFile:
-     [_fixtureRoot stringByAppendingPathComponent: @"sub/new.txt"] atomically: NO];
-    [fm removeItemAtPath: [_fixtureRoot stringByAppendingPathComponent: @"sub/a.txt"] error: NULL];
-
-    __block FSItemChange *refreshChange = nil;
-    id refreshToken = [[NSNotificationCenter defaultCenter] addObserverForName: FSItemsChangedNotification
-                                                                        object: doc
-                                                                         queue: nil
-                                                                    usingBlock: ^(NSNotification *note) {
-        refreshChange = [[[note userInfo] objectForKey: FSItemChangeKey] retain];
-    }];
-    [doc refreshItem: sub];
-    [[NSNotificationCenter defaultCenter] removeObserver: refreshToken];
-
-    FSItem *newSub = [root findItemByAbsolutePath: oldSubPath allowAncestors: NO];
-    XCTAssertNotNil(newSub);
-    XCTAssertNotEqual(newSub, sub);
-    FSItem *newFile = [self findRelativePath: @"sub/new.txt" inItem: root];
-    FSItem *removedFile = [self findRelativePath: @"sub/a.txt" inItem: root];
-    XCTAssertNotNil(newFile);
-    XCTAssertNil(removedFile);
-    XCTAssertNotNil([self findRelativePath: @"top.txt" inItem: root]);
-
-    XCTAssertNotNil(refreshChange);
-    XCTAssertEqual(refreshChange.type, FSItemChangeReplace);
-    XCTAssertEqualObjects(refreshChange.parent, root);
-    XCTAssertEqualObjects(refreshChange.oldItem, sub);
-    XCTAssertEqualObjects(refreshChange.newItem, newSub);
-    XCTAssertEqual(refreshChange.index, [root indexOfChild: newSub]);
-    [refreshChange release];
-
-    FileKindStatistic *textStat = [doc kindStatisticForKind: [newFile kindName]];
+    XCTAssertEqualObjects([a kindName], [top kindName]);
+    FileKindStatistic *textStat = [doc kindStatisticForItem: a];
     XCTAssertNotNil(textStat);
-    XCTAssertTrue([[doc itemsForKind: [newFile kindName]] containsObject: newFile]);
+    XCTAssertEqualObjects([textStat kindName], [a kindName]);
+    XCTAssertGreaterThanOrEqual([textStat fileCount], 2u);
+    XCTAssertTrue([doc kindStatisticForKind: [a kindName]] == textStat);
 
-    [oldSubPath release];
+    [self waitForKVOChangeOnObject: doc keyPath: @"kindStatistics" action: ^{ [doc setShowPhysicalFileSize: YES]; }];
+    NSDictionary *physicalStats = [doc kindStatistics];
+    XCTAssertFalse(physicalStats == rootStats);
+    unsigned long long physicalSum = 0;
+    for ( FileKindStatistic *stat in [physicalStats allValues] )
+        physicalSum += [stat size];
+    DIXQueryToken *rootToken = [doc newQueryToken];
+    NSError *error = nil;
+    BOOL onMain = NO;
+    DIXNodeSnapshot *rootPhysical = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [doc fetchNodeWithID: DIXRootNodeID token: rootToken
+                  completion: ^(DIXNodeSnapshot *s, NSError *e) { callback(s, e); }];
+    } error: &error onMain: &onMain];
+    [rootToken release];
+    XCTAssertNil(error);
+    XCTAssertNotNil(rootPhysical);
+    XCTAssertEqual(rootPhysical.sizeValue, rootPhysical.physicalSize);
+    XCTAssertEqual(physicalSum, rootPhysical.physicalSize);
+    XCTAssertGreaterThan(rootPhysical.physicalSize, root.logicalSize);
+
+    // Switch back to logical while zooming into subfolder.
+    [self waitForKVOChangeOnObject: doc keyPath: @"kindStatistics" action: ^{ [doc setShowPhysicalFileSize: NO]; }];
+    [self waitForKVOChangeOnObject: doc keyPath: @"kindStatistics" action: ^{ [doc zoomIntoItem: sub]; }];
+    unsigned long long subCount = 0, subSize = 0;
+    for ( FileKindStatistic *stat in [[doc kindStatistics] allValues] )
+    {
+        subCount += [stat fileCount];
+        subSize += [stat size];
+    }
+    XCTAssertEqual(subCount, 2ULL);
+    XCTAssertEqual(subSize, sub.logicalSize);
+
+    // Zoomed package root in hidden-package mode counts its children as visible files.
+    [self waitForKVOChangeOnObject: doc keyPath: @"kindStatistics" action: ^{ [doc zoomOutToItem: nil]; }];
+    [self waitForKVOChangeOnObject: doc keyPath: @"kindStatistics" action: ^{ [doc zoomIntoItem: pkg]; }];
+    unsigned long long pkgCount = 0, pkgSize = 0;
+    for ( FileKindStatistic *stat in [[doc kindStatistics] allValues] )
+    {
+        pkgCount += [stat fileCount];
+        pkgSize += [stat size];
+    }
+    XCTAssertEqual(pkgCount, 2ULL);
+    XCTAssertEqual(pkgSize, pkg.logicalSize);
+
+    // Root with package contents shown counts all files, no package-as-file row.
+    [self waitForKVOChangeOnObject: doc keyPath: @"kindStatistics" action: ^{ [doc zoomOutToItem: nil]; }];
+    NSDictionary *hiddenStats = [doc kindStatistics];
+    NSString *packageKind = [pkg kindName];
+    XCTAssertNotNil([hiddenStats objectForKey: packageKind]);
+    [self waitForKVOChangeOnObject: doc keyPath: @"kindStatistics" action: ^{ [doc setShowPackageContents: YES]; }];
+    NSDictionary *shownStats = [doc kindStatistics];
+    unsigned long long shownCount = 0;
+    for ( FileKindStatistic *stat in [shownStats allValues] )
+        shownCount += [stat fileCount];
+    XCTAssertEqual(shownCount, 9ULL);
+    XCTAssertNil([shownStats objectForKey: packageKind]);
+
+    [doc release];
 }
 
-- (void) testRefreshCancellationPreservesModel
+- (void) testDocumentRefreshSuccessAndCancelPreservesState
 {
-    FSItem *root = [self scanFixture];
-    FileSystemDoc *doc = [self documentWithRoot: root];
-    [doc refreshFileKindStatistics];
-    FSItem *sub = [self findRelativePath: @"sub" inItem: root];
-    FSItem *b = [self findRelativePath: @"sub/b.txt" inItem: root];
-    NSString *kind = [b kindName];
-    [doc zoomIntoItem: sub];
-    [doc setSelectedItem: b];
-    FileKindStatistic *stat = [doc kindStatisticForKind: kind];
-    unsigned beforeCount = [stat fileCount];
+    FileSystemDoc *doc = [self newScannedDocument];
+    DIXNodeSnapshot *rootOld = [[doc rootItem] retain];
+    DIXNodeSnapshot *subOld = [[self fetchNodeAtRelativePath: @"sub" doc: doc] retain];
+    DIXNodeSnapshot *aOld = [[self fetchNodeAtRelativePath: @"sub/a.txt" doc: doc] retain];
+    DIXNodeSnapshot *bOld = [[self fetchNodeAtRelativePath: @"sub/b.txt" doc: doc] retain];
+    [doc zoomIntoItem: subOld];
+    [doc setSelectedItem: bOld];
+    XCTestExpectation *zoomStats = [self expectationWithDescription: @"zoomed kind stats"];
+    [doc fetchKindStatisticsWithCompletion: ^{ [zoomStats fulfill]; }];
+    [self waitForExpectationsWithTimeout: 20.0 handler: nil];
 
-    [[@"x" dataUsingEncoding: NSUTF8StringEncoding] writeToFile:
-     [_fixtureRoot stringByAppendingPathComponent: @"sub/cancelled.txt"] atomically: NO];
-
-    g_testCancelLoadingPanel = YES;
-    [doc refreshItem: sub];
-    g_testCancelLoadingPanel = NO;
-
-    XCTAssertEqualObjects([self findRelativePath: @"sub" inItem: root], sub);
-    XCTAssertNil([self findRelativePath: @"sub/cancelled.txt" inItem: root]);
-    XCTAssertEqual([stat fileCount], beforeCount);
-    XCTAssertEqual([doc zoomedItem], sub);
-    XCTAssertEqual([[doc zoomStack] count], 1u);
-    XCTAssertEqual([[doc zoomStack] lastObject], sub);
-    XCTAssertEqual([doc selectedItem], b);
-}
-
-- (void) testInitialScanCancellationLeavesDocumentEmpty
-{
-    DIXClearCancelledOpenFlag();
-    FileSystemDoc *doc = [[[FileSystemDoc alloc] init] autorelease];
-    g_testCancelLoadingPanel = YES;
-    ScanResult *result = [doc runScanOfURL: [NSURL fileURLWithPath: _fixtureRoot] progressWindow: nil];
-    g_testCancelLoadingPanel = NO;
-    XCTAssertNotNil(result);
-    XCTAssertTrue(result.cancelled);
-    XCTAssertNil(result.rootItem);
-    XCTAssertNil([doc rootItem]);
-    Ivar progressIvar = class_getInstanceVariable([FileSystemDoc class], "_progressController");
-    Ivar scannerIvar = class_getInstanceVariable([FileSystemDoc class], "_activeScanner");
-    XCTAssertTrue(object_getIvar(doc, progressIvar) == nil);
-    XCTAssertTrue(object_getIvar(doc, scannerIvar) == nil);
-    XCTAssertFalse(DIXConsumeCancelledOpenFlag());
-}
-
-- (void) testRefreshUpdatesSizesAndRestoresSelection
-{
-    FSItem *root = [self scanFixture];
-    FileSystemDoc *doc = [self documentWithRoot: root];
-    [doc refreshFileKindStatistics];
-    FSItem *sub = [self findRelativePath: @"sub" inItem: root];
-    FSItem *b = [self findRelativePath: @"sub/b.txt" inItem: root];
-    NSString *kind = [b kindName];
-    FileKindStatistic *stat = [doc kindStatisticForKind: kind];
-    unsigned beforeCount = [stat fileCount];
-    unsigned long long rootSizeBefore = [root sizeValue];
-    unsigned long long statSizeBefore = [stat size];
-
-    NSData *big = [NSMutableData dataWithLength: 65536];
-    XCTAssertTrue([big writeToFile: [_fixtureRoot stringByAppendingPathComponent: @"sub/b.txt"] atomically: NO]);
-    [doc setSelectedItem: b];
-    [doc refreshItem: sub];
-
-    FSItem *newSub = [self findRelativePath: @"sub" inItem: root];
-    FSItem *newB = [self findRelativePath: @"sub/b.txt" inItem: root];
-    XCTAssertNotNil(newSub);
-    XCTAssertNotEqual(newSub, sub);
-    XCTAssertNotNil(newB);
-    XCTAssertNotEqual(newB, b);
-    XCTAssertEqual([root sizeValue] > rootSizeBefore, YES);
-    XCTAssertEqual([stat size] > statSizeBefore, YES);
-    XCTAssertEqual([stat fileCount], beforeCount);
-    XCTAssertEqual([doc selectedItem], newB);
-    XCTAssertTrue([[doc itemsForKind: kind] containsObject: newB]);
-    XCTAssertFalse([[doc itemsForKind: kind] containsObject: b]);
-}
-
-- (void) testRefreshRestoresNearestAncestorSelectionWhenSelectedItemRemoved
-{
-    FSItem *root = [self scanFixture];
-    FileSystemDoc *doc = [self documentWithRoot: root];
-    [doc refreshFileKindStatistics];
-    FSItem *sub = [self findRelativePath: @"sub" inItem: root];
-    FSItem *a = [self findRelativePath: @"sub/a.txt" inItem: root];
-    XCTAssertNotNil(a);
-    [doc setSelectedItem: a];
-
+    XCTAssertTrue([self writeRelativePath: @"sub/new.txt" contents: @"new file"]);
+    NSData *bigData = [NSMutableData dataWithLength: 65536];
+    XCTAssertTrue([bigData writeToFile: [_fixtureRoot stringByAppendingPathComponent: @"sub/b.txt"] atomically: NO]);
     XCTAssertTrue([[NSFileManager defaultManager] removeItemAtPath: [_fixtureRoot stringByAppendingPathComponent: @"sub/a.txt"] error: NULL]);
-    [doc refreshItem: sub];
 
-    FSItem *newSub = [self findRelativePath: @"sub" inItem: root];
-    XCTAssertNotNil(newSub);
-    XCTAssertNotEqual(newSub, sub);
-    XCTAssertEqual([doc selectedItem], newSub);
+    XCTestExpectation *refreshExpectation = [self expectationWithDescription: @"refresh completion"];
+    XCTestExpectation *changeExpectation = [self expectationWithDescription: @"refresh change"];
+    __block BOOL refreshChanged = NO;
+    __block BOOL refreshOnMain = NO;
+    __block DIXModelChange *refreshChange = nil;
+    id observer = [[NSNotificationCenter defaultCenter] addObserverForName: FSItemsChangedNotification
+                                                                    object: doc
+                                                                     queue: nil
+                                                                 usingBlock: ^(NSNotification *note) {
+        if ( refreshChange == nil )
+        {
+            refreshChange = [[[note userInfo] objectForKey: DIXModelChangeKey] retain];
+            [changeExpectation fulfill];
+        }
+    }];
+    [doc refreshItem: subOld completion: ^(BOOL changed) {
+        refreshChanged = changed;
+        refreshOnMain = [NSThread isMainThread];
+        [refreshExpectation fulfill];
+    }];
+    [self waitForExpectationsWithTimeout: 25.0 handler: nil];
+    [[NSNotificationCenter defaultCenter] removeObserver: observer];
+    XCTAssertTrue(refreshOnMain);
+    XCTAssertTrue(refreshChanged);
+    XCTAssertNotNil(refreshChange);
+    XCTAssertEqual(refreshChange.type, DIXModelChangeReplace);
+    XCTAssertEqual(refreshChange.oldItem.nodeID, subOld.nodeID);
+    XCTAssertEqual(refreshChange.newItem.nodeID, [[doc zoomedItem] nodeID]);
+    XCTAssertNotEqual(refreshChange.newItem.nodeID, subOld.nodeID);
+    XCTAssertEqualObjects(refreshChange.oldItem.path, subOld.path);
+    XCTAssertEqualObjects(refreshChange.newItem.path, subOld.path);
+
+    DIXNodeSnapshot *newSub = [doc zoomedItem];
+    DIXNodeSnapshot *newRoot = [doc rootItem];
+    XCTAssertNotEqual(newSub.nodeID, subOld.nodeID);
+    XCTAssertEqualObjects(newSub.path, subOld.path);
+    XCTAssertEqual(newSub.logicalSize, 65544ULL); // 65536 + "new file"
+    XCTAssertEqual(newSub.childCount, 2u);
+    XCTAssertEqual([[doc zoomStack] count], 1u);
+    XCTAssertEqual([[[doc zoomStack] lastObject] nodeID], newSub.nodeID);
+    XCTAssertEqual(newRoot.childCount, rootOld.childCount);
+    XCTAssertEqual(newRoot.logicalSize, rootOld.logicalSize - subOld.logicalSize + newSub.logicalSize);
+
+    DIXNodeSnapshot *newB = [doc selectedItem];
+    XCTAssertNotNil(newB);
+    XCTAssertNotEqual(newB.nodeID, bOld.nodeID);
+    XCTAssertEqualObjects(newB.path, [_fixtureRoot stringByAppendingPathComponent: @"sub/b.txt"]);
+    XCTAssertEqual(newB.logicalSize, 65536ULL);
+    XCTAssertNil([self fetchNodeAtRelativePath: @"sub/a.txt" doc: doc]);
+    XCTAssertNotNil([self fetchNodeAtRelativePath: @"sub/new.txt" doc: doc]);
+
+    unsigned long long kindCount = 0, kindSize = 0;
+    for ( FileKindStatistic *stat in [[doc kindStatistics] allValues] )
+    {
+        kindCount += [stat fileCount];
+        kindSize += [stat size];
+    }
+    XCTAssertEqual(kindCount, 2ULL);
+    XCTAssertEqual(kindSize, newSub.logicalSize);
+    [refreshChange release];
+    refreshChange = nil;
+
+    // Cancellation preserves all live rows, selection, zoom stack and kind stats,
+    // and removes the staging database directory.
+    XCTAssertTrue([self writeRelativePath: @"sub/cancelled.txt" contents: @"x"]);
+    NSArray *subChildrenBefore = [self fetchAllChildrenOfNodeID: newSub.nodeID doc: doc limit: 10];
+    XCTAssertEqual([subChildrenBefore count], 2u);
+    unsigned long long kindSizeBefore = 0;
+    for ( FileKindStatistic *stat in [[doc kindStatistics] allValues] )
+        kindSizeBefore += [stat size];
+    NSArray *tempBefore = [self tempScanDirectoryNames];
+
+    g_testCancelLoadingPanel = YES;
+    XCTestExpectation *cancelExpectation = [self expectationWithDescription: @"refresh cancel completion"];
+    __block BOOL cancelFinished = NO;
+    __block BOOL cancelChanged = YES;
+    [doc refreshItem: nil completion: ^(BOOL changed) {
+        cancelFinished = YES;
+        cancelChanged = changed;
+        [cancelExpectation fulfill];
+    }];
+    [self waitForExpectationsWithTimeout: 20.0 handler: nil];
+    g_testCancelLoadingPanel = NO;
+
+    XCTAssertTrue(cancelFinished);
+    XCTAssertFalse(cancelChanged);
+    DIXNodeSnapshot *afterCancelZoomed = [doc zoomedItem];
+    XCTAssertEqual(afterCancelZoomed.nodeID, newSub.nodeID);
+    XCTAssertEqualObjects(afterCancelZoomed.path, newSub.path);
+    XCTAssertEqual([[doc zoomStack] count], 1u);
+    XCTAssertEqual([[[doc zoomStack] lastObject] nodeID], newSub.nodeID);
+    DIXNodeSnapshot *afterCancelSelected = [doc selectedItem];
+    XCTAssertNotNil(afterCancelSelected);
+    XCTAssertEqual(afterCancelSelected.nodeID, newB.nodeID);
+    XCTAssertEqualObjects(afterCancelSelected.path, newB.path);
+    NSArray *subChildrenAfter = [self fetchAllChildrenOfNodeID: newSub.nodeID doc: doc limit: 10];
+    XCTAssertEqual([subChildrenAfter count], 2u);
+    NSMutableSet *beforeIDs = [NSMutableSet set];
+    for ( DIXNodeSnapshot *child in subChildrenBefore )
+        [beforeIDs addObject: [NSNumber numberWithLongLong: child.nodeID]];
+    for ( DIXNodeSnapshot *child in subChildrenAfter )
+        XCTAssertTrue([beforeIDs containsObject: [NSNumber numberWithLongLong: child.nodeID]]);
+    XCTAssertNil([self fetchNodeAtRelativePath: @"sub/cancelled.txt" doc: doc]);
+    XCTAssertEqual([doc rootItem].logicalSize, newRoot.logicalSize);
+    unsigned long long kindSizeAfter = 0;
+    for ( FileKindStatistic *stat in [[doc kindStatistics] allValues] )
+        kindSizeAfter += [stat size];
+    XCTAssertEqual(kindSizeAfter, kindSizeBefore);
+    XCTAssertEqualObjects([self tempScanDirectoryNames], tempBefore);
+
+    [rootOld release];
+    [subOld release];
+    [aOld release];
+    [bOld release];
+    [doc release];
 }
 
-- (void) testRefreshRemapsZoomStackAndRestoresSelection
+- (void) testDocumentRootRefreshKeepsRootIDAndReplacesDescendants
 {
-    FSItem *root = [self scanFixture];
-    FileSystemDoc *doc = [self documentWithRoot: root];
-    [doc refreshFileKindStatistics];
-    FSItem *sub = [self findRelativePath: @"sub" inItem: root];
-    FSItem *b = [self findRelativePath: @"sub/b.txt" inItem: root];
-    [doc zoomIntoItem: sub];
+    FileSystemDoc *doc = [self newScannedDocument];
+    DIXNodeSnapshot *oldRoot = [[doc rootItem] retain];
+    DIXNodeSnapshot *subOld = [[self fetchNodeAtRelativePath: @"sub" doc: doc] retain];
+    DIXNodeSnapshot *bOld = [[self fetchNodeAtRelativePath: @"sub/b.txt" doc: doc] retain];
+    DIXNodeSnapshot *topOld = [[self fetchNodeAtRelativePath: @"top.txt" doc: doc] retain];
+    XCTAssertNotNil(subOld);
+    XCTAssertNotNil(bOld);
+    XCTAssertNotNil(topOld);
+
+    [self waitForKVOChangeOnObject: doc keyPath: @"kindStatistics" action: ^{
+        [doc zoomIntoItem: subOld];
+        [doc setSelectedItem: bOld];
+    }];
+
+    XCTAssertTrue([self writeRelativePath: @"added.txt" contents: @"added!"]);
+    XCTAssertTrue([[NSFileManager defaultManager] removeItemAtPath: [_fixtureRoot stringByAppendingPathComponent: @"sub/a.txt"] error: NULL]);
+
+    XCTestExpectation *completion = [self expectationWithDescription: @"root refresh completion"];
+    XCTestExpectation *changeExpectation = [self expectationWithDescription: @"root refresh change"];
+    __block BOOL changed = NO;
+    __block DIXModelChange *refreshChange = nil;
+    id observer = [[NSNotificationCenter defaultCenter] addObserverForName: FSItemsChangedNotification
+                                                                    object: doc
+                                                                     queue: nil
+                                                                 usingBlock: ^(NSNotification *note) {
+        if ( refreshChange == nil )
+        {
+            refreshChange = [[[note userInfo] objectForKey: DIXModelChangeKey] retain];
+            [changeExpectation fulfill];
+        }
+    }];
+    [doc refreshItem: oldRoot completion: ^(BOOL result) {
+        changed = result;
+        [completion fulfill];
+    }];
+    [self waitForExpectationsWithTimeout: 25.0 handler: nil];
+    [[NSNotificationCenter defaultCenter] removeObserver: observer];
+
+    XCTAssertTrue(changed);
+    XCTAssertNotNil(refreshChange);
+    XCTAssertEqual(refreshChange.type, DIXModelChangeReplace);
+    XCTAssertEqual(refreshChange.oldItem.nodeID, DIXRootNodeID);
+    XCTAssertEqual(refreshChange.newItem.nodeID, DIXRootNodeID);
+
+    DIXNodeSnapshot *newRoot = [doc rootItem];
+    XCTAssertEqual(newRoot.nodeID, DIXRootNodeID);
+    XCTAssertEqualObjects(newRoot.path, _fixtureRoot);
+    XCTAssertEqualObjects(newRoot.rootPath, _fixtureRoot);
+    // + "added!" (6) - "hello" (5)
+    XCTAssertEqual(newRoot.logicalSize, oldRoot.logicalSize + 1ULL);
+    DIXNodeSnapshot *newTop = [self fetchNodeAtRelativePath: @"top.txt" doc: doc];
+    XCTAssertNotNil(newTop);
+    XCTAssertNotEqual(newTop.nodeID, topOld.nodeID);
+    XCTAssertNotNil([self fetchNodeAtRelativePath: @"added.txt" doc: doc]);
+    XCTAssertNil([self fetchNodeAtRelativePath: @"sub/a.txt" doc: doc]);
+
+    DIXNodeSnapshot *newSub = [doc zoomedItem];
+    XCTAssertNotNil(newSub);
+    XCTAssertEqualObjects(newSub.path, subOld.path);
+    XCTAssertNotEqual(newSub.nodeID, subOld.nodeID);
+    XCTAssertEqual([[doc zoomStack] count], 1u);
+    XCTAssertEqual([[[doc zoomStack] lastObject] nodeID], newSub.nodeID);
+    DIXNodeSnapshot *newB = [doc selectedItem];
+    XCTAssertNotNil(newB);
+    XCTAssertEqualObjects(newB.path, bOld.path);
+    XCTAssertNotEqual(newB.nodeID, bOld.nodeID);
+
+    unsigned long long kindCount = 0, kindSize = 0;
+    for ( FileKindStatistic *stat in [[doc kindStatistics] allValues] )
+    {
+        kindCount += [stat fileCount];
+        kindSize += [stat size];
+    }
+    XCTAssertEqual(kindCount, 1ULL); // only b.txt remains in zoomed sub
+    XCTAssertEqual(kindSize, newB.logicalSize);
+
+    [refreshChange release];
+    [oldRoot release];
+    [subOld release];
+    [bOld release];
+    [topOld release];
+    [doc release];
+}
+
+- (void) testDocumentTrashRemovalAndMoveInsideScannedTree
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath: [_fixtureRoot stringByAppendingPathComponent: @".Trash"]
+  withIntermediateDirectories: YES attributes: nil error: NULL];
+    XCTAssertTrue([self writeRelativePath: @"move-src/Inner.app/Contents/data.json" contents: @"data"]);
+    XCTAssertTrue([self writeRelativePath: @"move-src/file.txt" contents: @"file"]);
+    XCTAssertTrue([self writeRelativePath: @"victim/inner.txt" contents: @"inner"]);
+
+    FileSystemDoc *doc = [self newScannedDocument];
+    DIXNodeSnapshot *rootOld = [[doc rootItem] retain];
+    DIXNodeSnapshot *trash = [[self fetchNodeAtRelativePath: @".Trash" doc: doc] retain];
+    DIXNodeSnapshot *moveSrc = [[self fetchNodeAtRelativePath: @"move-src" doc: doc] retain];
+    DIXNodeSnapshot *fileTxt = [[self fetchNodeAtRelativePath: @"move-src/file.txt" doc: doc] retain];
+    DIXNodeSnapshot *innerApp = [[self fetchNodeAtRelativePath: @"move-src/Inner.app" doc: doc] retain];
+    DIXNodeSnapshot *dataJson = [[self fetchNodeAtRelativePath: @"move-src/Inner.app/Contents/data.json" doc: doc] retain];
+    DIXNodeSnapshot *sub = [[self fetchNodeAtRelativePath: @"sub" doc: doc] retain];
+    DIXNodeSnapshot *b = [[self fetchNodeAtRelativePath: @"sub/b.txt" doc: doc] retain];
+    DIXNodeSnapshot *victim = [[self fetchNodeAtRelativePath: @"victim" doc: doc] retain];
+    XCTAssertNotNil(trash);
+    XCTAssertNotNil(moveSrc);
+    XCTAssertNotNil(fileTxt);
+    XCTAssertNotNil(innerApp);
+    XCTAssertNotNil(dataJson);
+    XCTAssertNotNil(sub);
+    XCTAssertNotNil(b);
+    XCTAssertNotNil(victim);
+    XCTAssertTrue(innerApp.isPackage);
+
+    [self waitForKVOChangeOnObject: doc keyPath: @"kindStatistics" action: ^{
+        [doc zoomIntoItem: moveSrc];
+        [doc setSelectedItem: fileTxt];
+    }];
+    unsigned long long kindCountBeforeMove = 0, kindSizeBeforeMove = 0;
+    for ( FileKindStatistic *stat in [[doc kindStatistics] allValues] )
+    {
+        kindCountBeforeMove += [stat fileCount];
+        kindSizeBeforeMove += [stat size];
+    }
+
+    NSString *newMovePath = [_fixtureRoot stringByAppendingPathComponent: @".Trash/move-src"];
+    XCTAssertTrue([fm moveItemAtPath: moveSrc.path toPath: newMovePath error: NULL]);
+
+    XCTestExpectation *moveDone = [self expectationWithDescription: @"move trash completion"];
+    XCTestExpectation *moveChangeExp = [self expectationWithDescription: @"move trash change"];
+    __block DIXModelChange *moveBatch = nil;
+    id observer = [[NSNotificationCenter defaultCenter] addObserverForName: FSItemsChangedNotification
+                                                                    object: doc
+                                                                     queue: nil
+                                                                 usingBlock: ^(NSNotification *note) {
+        if ( moveBatch == nil )
+        {
+            moveBatch = [[[note userInfo] objectForKey: DIXModelChangeKey] retain];
+            [moveChangeExp fulfill];
+        }
+    }];
+    [doc itemsMovedToTrash: @[ moveSrc ] resultingURLs: @[ [NSURL fileURLWithPath: newMovePath] ]
+               completion: ^{ [moveDone fulfill]; }];
+    [self waitForExpectationsWithTimeout: 25.0 handler: nil];
+    [[NSNotificationCenter defaultCenter] removeObserver: observer];
+    XCTAssertNotNil(moveBatch);
+    XCTAssertEqual(moveBatch.type, DIXModelChangeBatch);
+    XCTAssertEqual([moveBatch.changes count], 1u);
+    DIXModelChange *moveChange = [moveBatch.changes objectAtIndex: 0];
+    XCTAssertEqual(moveChange.type, DIXModelChangeMove);
+    XCTAssertEqual(moveChange.itemID, moveSrc.nodeID);
+    XCTAssertEqual(moveChange.oldItemID, moveSrc.nodeID);
+    XCTAssertEqual(moveChange.newItemID, moveSrc.nodeID);
+    XCTAssertEqualObjects(moveChange.oldItem.path, moveSrc.path);
+    XCTAssertEqualObjects(moveChange.newItem.path, newMovePath);
+    XCTAssertEqual(moveChange.oldParentID, DIXRootNodeID);
+    XCTAssertEqual(moveChange.newParentID, trash.nodeID);
+
+    XCTAssertNil([self fetchNodeAtRelativePath: @"move-src" doc: doc]);
+    DIXNodeSnapshot *newMoveSrc = [self fetchNodeAtRelativePath: @".Trash/move-src" doc: doc];
+    XCTAssertNotNil(newMoveSrc);
+    XCTAssertEqual(newMoveSrc.nodeID, moveSrc.nodeID);
+    XCTAssertEqualObjects(newMoveSrc.path, newMovePath);
+    XCTAssertEqual(newMoveSrc.parentID, trash.nodeID);
+    XCTAssertEqual(newMoveSrc.logicalSize, moveSrc.logicalSize);
+
+    DIXNodeSnapshot *newFileTxt = [self fetchNodeAtRelativePath: @".Trash/move-src/file.txt" doc: doc];
+    XCTAssertNotNil(newFileTxt);
+    XCTAssertEqual(newFileTxt.nodeID, fileTxt.nodeID);
+    XCTAssertNil([self fetchNodeAtRelativePath: @"move-src/file.txt" doc: doc]);
+    DIXNodeSnapshot *newDataJson = [self fetchNodeAtRelativePath: @".Trash/move-src/Inner.app/Contents/data.json" doc: doc];
+    XCTAssertNotNil(newDataJson);
+    XCTAssertEqual(newDataJson.nodeID, dataJson.nodeID);
+    XCTAssertTrue(newDataJson.insidePackage);
+    XCTAssertEqual(newDataJson.packageAncestorID, innerApp.nodeID);
+    DIXNodeSnapshot *newInnerApp = [self fetchNodeAtRelativePath: @".Trash/move-src/Inner.app" doc: doc];
+    XCTAssertNotNil(newInnerApp);
+    XCTAssertTrue(newInnerApp.isPackage);
+
+    DIXNodeSnapshot *selectedAfterMove = [doc selectedItem];
+    XCTAssertNotNil(selectedAfterMove);
+    XCTAssertEqual(selectedAfterMove.nodeID, fileTxt.nodeID);
+    XCTAssertEqualObjects(selectedAfterMove.path, newFileTxt.path);
+    DIXNodeSnapshot *zoomedAfterMove = [doc zoomedItem];
+    XCTAssertNotNil(zoomedAfterMove);
+    XCTAssertEqual(zoomedAfterMove.nodeID, moveSrc.nodeID);
+    XCTAssertEqualObjects(zoomedAfterMove.path, newMovePath);
+    XCTAssertEqual([[doc zoomStack] count], 1u);
+    XCTAssertEqual([[[doc zoomStack] lastObject] nodeID], moveSrc.nodeID);
+    XCTAssertEqualObjects([[[doc zoomStack] lastObject] path], newMovePath);
+
+    unsigned long long kindCountAfterMove = 0, kindSizeAfterMove = 0;
+    for ( FileKindStatistic *stat in [[doc kindStatistics] allValues] )
+    {
+        kindCountAfterMove += [stat fileCount];
+        kindSizeAfterMove += [stat size];
+    }
+    XCTAssertEqual(kindCountAfterMove, kindCountBeforeMove);
+    XCTAssertEqual(kindSizeAfterMove, kindSizeBeforeMove);
+
+    // Zoom back out to the document root for removal coverage.
+    [self waitForKVOChangeOnObject: doc keyPath: @"kindStatistics" action: ^{ [doc zoomOutOneStep]; }];
+    unsigned long long rootKindCountBefore = 0, rootKindSizeBefore = 0;
+    for ( FileKindStatistic *stat in [[doc kindStatistics] allValues] )
+    {
+        rootKindCountBefore += [stat fileCount];
+        rootKindSizeBefore += [stat size];
+    }
+    DIXNodeSnapshot *rootBeforeRemove = [[doc rootItem] retain];
+    XCTAssertTrue([fm removeItemAtPath: b.path error: NULL]);
     [doc setSelectedItem: b];
 
-    [[@"changed" dataUsingEncoding: NSUTF8StringEncoding] writeToFile:
-     [_fixtureRoot stringByAppendingPathComponent: @"sub/b.txt"] atomically: NO];
-    [[@"new" dataUsingEncoding: NSUTF8StringEncoding] writeToFile:
-     [_fixtureRoot stringByAppendingPathComponent: @"sub/new.txt"] atomically: NO];
-    [doc refreshItem: sub];
-
-    FSItem *newSub = [self findRelativePath: @"sub" inItem: root];
-    FSItem *newB = [self findRelativePath: @"sub/b.txt" inItem: root];
-    XCTAssertNotNil(newSub);
-    XCTAssertNotEqual(newSub, sub);
-    XCTAssertEqual([doc zoomedItem], newSub);
-    XCTAssertEqual([[doc zoomStack] count], 1u);
-    XCTAssertEqual([[doc zoomStack] lastObject], newSub);
-    XCTAssertEqual([doc selectedItem], newB);
-    XCTAssertNotNil([self findRelativePath: @"sub/new.txt" inItem: root]);
-}
-
-- (NSDictionary *) metadataByPathForTree: (FSItem *) root
-{
-    NSMutableDictionary *map = [NSMutableDictionary dictionary];
-    NSMutableArray *stack = [NSMutableArray arrayWithObject: root];
-    while ( [stack count] > 0 )
-    {
-        FSItem *item = [stack lastObject];
-        [stack removeLastObject];
-        NSString *path = [[item path] precomposedStringWithCanonicalMapping];
-        map[path] = @{
-            @"name": [[item name] precomposedStringWithCanonicalMapping] ?: @"",
-            @"folder": @([item isFolder]),
-            @"package": @([item isPackage]),
-            @"alias": @([item isAlias]),
-            @"kind": [item kindName] ?: @"",
-            @"size": @([item sizeValue])
-        };
-        if ( [item isFolder] )
-            for ( unsigned i = 0; i < [item childCount]; i++ )
-                [stack addObject: [item childAtIndex: i]];
-    }
-    return map;
-}
-
-- (void) testDirectoryScannerMetadataParity
-{
-    FSItem *referenceRoot = [[[FSItem alloc] initWithPath: _fixtureRoot] autorelease];
-    [referenceRoot loadChildren];
-
-    DirectoryScanner *scanner = [[[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: _fixtureRoot]
-                                                           usePhysicalSize: NO
-                                                        showPackageContents: NO] autorelease];
-    ScanResult *result = [scanner scanWithProgressHandler: nil];
-    XCTAssertNotNil(result.rootItem);
-
-    NSDictionary *reference = [self metadataByPathForTree: referenceRoot];
-    NSDictionary *scanned = [self metadataByPathForTree: result.rootItem];
-    XCTAssertEqualObjects(scanned, reference);
-    XCTAssertEqual([scanned count], (NSUInteger)(result.files + result.folders + 1));
-}
-
-
-- (void) testScannerMemoryFootprint
-{
-    if ( getenv( "DIX_RUN_MEMORY_BENCHMARK" ) == NULL )
-        return;
-    NSUInteger totalFiles = 50000;
-    const char *envFiles = getenv( "DIX_BENCHMARK_FILES" );
-    if ( envFiles != NULL && strtoul( envFiles, NULL, 10 ) > 0 )
-        totalFiles = strtoul( envFiles, NULL, 10 );
-    NSUInteger dirs = MIN( (NSUInteger)50, totalFiles );
-    NSUInteger perDir = totalFiles / dirs;
-    NSUInteger actualFiles = dirs * perDir;
-    NSString *benchPath = [_fixtureRoot stringByAppendingPathComponent: @"membench"];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    [fm createDirectoryAtPath: benchPath withIntermediateDirectories: YES attributes: nil error: NULL];
-    const char *exts[] = { "txt", "d", "zzzzunknown", "o", "json" };
-    for ( NSUInteger d = 0; d < dirs; d++ )
-    {
-        NSString *dirPath = [benchPath stringByAppendingPathComponent: [NSString stringWithFormat: @"d%02lu", (unsigned long)d]];
-        [fm createDirectoryAtPath: dirPath withIntermediateDirectories: YES attributes: nil error: NULL];
-        const char *dirRep = [dirPath fileSystemRepresentation];
-        for ( NSUInteger i = 0; i < perDir; i++ )
+    XCTestExpectation *removeDone = [self expectationWithDescription: @"remove trash completion"];
+    XCTestExpectation *removeChangeExp = [self expectationWithDescription: @"remove trash change"];
+    __block DIXModelChange *removeBatch = nil;
+    observer = [[NSNotificationCenter defaultCenter] addObserverForName: FSItemsChangedNotification
+                                                                 object: doc
+                                                                  queue: nil
+                                                              usingBlock: ^(NSNotification *note) {
+        if ( removeBatch == nil )
         {
-            char filePath[PATH_MAX];
-            snprintf( filePath, sizeof(filePath), "%s/f%05lu.%s", dirRep, (unsigned long)i, exts[i % 5] );
-            int fd = open( filePath, O_CREAT | O_WRONLY | O_TRUNC, 0644 );
-            if ( fd >= 0 )
-            {
-                write( fd, "x", 1 );
-                close( fd );
-            }
+            removeBatch = [[[note userInfo] objectForKey: DIXModelChangeKey] retain];
+            [removeChangeExp fulfill];
         }
-    }
-    NSUInteger totalItems = actualFiles + dirs + 1;
-    uint64_t before = DIXPhysicalFootprint();
-    malloc_statistics_t mallocBefore = {0};
-    malloc_zone_statistics(malloc_default_zone(), &mallocBefore);
-    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-    DirectoryScanner *scanner = [[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: benchPath]
-                                                         usePhysicalSize: NO
-                                                      showPackageContents: NO];
-    ScanResult *result = [scanner scanWithProgressHandler: nil];
-    XCTAssertEqual( (NSUInteger)result.files, actualFiles );
-    uint64_t after = DIXPhysicalFootprint();
-    malloc_statistics_t mallocAfter = {0};
-    malloc_zone_statistics(malloc_default_zone(), &mallocAfter);
-    uint64_t delta = after > before ? after - before : 0;
-    uint64_t mallocDelta = mallocAfter.size_in_use > mallocBefore.size_in_use ? mallocAfter.size_in_use - mallocBefore.size_in_use : 0;
-    unsigned long blocksDelta = mallocAfter.blocks_in_use > mallocBefore.blocks_in_use ? mallocAfter.blocks_in_use - mallocBefore.blocks_in_use : 0;
-    NSLog( @"DIXScannerMemory items=%lu footprint_delta=%.1fMB (%.1f B/item) malloc_live=%.1fMB (%.1f B/item, %lu blocks, %.1f blocks/item)",
-          (unsigned long)totalItems, delta / (1024.0 * 1024.0), (double)delta / (double)totalItems,
-          mallocDelta / (1024.0 * 1024.0), (double)mallocDelta / (double)totalItems,
-          blocksDelta, (double)blocksDelta / (double)totalItems );
-    XCTAssertLessThan( (double)mallocDelta / (double)totalItems, 180.0, @"Scanned item memory regressed" );
-    [scanner release];
-    [pool drain];
-}
+    }];
+    [doc itemsMovedToTrash: @[ b ] resultingURLs: @[ [NSNull null] ] completion: ^{ [removeDone fulfill]; }];
+    [self waitForExpectationsWithTimeout: 25.0 handler: nil];
+    [[NSNotificationCenter defaultCenter] removeObserver: observer];
+    XCTAssertNotNil(removeBatch);
+    XCTAssertEqual(removeBatch.type, DIXModelChangeBatch);
+    XCTAssertEqual([removeBatch.changes count], 1u);
+    DIXModelChange *removeChange = [removeBatch.changes objectAtIndex: 0];
+    XCTAssertEqual(removeChange.type, DIXModelChangeRemove);
+    XCTAssertEqual(removeChange.itemID, b.nodeID);
+    XCTAssertEqual(removeChange.parentID, sub.nodeID);
+    XCTAssertNotNil(removeChange.parent);
+    XCTAssertEqual(removeChange.parent.childCount, 1u);
 
-- (void) testDirectoryScannerPhysicalSizeParity
-{
-    FSItem *referenceRoot = [[[FSItem alloc] initWithPath: _fixtureRoot] autorelease];
-    [referenceRoot loadChildren];
-    [referenceRoot recalculateSize: YES updateParent: NO];
-
-    DirectoryScanner *scanner = [[[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: _fixtureRoot]
-                                                           usePhysicalSize: YES
-                                                        showPackageContents: NO] autorelease];
-    ScanResult *result = [scanner scanWithProgressHandler: nil];
-    XCTAssertNotNil(result.rootItem);
-    XCTAssertEqualObjects([self metadataByPathForTree: result.rootItem], [self metadataByPathForTree: referenceRoot]);
-}
-
-- (void) testScannerBenchmarkAgainstReferenceWalk
-{
-    if ( getenv( "DIX_RUN_BENCHMARK" ) == NULL )
-        return;
-    NSUInteger totalFiles = 10000;
-    const char *envFiles = getenv( "DIX_BENCHMARK_FILES" );
-    if ( envFiles != NULL && strtoul( envFiles, NULL, 10 ) > 0 )
-        totalFiles = strtoul( envFiles, NULL, 10 );
-    NSUInteger dirs = MIN( (NSUInteger)100, totalFiles );
-    NSUInteger perDir = totalFiles / dirs;
-    NSUInteger actualFiles = dirs * perDir;
-
-    NSString *benchPath = [_fixtureRoot stringByAppendingPathComponent: @"benchmark"];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    [fm createDirectoryAtPath: benchPath withIntermediateDirectories: YES attributes: nil error: NULL];
-    for ( NSUInteger d = 0; d < dirs; d++ )
+    XCTAssertNil([self fetchNodeAtRelativePath: @"sub/b.txt" doc: doc]);
+    DIXNodeSnapshot *subAfter = [self fetchNodeAtRelativePath: @"sub" doc: doc];
+    XCTAssertNotNil(subAfter);
+    XCTAssertEqual(subAfter.childCount, 1u);
+    DIXNodeSnapshot *rootAfter = [doc rootItem];
+    XCTAssertEqual(rootAfter.logicalSize, rootBeforeRemove.logicalSize - b.logicalSize);
+    DIXNodeSnapshot *selectedAfterRemove = [doc selectedItem];
+    XCTAssertNotNil(selectedAfterRemove);
+    XCTAssertEqual(selectedAfterRemove.nodeID, sub.nodeID);
+    XCTAssertEqualObjects(selectedAfterRemove.path, sub.path);
+    XCTAssertEqual(selectedAfterRemove.childCount, 1u);
+    unsigned long long rootKindCountAfter = 0, rootKindSizeAfter = 0;
+    for ( FileKindStatistic *stat in [[doc kindStatistics] allValues] )
     {
-        NSString *dirPath = [benchPath stringByAppendingPathComponent: [NSString stringWithFormat: @"d%03lu", (unsigned long)d]];
-        [fm createDirectoryAtPath: dirPath withIntermediateDirectories: YES attributes: nil error: NULL];
-        const char *dirRep = [dirPath fileSystemRepresentation];
-        for ( NSUInteger i = 0; i < perDir; i++ )
-        {
-            char filePath[PATH_MAX];
-            snprintf( filePath, sizeof(filePath), "%s/f%05lu.txt", dirRep, (unsigned long)i );
-            int fd = open( filePath, O_CREAT | O_WRONLY | O_TRUNC, 0644 );
-            if ( fd >= 0 )
-            {
-                write( fd, "x", 1 );
-                close( fd );
-            }
-        }
+        rootKindCountAfter += [stat fileCount];
+        rootKindSizeAfter += [stat size];
     }
+    XCTAssertEqual(rootKindCountAfter + 1ULL, rootKindCountBefore);
+    XCTAssertEqual(rootKindSizeAfter + b.logicalSize, rootKindSizeBefore);
 
-    // Warm up UTI/LaunchServices caches so the comparison measures traversal, not first-use init.
-    FSItem *warmRef = [[[FSItem alloc] initWithPath: [_fixtureRoot stringByAppendingPathComponent: @"sub"]] autorelease];
-    [warmRef loadChildren];
-    DirectoryScanner *warmScanner = [[[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: [_fixtureRoot stringByAppendingPathComponent: @"sub"]]
-                                                              usePhysicalSize: NO
-                                                           showPackageContents: NO] autorelease];
-    [warmScanner scanWithProgressHandler: nil];
+    // Removing a folder subtree removes descendants and updates totals/kind stats.
+    DIXNodeSnapshot *innerVictim = [[self fetchNodeAtRelativePath: @"victim/inner.txt" doc: doc] retain];
+    XCTAssertNotNil(innerVictim);
+    [doc setSelectedItem: innerVictim];
+    DIXNodeSnapshot *rootBeforeSubtreeRemove = [[doc rootItem] retain];
+    XCTAssertTrue([fm removeItemAtPath: victim.path error: NULL]);
+    XCTestExpectation *subtreeDone = [self expectationWithDescription: @"subtree removal completion"];
+    [doc itemsMovedToTrash: @[ victim ] resultingURLs: @[ [NSNull null] ] completion: ^{ [subtreeDone fulfill]; }];
+    [self waitForExpectationsWithTimeout: 25.0 handler: nil];
+    XCTAssertNil([self fetchNodeAtRelativePath: @"victim" doc: doc]);
+    XCTAssertNil([self fetchNodeAtRelativePath: @"victim/inner.txt" doc: doc]);
+    XCTAssertEqual([doc rootItem].logicalSize, rootBeforeSubtreeRemove.logicalSize - victim.logicalSize);
+    unsigned long long rootKindSizeAfterSubtree = 0;
+    for ( FileKindStatistic *stat in [[doc kindStatistics] allValues] )
+        rootKindSizeAfterSubtree += [stat size];
+    XCTAssertEqual(rootKindSizeAfterSubtree, rootKindSizeAfter - victim.logicalSize);
+    XCTAssertNil([doc selectedItem]);
 
-    // Reference walk: legacy NSDirectoryEnumerator + per-URL resource-value traversal.
-    CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
-    FSItem *referenceRoot = [[FSItem alloc] initWithPath: benchPath];
-    [referenceRoot loadChildren];
-    CFAbsoluteTime referenceTime = CFAbsoluteTimeGetCurrent() - start;
-    unsigned referenceFiles = [referenceRoot deepFileCountIncludingPackages: YES];
-    [referenceRoot release];
-
-    // New walk: batched FTS traversal with extension-UTI cache and compact FSItem initializer.
-    start = CFAbsoluteTimeGetCurrent();
-    DirectoryScanner *scanner = [[[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: benchPath]
-                                                           usePhysicalSize: NO
-                                                        showPackageContents: NO] autorelease];
-    ScanResult *result = [scanner scanWithProgressHandler: nil];
-    CFAbsoluteTime scannerTime = CFAbsoluteTimeGetCurrent() - start;
-
-    XCTAssertEqual( (NSUInteger)result.files, actualFiles );
-    XCTAssertEqual( (NSUInteger)referenceFiles, actualFiles );
-    NSLog( @"DIXScannerBenchmark files=%lu dirs=%lu reference=%.3fs scanner=%.3fs speedup=%.2fx",
-          (unsigned long)actualFiles, (unsigned long)dirs, referenceTime, scannerTime,
-          scannerTime > 0 ? referenceTime / scannerTime : 0.0 );
-    XCTAssertLessThanOrEqual( scannerTime, referenceTime, @"FTS scanner should be at least as fast as the reference walk" );
+    [innerVictim release];
+    [rootBeforeSubtreeRemove release];
+    [rootBeforeRemove release];
+    [moveBatch release];
+    [removeBatch release];
+    [rootOld release];
+    [trash release];
+    [moveSrc release];
+    [fileTxt release];
+    [innerApp release];
+    [dataJson release];
+    [sub release];
+    [b release];
+    [victim release];
+    [doc release];
 }
 
-- (void) testUnreadableFolderErrorsAndSummary
+- (void) testDocumentBatchSuccessAndPartialDeletionRefresh
 {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *lockedPath = [_fixtureRoot stringByAppendingPathComponent: @"locked"];
-    [fm createDirectoryAtPath: [lockedPath stringByAppendingPathComponent: @"deep"]
+    XCTAssertTrue([self writeRelativePath: @"partial/inner/keep.txt" contents: @"keep"]);
+    XCTAssertTrue([self writeRelativePath: @"partial/inner/del.txt" contents: @"delete"]);
+    XCTAssertTrue([self writeRelativePath: @"success.txt" contents: @"ok"]);
+    XCTAssertTrue([self writeRelativePath: @"untouched.txt" contents: @"u"]);
+    XCTAssertTrue([self writeRelativePath: @"failed.txt" contents: @"f"]);
+
+    FileSystemDoc *doc = [self newScannedDocument];
+    DIXNodeSnapshot *partial = [[self fetchNodeAtRelativePath: @"partial" doc: doc] retain];
+    DIXNodeSnapshot *success = [[self fetchNodeAtRelativePath: @"success.txt" doc: doc] retain];
+    DIXNodeSnapshot *untouched = [[self fetchNodeAtRelativePath: @"untouched.txt" doc: doc] retain];
+    DIXNodeSnapshot *failed = [[self fetchNodeAtRelativePath: @"failed.txt" doc: doc] retain];
+    XCTAssertNotNil(partial);
+    XCTAssertNotNil(success);
+    XCTAssertNotNil(untouched);
+    XCTAssertNotNil(failed);
+
+    NSMutableArray *modelChanges = [NSMutableArray array];
+    id observer = [[NSNotificationCenter defaultCenter] addObserverForName: FSItemsChangedNotification
+                                                                    object: doc
+                                                                     queue: nil
+                                                                 usingBlock: ^(NSNotification *note) {
+        DIXModelChange *change = [[note userInfo] objectForKey: DIXModelChangeKey];
+        if ( change != nil )
+            [modelChanges addObject: change];
+    }];
+
+    // Successful batch mutation.
+    XCTAssertTrue([[NSFileManager defaultManager] removeItemAtPath: success.path error: NULL]);
+    XCTestExpectation *batchDone = [self expectationWithDescription: @"success batch done"];
+    [doc itemsMovedToTrash: @[ success ] resultingURLs: @[ [NSNull null] ] completion: ^{ [batchDone fulfill]; }];
+    [self waitForExpectationsWithTimeout: 25.0 handler: nil];
+    XCTAssertNil([self fetchNodeAtRelativePath: @"success.txt" doc: doc]);
+    XCTAssertNotNil([self fetchNodeAtRelativePath: @"untouched.txt" doc: doc]);
+    XCTAssertNotNil([self fetchNodeAtRelativePath: @"failed.txt" doc: doc]);
+    XCTAssertEqual([modelChanges count], 1u);
+    DIXModelChange *successBatch = [modelChanges objectAtIndex: 0];
+    XCTAssertEqual(successBatch.type, DIXModelChangeBatch);
+    XCTAssertEqual([successBatch.changes count], 1u);
+    XCTAssertEqual([[successBatch.changes objectAtIndex: 0] type], DIXModelChangeRemove);
+
+    // Partial permanent deletion: descendants were removed on disk, refresh the target.
+    XCTAssertTrue([fm removeItemAtPath: [_fixtureRoot stringByAppendingPathComponent: @"partial/inner/del.txt"] error: NULL]);
+    XCTestExpectation *refreshDone = [self expectationWithDescription: @"partial refresh done"];
+    __block BOOL refreshChanged = NO;
+    [doc refreshItem: partial completion: ^(BOOL changed) {
+        refreshChanged = changed;
+        [refreshDone fulfill];
+    }];
+    [self waitForExpectationsWithTimeout: 25.0 handler: nil];
+    XCTAssertTrue(refreshChanged);
+    XCTAssertEqual([modelChanges count], 2u);
+    DIXModelChange *partialChange = [modelChanges objectAtIndex: 1];
+    XCTAssertEqual(partialChange.type, DIXModelChangeReplace);
+    XCTAssertEqual(partialChange.oldItem.nodeID, partial.nodeID);
+
+    DIXNodeSnapshot *newPartial = [self fetchNodeAtRelativePath: @"partial" doc: doc];
+    XCTAssertNotNil(newPartial);
+    XCTAssertEqualObjects(newPartial.path, partial.path);
+    XCTAssertNotEqual(newPartial.nodeID, partial.nodeID);
+    NSArray *innerRows = [self fetchAllChildrenOfNodeID: newPartial.nodeID doc: doc limit: 10];
+    XCTAssertEqual([innerRows count], 1u);
+    XCTAssertEqualObjects([[innerRows objectAtIndex: 0] name], @"inner");
+    DIXNodeID newInnerID = [[innerRows objectAtIndex: 0] nodeID];
+    NSArray *innerChildren = [self fetchAllChildrenOfNodeID: newInnerID doc: doc limit: 10];
+    XCTAssertEqual([innerChildren count], 1u);
+    XCTAssertEqualObjects([[innerChildren objectAtIndex: 0] name], @"keep.txt");
+    XCTAssertNil([self fetchNodeAtRelativePath: @"partial/inner/del.txt" doc: doc]);
+    XCTAssertNotNil([self fetchNodeAtRelativePath: @"untouched.txt" doc: doc]);
+    XCTAssertNotNil([self fetchNodeAtRelativePath: @"failed.txt" doc: doc]);
+
+    // Cancelled partial refresh leaves rows/notifications unchanged and cleans staging DB.
+    DIXNodeID keepIDBeforeCancel = [[innerChildren objectAtIndex: 0] nodeID];
+    XCTAssertTrue([self writeRelativePath: @"partial/inner/cancelled.txt" contents: @"cancel"]);
+    NSArray *tempBefore = [self tempScanDirectoryNames];
+    g_testCancelLoadingPanel = YES;
+    XCTestExpectation *cancelDone = [self expectationWithDescription: @"partial refresh cancel"];
+    __block BOOL cancelChanged = YES;
+    [doc refreshItem: newPartial completion: ^(BOOL changed) {
+        cancelChanged = changed;
+        [cancelDone fulfill];
+    }];
+    [self waitForExpectationsWithTimeout: 20.0 handler: nil];
+    g_testCancelLoadingPanel = NO;
+    XCTAssertFalse(cancelChanged);
+    XCTAssertEqual([modelChanges count], 2u);
+    NSArray *innerChildrenAfter = [self fetchAllChildrenOfNodeID: newInnerID doc: doc limit: 10];
+    XCTAssertEqual([innerChildrenAfter count], 1u);
+    XCTAssertEqual([[innerChildrenAfter objectAtIndex: 0] nodeID], keepIDBeforeCancel);
+    XCTAssertNil([self fetchNodeAtRelativePath: @"partial/inner/cancelled.txt" doc: doc]);
+    XCTAssertEqualObjects([self tempScanDirectoryNames], tempBefore);
+
+    [[NSNotificationCenter defaultCenter] removeObserver: observer];
+    [partial release];
+    [success release];
+    [untouched release];
+    [failed release];
+    [doc release];
+}
+
+- (void) testDocumentSQLSpecialNamesAcrossOperations
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath: [_fixtureRoot stringByAppendingPathComponent: @".Trash"]
   withIntermediateDirectories: YES attributes: nil error: NULL];
-    [[@"hidden" dataUsingEncoding: NSUTF8StringEncoding] writeToFile:
-     [lockedPath stringByAppendingPathComponent: @"deep/file.txt"] atomically: NO];
-    XCTAssertEqual(chmod([lockedPath fileSystemRepresentation], 0000), 0);
+    NSString *weirdDir = @"weird's_%dir";
+    NSArray *specialNames = @[ @"quote's%.txt", @"percent%_under.txt", @"double\"quote.txt",
+                               @"line\nbreak.txt", @"semi;drop--.txt",
+                               @"café-nfc.txt", @"cafe\u0301-nfd.txt" ];
+    for ( NSString *name in specialNames )
+        XCTAssertTrue([self writeRelativePath: [weirdDir stringByAppendingPathComponent: name] contents: name],
+                      @"write %@", name);
 
-    DirectoryScanner *scanner = [[[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: _fixtureRoot]
-                                                           usePhysicalSize: NO
-                                                        showPackageContents: NO] autorelease];
-    __block ScanProgress *lastProgress = nil;
-    ScanResult *result = [scanner scanWithProgressHandler: ^(ScanProgress *progress) {
-        [lastProgress release];
-        lastProgress = [progress copy];
-    }];
-    XCTAssertNotNil(result.rootItem);
-    XCTAssertGreaterThanOrEqual([result.errors count], 1u);
-    XCTAssertGreaterThanOrEqual(lastProgress.errorCount, 1ULL);
-    XCTAssertNotNil(lastProgress.currentPath);
-    [lastProgress release];
-    ScanErrorEntry *entry = nil;
-    for ( ScanErrorEntry *candidate in result.errors )
+    FileSystemDoc *doc = [self newScannedDocument];
+    NSArray *rootChildren = [self fetchAllChildrenOfNodeID: DIXRootNodeID doc: doc limit: 2];
+    DIXNodeSnapshot *weird = nil;
+    for ( DIXNodeSnapshot *child in rootChildren )
     {
-        if ( [[candidate path] isEqualToString: lockedPath] )
-            entry = candidate;
+        if ( [child.name isEqualToString: weirdDir] )
+            weird = child;
     }
-    XCTAssertNotNil(entry);
-    XCTAssertTrue([[entry reason] length] > 0);
-    XCTAssertNotNil([self findRelativePath: @"sub/a.txt" inItem: result.rootItem]);
+    XCTAssertNotNil(weird);
+    XCTAssertEqualObjects(weird.path, [_fixtureRoot stringByAppendingPathComponent: weirdDir]);
 
-    FSItem *locked = [self findRelativePath: @"locked" inItem: result.rootItem];
-    XCTAssertNotNil(locked);
-    XCTAssertTrue([locked isInaccessible]);
-
-    // document exposes the error summary and notification on refresh
-    FSItem *refRoot = [self scanFixture];
-    FileSystemDoc *doc = [self documentWithRoot: refRoot];
-    [doc refreshFileKindStatistics];
-    __block BOOL notified = NO;
-    id token = [[NSNotificationCenter defaultCenter] addObserverForName: ScanErrorsChangedNotification
-                                                                 object: doc
-                                                                  queue: nil
-                                                             usingBlock: ^(NSNotification *note) { notified = YES; }];
-    [doc refreshItem: nil];
-    [[NSNotificationCenter defaultCenter] removeObserver: token];
-    XCTAssertGreaterThanOrEqual([doc scanErrorCount], 1u);
-    XCTAssertTrue(notified);
-
-    chmod([lockedPath fileSystemRepresentation], 0755);
-}
-
-- (void) testScanSettingsPatternsDefaultsAndPersistence
-{
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    [defaults removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
-    NSArray *defaultPatterns = [ScanSettings excludedPatterns];
-    XCTAssertGreaterThan([defaultPatterns count], 0u);
-    XCTAssertEqualObjects(defaultPatterns, [ScanSettings defaultExcludedPatterns]);
-    for ( NSString *pattern in defaultPatterns )
-        XCTAssertFalse([pattern isEqualToString: NSHomeDirectory()]);
-
-    XCTAssertTrue([ScanSettings path: @"/foo/bar" matchesPattern: @"/foo/bar"]);
-    XCTAssertTrue([ScanSettings path: @"/foo/bar/child" matchesPattern: @"/foo/bar/"]);
-    XCTAssertFalse([ScanSettings path: @"/foo/barbaz" matchesPattern: @"/foo/bar"]);
-    XCTAssertTrue([ScanSettings path: @"/tmp/a/b/skipme/file" matchesPattern: @"skipme"]);
-    XCTAssertTrue([ScanSettings path: @"/tmp/a/file.log" matchesPattern: @"*.log"]);
-    XCTAssertTrue([ScanSettings path: @"/tmp/a/sub/cache/data" matchesPattern: @"sub/cache"]);
-    XCTAssertTrue([ScanSettings path: @"/tmp/a/sub/cache" matchesPattern: @"sub/cache/"]);
-    XCTAssertFalse([ScanSettings path: @"/tmp/a/sub/cache2/data" matchesPattern: @"sub/cache"]);
-    XCTAssertTrue([ScanSettings path: @"/tmp/café/file" matchesPattern: @"café"]);
-    XCTAssertTrue([ScanSettings path: @"/tmp/cafe\u0301/file" matchesPattern: @"café"]);
-    XCTAssertTrue([ScanSettings path: @"/tmp/café/file" matchesPattern: @"/tmp/cafe\u0301"]);
-    XCTAssertFalse([ScanSettings path: @"/tmp/café/file" matchesPattern: @"cafe"]);
-
-    NSArray *custom = @[ @"  ~/Library/Caches  ", @"", @"*.tmp", @"sub" ];
-    [ScanSettings setExcludedPatterns: custom];
-    NSArray *saved = [ScanSettings excludedPatterns];
-    XCTAssertEqualObjects(saved, (@[ @"~/Library/Caches", @"*.tmp", @"sub" ]));
-    [defaults removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
-    XCTAssertEqualObjects([ScanSettings excludedPatterns], [ScanSettings defaultExcludedPatterns]);
-}
-
-- (void) testScannerExclusionsAndSummary
-{
-    NSMutableArray *presets = [[ScanSettings scanPresets] mutableCopy];
-    XCTAssertGreaterThanOrEqual([presets count], 2u);
-    BOOL hasHome = NO, hasRoot = NO;
-    for ( NSDictionary *preset in presets )
+    NSArray *weirdChildren = [self fetchAllChildrenOfNodeID: weird.nodeID doc: doc limit: 2];
+    XCTAssertEqual([weirdChildren count], [specialNames count]);
+    for ( NSString *name in specialNames )
     {
-        NSString *path = [preset objectForKey: @"path"];
-        XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath: path]);
-        if ( [path isEqualToString: NSHomeDirectory()] )
-            hasHome = YES;
-        if ( [path isEqualToString: @"/"] )
-            hasRoot = YES;
+        NSString *fullPath = [[[_fixtureRoot stringByAppendingPathComponent: weirdDir] stringByAppendingPathComponent: name]
+                              precomposedStringWithCanonicalMapping];
+        BOOL found = NO;
+        for ( DIXNodeSnapshot *child in weirdChildren )
+        {
+            if ( [[child.path precomposedStringWithCanonicalMapping] isEqualToString: fullPath] )
+            {
+                found = YES;
+                XCTAssertEqualObjects([child.name precomposedStringWithCanonicalMapping],
+                                      [name precomposedStringWithCanonicalMapping]);
+            }
+        }
+        XCTAssertTrue(found, @"missing special path %@", name);
     }
-    XCTAssertTrue(hasHome);
-    XCTAssertTrue(hasRoot);
-    [presets release];
 
-    DirectoryScanner *scanner = [[[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: _fixtureRoot]
-                                                           usePhysicalSize: NO
-                                                        showPackageContents: NO] autorelease];
-    scanner.excludedPatterns = @[ @"sub" ];
-    __block ScanProgress *lastProgress = nil;
-    ScanResult *result = [scanner scanWithProgressHandler: ^(ScanProgress *progress) {
-        [lastProgress release];
-        lastProgress = [progress copy];
+    NSArray *quoteSearch = [self fetchAllSelectionRowsWithSearchText: @"quote's" scopes: DIXSearchScopeName options: nil doc: doc];
+    XCTAssertEqual([quoteSearch count], 1u);
+    XCTAssertEqualObjects([[quoteSearch objectAtIndex: 0] name], @"quote's%.txt");
+    NSArray *percentSearch = [self fetchAllSelectionRowsWithSearchText: @"percent%_under" scopes: DIXSearchScopeName options: nil doc: doc];
+    XCTAssertEqual([percentSearch count], 1u);
+    XCTAssertEqualObjects([[percentSearch objectAtIndex: 0] name], @"percent%_under.txt");
+    NSArray *underscoreSearch = [self fetchAllSelectionRowsWithSearchText: @"_" scopes: DIXSearchScopeName options: nil doc: doc];
+    XCTAssertEqual([underscoreSearch count], 1u);
+    XCTAssertEqualObjects([[underscoreSearch objectAtIndex: 0] name], @"percent%_under.txt");
+    NSArray *pathSearch = [self fetchAllSelectionRowsWithSearchText: weirdDir scopes: DIXSearchScopePath options: nil doc: doc];
+    XCTAssertEqual([pathSearch count], [specialNames count]);
+
+    // Refresh the special folder after adding another special-named file.
+    XCTAssertTrue([self writeRelativePath: [weirdDir stringByAppendingPathComponent: @"new'file%.txt"] contents: @"new"]);
+    XCTestExpectation *refreshDone = [self expectationWithDescription: @"special refresh done"];
+    __block BOOL refreshChanged = NO;
+    [doc refreshItem: weird completion: ^(BOOL changed) {
+        refreshChanged = changed;
+        [refreshDone fulfill];
     }];
-    XCTAssertNotNil(result.rootItem);
-    XCTAssertGreaterThanOrEqual(lastProgress.skippedCount, 1ULL);
-    XCTAssertEqual(lastProgress.skippedCount, result.skippedCount);
-    [lastProgress release];
-    XCTAssertNil([self findRelativePath: @"sub" inItem: result.rootItem]);
-    XCTAssertNotNil([self findRelativePath: @"top.txt" inItem: result.rootItem]);
-    XCTAssertGreaterThanOrEqual(result.skippedCount, 1ULL);
-    XCTAssertEqual([result.skippedPaths count], 1u);
-    XCTAssertEqualObjects([[result.skippedPaths firstObject] lastPathComponent], @"sub");
+    [self waitForExpectationsWithTimeout: 25.0 handler: nil];
+    XCTAssertTrue(refreshChanged);
+    DIXNodeSnapshot *newWeird = [self fetchNodeAtRelativePath: weirdDir doc: doc];
+    XCTAssertNotNil(newWeird);
+    XCTAssertNotEqual(newWeird.nodeID, weird.nodeID);
+    NSArray *refreshedChildren = [self fetchAllChildrenOfNodeID: newWeird.nodeID doc: doc limit: 2];
+    XCTAssertEqual([refreshedChildren count], [specialNames count] + 1u);
+    XCTAssertNotNil([self fetchNodeAtRelativePath: [weirdDir stringByAppendingPathComponent: @"new'file%.txt"] doc: doc]);
 
-    // document exposes skipped summary and refreshes with exclusions
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    [ScanSettings setExcludedPatterns: @[ @"sub" ]];
-    FSItem *root = [self scanFixture];
-    FileSystemDoc *doc = [self documentWithRoot: root];
-    [doc refreshFileKindStatistics];
-    [doc refreshItem: nil];
-    XCTAssertGreaterThanOrEqual([doc scanSkippedCount], 1u);
-    XCTAssertEqualObjects([[doc scanSkippedPaths] firstObject], [_fixtureRoot stringByAppendingPathComponent: @"sub"]);
-    [defaults removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
+    // Trash-move a special-named file inside the scanned tree (into .Trash).
+    DIXNodeSnapshot *quoteSnapshot = [[self fetchNodeAtRelativePath: [weirdDir stringByAppendingPathComponent: @"quote's%.txt"] doc: doc] retain];
+    XCTAssertNotNil(quoteSnapshot);
+    NSString *oldQuotePath = quoteSnapshot.path;
+    NSString *newQuotePath = [_fixtureRoot stringByAppendingPathComponent: @".Trash/quote's%.txt"];
+    XCTAssertTrue([fm moveItemAtPath: oldQuotePath toPath: newQuotePath error: NULL]);
+    [doc setSelectedItem: quoteSnapshot];
+    XCTestExpectation *moveDone = [self expectationWithDescription: @"special move done"];
+    [doc itemsMovedToTrash: @[ quoteSnapshot ] resultingURLs: @[ [NSURL fileURLWithPath: newQuotePath] ]
+               completion: ^{ [moveDone fulfill]; }];
+    [self waitForExpectationsWithTimeout: 25.0 handler: nil];
+    XCTAssertNil([self fetchNodeAtRelativePath: [weirdDir stringByAppendingPathComponent: @"quote's%.txt"] doc: doc]);
+    DIXNodeSnapshot *movedQuote = [self fetchNodeAtRelativePath: @".Trash/quote's%.txt" doc: doc];
+    XCTAssertNotNil(movedQuote);
+    XCTAssertEqual(movedQuote.nodeID, quoteSnapshot.nodeID);
+    XCTAssertEqualObjects(movedQuote.path, newQuotePath);
+    XCTAssertEqual([doc selectedItem].nodeID, quoteSnapshot.nodeID);
+    XCTAssertEqualObjects([doc selectedItem].path, newQuotePath);
+
+    // Remove the moved special-named file.
+    XCTestExpectation *removeDone = [self expectationWithDescription: @"special remove done"];
+    [doc itemsMovedToTrash: @[ movedQuote ] resultingURLs: @[ [NSNull null] ] completion: ^{ [removeDone fulfill]; }];
+    [self waitForExpectationsWithTimeout: 25.0 handler: nil];
+    XCTAssertNil([self fetchNodeAtRelativePath: @".Trash/quote's%.txt" doc: doc]);
+    [quoteSnapshot release];
+
+    [doc release];
 }
 
-- (void) testScannerDoesNotRetainFileURLsForUnknownTypes
+- (void) testDocumentTempDBDeletedOnClose
 {
-    NSString *name1 = @"unknown-a.zzzzunknown";
-    NSString *name2 = @"unknown-b.zzzzunknown";
-    [[@"a" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [_fixtureRoot stringByAppendingPathComponent: name1] atomically: NO];
-    [[@"b" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [_fixtureRoot stringByAppendingPathComponent: name2] atomically: NO];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    DIXClearCancelledOpenFlag();
+    FileSystemDoc *doc = [[FileSystemDoc alloc] init];
+    [self configureLogicalHiddenOptionsForDoc: doc];
+    XCTAssertTrue([doc readFromFile: _fixtureRoot ofType: nil]);
+    NSURL *dbURL = [[[doc scanStore] databaseURL] retain];
+    NSURL *dbDir = [[dbURL URLByDeletingLastPathComponent] retain];
+    XCTAssertTrue([fm fileExistsAtPath: [dbURL path]]);
+    XCTAssertTrue([fm fileExistsAtPath: [dbDir path]]);
 
-    DirectoryScanner *scanner = [[[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: _fixtureRoot]
-                                                           usePhysicalSize: NO
-                                                        showPackageContents: NO] autorelease];
-    ScanResult *result = [scanner scanWithProgressHandler: nil];
-    FSItem *item1 = [self findRelativePath: name1 inItem: result.rootItem];
-    FSItem *item2 = [self findRelativePath: name2 inItem: result.rootItem];
-    XCTAssertNotNil(item1);
-    XCTAssertNotNil(item2);
+    [doc close];
+    XCTAssertTrue([self waitUntilCondition: ^BOOL{ return ![fm fileExistsAtPath: [dbDir path]]; } timeout: 10.0],
+                  @"temp DB directory was not removed on close");
+    [doc release];
 
-    Ivar auxIvar = class_getInstanceVariable([FSItem class], "_aux");
-    XCTAssertNotNil(auxIvar);
-    XCTAssertTrue(object_getIvar(item1, auxIvar) == nil);
-    XCTAssertTrue(object_getIvar(item2, auxIvar) == nil);
-    XCTAssertNotNil([item1 kindName]);
-    XCTAssertEqualObjects([item1 kindName], [item2 kindName]);
-    XCTAssertTrue([item1 kindName] == [item2 kindName]);
+    // A second document (deallocated) must also clean up its own temp DB directory.
+    DIXClearCancelledOpenFlag();
+    FileSystemDoc *second = [[FileSystemDoc alloc] init];
+    [self configureLogicalHiddenOptionsForDoc: second];
+    XCTAssertTrue([second readFromFile: _fixtureRoot ofType: nil]);
+    NSURL *secondDBURL = [[[second scanStore] databaseURL] retain];
+    NSURL *secondDir = [[secondDBURL URLByDeletingLastPathComponent] retain];
+    XCTAssertFalse([[secondDir path] isEqualToString: [dbDir path]]);
+    XCTAssertTrue([fm fileExistsAtPath: [secondDBURL path]]);
+    [second release];
+    XCTAssertTrue([self waitUntilCondition: ^BOOL{ return ![fm fileExistsAtPath: [secondDir path]]; } timeout: 15.0],
+                  @"temp DB directory was not removed on dealloc");
+
+    [dbURL release];
+    [dbDir release];
+    [secondDBURL release];
+    [secondDir release];
 }
 
-- (void) testSharedIconCache
+#pragma mark ----------------- model change tests -------------------
+
+- (void) testModelChangeFactoriesMirrorSnapshotSemantics
 {
-    FSItem *root = [self scanFixture];
-    FSItem *a = [self findRelativePath: @"sub/a.txt" inItem: root];
-    FSItem *b = [self findRelativePath: @"sub/b.txt" inItem: root];
-    FSItem *top = [self findRelativePath: @"top.txt" inItem: root];
-    XCTAssertNotNil(a);
-    XCTAssertNotNil(b);
-    XCTAssertNotNil(top);
+    DIXNodeSnapshot *parent = [DIXNodeSnapshot placeholderWithNodeID: 10 parentID: 1 name: @"parent"];
+    DIXNodeSnapshot *item = [DIXNodeSnapshot placeholderWithNodeID: 11 parentID: 10 name: @"item"];
+    DIXNodeSnapshot *oldItem = [DIXNodeSnapshot placeholderWithNodeID: 12 parentID: 10 name: @"old"];
+    DIXNodeSnapshot *newItem = [DIXNodeSnapshot placeholderWithNodeID: 13 parentID: 10 name: @"new"];
+    DIXNodeSnapshot *otherParent = [DIXNodeSnapshot placeholderWithNodeID: 14 parentID: 1 name: @"other"];
 
-    NSImage *iconA16 = [a iconWithSize: 16];
-    NSImage *iconTop16 = [top iconWithSize: 16];
-    XCTAssertNotNil(iconA16);
-    XCTAssertNotNil(iconTop16);
-    XCTAssertEqual(iconA16, iconTop16);
-    XCTAssertNotEqual(iconA16, [a iconWithSize: 32]);
+    DIXModelChange *remove = [DIXModelChange removeChangeForItem: item parent: parent index: 3];
+    XCTAssertEqual(remove.type, DIXModelChangeRemove);
+    XCTAssertEqual(remove.itemID, item.nodeID);
+    XCTAssertEqual(remove.parentID, parent.nodeID);
+    XCTAssertEqual(remove.index, 3u);
+    XCTAssertTrue(remove.item == item);
+    XCTAssertTrue(remove.parent == parent);
 
-    // standard icons must not allocate per-item icon storage; compact node layout stays small
-    XCTAssertTrue(class_getInstanceVariable([FSItem class], "_icons") == NULL);
-    XCTAssertLessThanOrEqual(class_getInstanceSize([FSItem class]), (size_t)88);
+    DIXModelChange *insert = [DIXModelChange insertChangeForItem: item parent: parent index: 2];
+    XCTAssertEqual(insert.type, DIXModelChangeInsert);
+    XCTAssertEqual(insert.index, 2u);
 
+    DIXModelChange *replace = [DIXModelChange replaceChangeForOldItem: oldItem newItem: newItem parent: parent index: 1];
+    XCTAssertEqual(replace.type, DIXModelChangeReplace);
+    XCTAssertEqual(replace.oldItemID, oldItem.nodeID);
+    XCTAssertEqual(replace.newItemID, newItem.nodeID);
+    XCTAssertEqual(replace.itemID, newItem.nodeID);
+    XCTAssertTrue(replace.oldItem == oldItem);
+    XCTAssertTrue(replace.newItem == newItem);
+    XCTAssertTrue(replace.parent == parent);
 
-}
+    DIXModelChange *move = [DIXModelChange moveChangeForItem: item fromParent: parent index: 4 toParent: otherParent newIndex: 5];
+    XCTAssertEqual(move.type, DIXModelChangeMove);
+    XCTAssertEqual(move.itemID, item.nodeID);
+    XCTAssertEqual(move.oldParentID, parent.nodeID);
+    XCTAssertEqual(move.newParentID, otherParent.nodeID);
+    XCTAssertTrue(move.item == item);
+    XCTAssertTrue(move.parent == otherParent);
+    XCTAssertTrue(move.newParent == otherParent);
+    XCTAssertEqual(move.index, 4u);
+    XCTAssertEqual(move.newIndex, 5u);
 
-- (void) testBatchMoveToTrashUpdatesModelOnce
-{
-    FSItem *root = [self scanFixture];
-    FileSystemDoc *doc = [self documentWithRoot: root];
-    [doc refreshFileKindStatistics];
-    FSItem *sub = [self findRelativePath: @"sub" inItem: root];
-    FSItem *top = [self findRelativePath: @"top.txt" inItem: root];
-    XCTAssertNotNil(sub);
-    XCTAssertNotNil(top);
-    NSString *kind = [top kindName];
-    FileKindStatistic *stat = [doc kindStatisticForKind: kind];
-    unsigned beforeCount = [stat fileCount];
-    NSUInteger beforeRootChildren = [root childCount];
-
-    __block NSUInteger notificationCount = 0;
-    __block FSItemChange *batch = nil;
-    id token = [[NSNotificationCenter defaultCenter] addObserverForName: FSItemsChangedNotification
-                                                                 object: doc
-                                                                  queue: nil
-                                                             usingBlock: ^(NSNotification *note) {
-        notificationCount++;
-        FSItemChange *c = [[note userInfo] objectForKey: FSItemChangeKey];
-        if ( c != nil )
-            batch = [c retain];
-    }];
-    [doc itemsMovedToTrash: @[ sub, top ] resultingURLs: @[ [NSNull null], [NSNull null] ]];
-    [[NSNotificationCenter defaultCenter] removeObserver: token];
-
-    XCTAssertEqual(notificationCount, 1u);
-    XCTAssertNotNil(batch);
-    XCTAssertEqual(batch.type, FSItemChangeBatch);
+    DIXModelChange *reload = [DIXModelChange reloadChange];
+    XCTAssertEqual(reload.type, DIXModelChangeReload);
+    DIXModelChange *batch = [DIXModelChange batchChangeWithChanges: @[ remove, insert ]];
+    XCTAssertEqual(batch.type, DIXModelChangeBatch);
     XCTAssertEqual([batch.changes count], 2u);
-    XCTAssertNil([self findRelativePath: @"sub" inItem: root]);
-    XCTAssertNil([self findRelativePath: @"top.txt" inItem: root]);
-    XCTAssertEqual([root childCount], beforeRootChildren - 2);
-    XCTAssertLessThan([stat fileCount], beforeCount);
-    XCTAssertEqual([[doc itemsForKind: kind] count], (NSUInteger)[stat fileCount]);
-    [batch release];
 }
+
+#pragma mark ----------------- retained fixture tests -------------------
 
 - (void) testDirectoryDeleterProgressAndCancellation
 {
@@ -1055,8 +1544,8 @@ static uint64_t DIXPhysicalFootprint(void)
     for ( int i = 0; i < 8; i++ )
     {
         NSString *name = [NSString stringWithFormat: @"f%d.txt", i];
-        [[@"content" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [fullDir stringByAppendingPathComponent: name] atomically: NO];
-        [[@"content" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [partialDir stringByAppendingPathComponent: name] atomically: NO];
+        XCTAssertTrue(DIXTestWriteString([fullDir stringByAppendingPathComponent: name], @"content"));
+        XCTAssertTrue(DIXTestWriteString([partialDir stringByAppendingPathComponent: name], @"content"));
     }
 
     DirectoryDeleter *fullDeleter = [[[DirectoryDeleter alloc] initWithURL: [NSURL fileURLWithPath: fullDir]] autorelease];
@@ -1090,37 +1579,33 @@ static uint64_t DIXPhysicalFootprint(void)
     NSUInteger remaining = [[fm contentsOfDirectoryAtPath: partialDir error: NULL] count];
     XCTAssertGreaterThan(remaining, 0u);
     XCTAssertLessThan(remaining, 8u);
+}
 
-    // partial model sync: refresh the partially deleted item after scanning the fixture
-    NSString *rootPath = _fixtureRoot;
-    DirectoryDeleter *cleanup = [[[DirectoryDeleter alloc] initWithURL: [NSURL fileURLWithPath: partialDir]] autorelease];
-    [cleanup deleteItemWithError: NULL];
-    [fm createDirectoryAtPath: fullDir withIntermediateDirectories: YES attributes: nil error: NULL];
-    for ( int i = 0; i < 8; i++ )
-    {
-        NSString *name = [NSString stringWithFormat: @"f%d.txt", i];
-        [[@"content" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [fullDir stringByAppendingPathComponent: name] atomically: NO];
-    }
-    DirectoryScanner *scanner = [[[DirectoryScanner alloc] initWithRootURL: [NSURL fileURLWithPath: rootPath]
-                                                           usePhysicalSize: NO
-                                                        showPackageContents: NO] autorelease];
-    ScanResult *preScan = [scanner scanWithProgressHandler: nil];
-    FileSystemDoc *doc = [self documentWithRoot: preScan.rootItem];
-    [doc refreshFileKindStatistics];
-    FSItem *partialItem = [self findRelativePath: @"delete-full" inItem: preScan.rootItem];
-    XCTAssertNotNil(partialItem);
-    // delete only files inside delete-full partially
-    DirectoryDeleter *partial2 = [[[DirectoryDeleter alloc] initWithURL: [NSURL fileURLWithPath: fullDir]] autorelease];
-    __block BOOL cancel2 = NO;
-    BOOL ok2 = [partial2 deleteItemWithError: NULL progressHandler: ^(NSString *path, unsigned long long count) {
-        if ( !cancel2 && count >= 3 ) { cancel2 = YES; [partial2 requestCancel]; }
-    }];
-    XCTAssertFalse(ok2);
-    [doc refreshItem: partialItem];
-    NSUInteger diskCount = [[fm contentsOfDirectoryAtPath: fullDir error: NULL] count];
-    FSItem *refreshedPartial = [self findRelativePath: @"delete-full" inItem: [doc rootItem]];
-    XCTAssertNotNil(refreshedPartial);
-    XCTAssertEqual([refreshedPartial childCount], (unsigned)diskCount);
+- (void) testDirectoryDeleterRejectsRootAndReturnsUsableFailureError
+{
+    NSError *error = nil;
+    DirectoryDeleter *rootDeleter = [[[DirectoryDeleter alloc] initWithURL: [NSURL fileURLWithPath: @"/"]] autorelease];
+    XCTAssertFalse([rootDeleter deleteItemWithError: &error]);
+    XCTAssertNotNil(error);
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *lockedDir = [_fixtureRoot stringByAppendingPathComponent: @"locked"];
+    [fm createDirectoryAtPath: lockedDir withIntermediateDirectories: YES attributes: nil error: NULL];
+    NSString *inside = [lockedDir stringByAppendingPathComponent: @"file.txt"];
+    XCTAssertTrue(DIXTestWriteString(inside, @"x"));
+    chmod([lockedDir fileSystemRepresentation], 0555);
+
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    NSError *deleteError = nil;
+    DirectoryDeleter *deleter = [[[DirectoryDeleter alloc] initWithURL: [NSURL fileURLWithPath: lockedDir]] autorelease];
+    BOOL success = [deleter deleteItemWithError: &deleteError];
+    XCTAssertFalse(success);
+    XCTAssertNotNil(deleteError);
+    NSError *heldError = [deleteError retain];
+    [pool drain];
+    XCTAssertNotNil([heldError localizedDescription]);
+    [heldError release];
+    chmod([lockedDir fileSystemRepresentation], 0755);
 }
 
 - (void) testRecentLocationsPersistenceCapAndPrune
@@ -1174,7 +1659,7 @@ static uint64_t DIXPhysicalFootprint(void)
         id token = [[NSNotificationCenter defaultCenter] addObserverForName: AppsForItemCacheDidUpdateNotification
                                                                      object: nil
                                                                       queue: nil
-                                                                 usingBlock: ^(NSNotification *note) { [expectation fulfill]; }];
+                                                                  usingBlock: ^(NSNotification *note) { [expectation fulfill]; }];
         [self waitForExpectationsWithTimeout: 5.0 handler: nil];
         [[NSNotificationCenter defaultCenter] removeObserver: token];
     }
@@ -1197,96 +1682,9 @@ static uint64_t DIXPhysicalFootprint(void)
     XCTAssertTrue([defaults boolForKey: ShareKindColors]);
 }
 
-- (void) testRootRefreshRetainsRootAndInvalidatesLazyKindItems
-{
-    FSItem *root = [self scanFixture];
-    FileSystemDoc *doc = [self documentWithRoot: root];
-    [doc refreshFileKindStatistics];
-    FSItem *oldTop = [self findRelativePath: @"top.txt" inItem: root];
-    XCTAssertNotNil(oldTop);
-    NSString *kind = [oldTop kindName];
-    XCTAssertEqual([[doc itemsForKind: kind] count] > 0, YES);
-
-    NSString *addedPath = [_fixtureRoot stringByAppendingPathComponent: @"added.txt"];
-    [[@"new" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: addedPath atomically: NO];
-
-    NSAutoreleasePool *innerPool = [[NSAutoreleasePool alloc] init];
-    [doc refreshItem: nil];
-    [innerPool drain];
-
-    FSItem *newRoot = [doc rootItem];
-    XCTAssertNotNil(newRoot);
-    FSItem *newTop = [self findRelativePath: @"top.txt" inItem: newRoot];
-    XCTAssertNotNil(newTop);
-    XCTAssertNotEqual(newTop, oldTop);
-    XCTAssertNotNil([self findRelativePath: @"added.txt" inItem: newRoot]);
-    NSSet *refreshedItems = [doc itemsForKind: kind];
-    XCTAssertTrue([refreshedItems containsObject: newTop]);
-}
-
-- (void) testDirectoryDeleterRejectsRootAndReturnsUsableFailureError
-{
-    NSError *error = nil;
-    DirectoryDeleter *rootDeleter = [[[DirectoryDeleter alloc] initWithURL: [NSURL fileURLWithPath: @"/"]] autorelease];
-    XCTAssertFalse([rootDeleter deleteItemWithError: &error]);
-    XCTAssertNotNil(error);
-
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *lockedDir = [_fixtureRoot stringByAppendingPathComponent: @"locked"];
-    [fm createDirectoryAtPath: lockedDir withIntermediateDirectories: YES attributes: nil error: NULL];
-    NSString *inside = [lockedDir stringByAppendingPathComponent: @"file.txt"];
-    [[@"x" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: inside atomically: NO];
-    chmod([lockedDir fileSystemRepresentation], 0555);
-
-    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-    NSError *deleteError = nil;
-    DirectoryDeleter *deleter = [[[DirectoryDeleter alloc] initWithURL: [NSURL fileURLWithPath: lockedDir]] autorelease];
-    BOOL success = [deleter deleteItemWithError: &deleteError];
-    XCTAssertFalse(success);
-    XCTAssertNotNil(deleteError);
-    NSError *heldError = [deleteError retain];
-    [pool drain];
-    XCTAssertNotNil([heldError localizedDescription]);
-    [heldError release];
-    chmod([lockedDir fileSystemRepresentation], 0755);
-}
-
-- (void) testScanSettingsEmptyExclusionsAndRelativeQuestionMark
-{
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    [defaults removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
-    XCTAssertEqual([[ScanSettings excludedPatterns] count], [ScanSettings defaultExcludedPatterns].count);
-    [ScanSettings setExcludedPatterns: @[]];
-    XCTAssertEqual([[ScanSettings excludedPatterns] count], 0u);
-    XCTAssertFalse([ScanSettings path: @"/foo/bar" matchesPattern: @"?"]);
-    XCTAssertTrue([ScanSettings path: @"/foo/a" matchesPattern: @"?"]);
-    [defaults removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
-}
-
-- (void) testSetFileURLUpdatesNameAndDescendantPaths
-{
-    FSItem *root = [self scanFixture];
-    FSItem *sub = [self findRelativePath: @"sub" inItem: root];
-    FSItem *a = [self findRelativePath: @"sub/a.txt" inItem: root];
-    XCTAssertNotNil(sub);
-    XCTAssertNotNil(a);
-    XCTAssertNotNil([a fileURL]);
-
-    NSURL *newChildURL = [NSURL fileURLWithPath: [_fixtureRoot stringByAppendingPathComponent: @"sub/renamed.txt"]];
-    [a setFileURL: newChildURL];
-    XCTAssertEqualObjects([a name], @"renamed.txt");
-    XCTAssertEqualObjects([a path], [newChildURL path]);
-
-    NSURL *newFolderURL = [NSURL fileURLWithPath: [_fixtureRoot stringByAppendingPathComponent: @"sub-renamed"]];
-    [sub setFileURL: newFolderURL];
-    XCTAssertEqualObjects([sub name], @"sub-renamed");
-    XCTAssertEqualObjects([a path], [newFolderURL.path stringByAppendingPathComponent: @"renamed.txt"]);
-}
-
 - (void) testPreferenceChangePropagatesToOpenDocument
 {
-    FSItem *root = [self scanFixture];
-    FileSystemDoc *doc = [self documentWithRoot: root];
+    FileSystemDoc *doc = [[[FileSystemDoc alloc] init] autorelease];
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     BOOL oldFree = [defaults boolForKey: ShowFreeSpace];
     BOOL oldOther = [defaults boolForKey: ShowOtherSpace];
@@ -1301,6 +1699,49 @@ static uint64_t DIXPhysicalFootprint(void)
     [controller setValue: [NSNumber numberWithBool: oldFree] forKeyPath: @"values.ShowFreeSpace"];
     [controller setValue: [NSNumber numberWithBool: oldOther] forKeyPath: @"values.ShowOtherSpace"];
     [controller setValue: [NSNumber numberWithBool: oldPhysical] forKeyPath: @"values.ShowPhysicalFileSize"];
+}
+
+- (void) testScanSettingsPatternsDefaultsAndPersistence
+{
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
+    NSArray *defaultPatterns = [ScanSettings excludedPatterns];
+    XCTAssertGreaterThan([defaultPatterns count], 0u);
+    XCTAssertEqualObjects(defaultPatterns, [ScanSettings defaultExcludedPatterns]);
+    for ( NSString *pattern in defaultPatterns )
+        XCTAssertFalse([pattern isEqualToString: NSHomeDirectory()]);
+
+    XCTAssertTrue([ScanSettings path: @"/foo/bar" matchesPattern: @"/foo/bar"]);
+    XCTAssertTrue([ScanSettings path: @"/foo/bar/child" matchesPattern: @"/foo/bar/"]);
+    XCTAssertFalse([ScanSettings path: @"/foo/barbaz" matchesPattern: @"/foo/bar"]);
+    XCTAssertTrue([ScanSettings path: @"/tmp/a/b/skipme/file" matchesPattern: @"skipme"]);
+    XCTAssertTrue([ScanSettings path: @"/tmp/a/file.log" matchesPattern: @"*.log"]);
+    XCTAssertTrue([ScanSettings path: @"/tmp/a/sub/cache/data" matchesPattern: @"sub/cache"]);
+    XCTAssertTrue([ScanSettings path: @"/tmp/a/sub/cache" matchesPattern: @"sub/cache/"]);
+    XCTAssertFalse([ScanSettings path: @"/tmp/a/sub/cache2/data" matchesPattern: @"sub/cache"]);
+    XCTAssertTrue([ScanSettings path: @"/tmp/café/file" matchesPattern: @"café"]);
+    XCTAssertTrue([ScanSettings path: @"/tmp/cafe\u0301/file" matchesPattern: @"café"]);
+    XCTAssertTrue([ScanSettings path: @"/tmp/café/file" matchesPattern: @"/tmp/cafe\u0301"]);
+    XCTAssertFalse([ScanSettings path: @"/tmp/café/file" matchesPattern: @"cafe"]);
+
+    NSArray *custom = @[ @"  ~/Library/Caches  ", @"", @"*.tmp", @"sub" ];
+    [ScanSettings setExcludedPatterns: custom];
+    NSArray *saved = [ScanSettings excludedPatterns];
+    XCTAssertEqualObjects(saved, (@[ @"~/Library/Caches", @"*.tmp", @"sub" ]));
+    [defaults removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
+    XCTAssertEqualObjects([ScanSettings excludedPatterns], [ScanSettings defaultExcludedPatterns]);
+}
+
+- (void) testScanSettingsEmptyExclusionsAndRelativeQuestionMark
+{
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
+    XCTAssertEqual([[ScanSettings excludedPatterns] count], [ScanSettings defaultExcludedPatterns].count);
+    [ScanSettings setExcludedPatterns: @[]];
+    XCTAssertEqual([[ScanSettings excludedPatterns] count], 0u);
+    XCTAssertFalse([ScanSettings path: @"/foo/bar" matchesPattern: @"?"]);
+    XCTAssertTrue([ScanSettings path: @"/foo/a" matchesPattern: @"?"]);
+    [defaults removeObjectForKey: DIXExcludedScanPatternsDefaultsKey];
 }
 
 @end

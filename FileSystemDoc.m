@@ -1,5 +1,5 @@
 //
-//  MyDocument.m
+//  FileSystemDoc.m
 //  Disk Accountant
 //
 //  Created by Tjark Derlien on Wed Oct 08 2003.
@@ -17,43 +17,70 @@
 #import "FileSystemDoc.h"
 #import "NSURL-Extensions.h"
 #import "MainWindowController.h"
-#import "DrivesPanelController.h"
 #import "FileSizeFormatter.h"
 #import "Timing.h"
 #import "InfoPanelController.h"
-#import "FSItem-Utilities.h"
 #import "NSFileManager-Extensions.h"
-#import "DirectoryScanner.h"
 #import "ScanSettings.h"
 #import "RecentLocations.h"
+#import "DIXSQLiteScanner.h"
+#import "DIXTreeMapSnapshot.h"
 #import <unistd.h>
 #import <dispatch/dispatch.h>
 
-NSString *CollectFileKindStatisticsCanceledException = @"CollectFileKindStatisticsCanceledException";
-
 //============ interface FileSystemDoc(Private) ==========================================================
 
-@interface FileSystemDoc(Private)
-
-- (void) addItemToFileKindStatistic: (FSItem*) item includingChilds: (BOOL) includingChilds;
-- (void) removeItemFromFileKindStatistic: (FSItem*) item includingChilds: (BOOL) includingChilds;
-- (void) recalculateFileKindStatisticSizes;
-- (void) removePackagesFromFileKindStatistic: (FSItem*) item;
-- (void) addPackagesToFileKindStatistic: (FSItem*) item; 	
-- (void) removeEmptyKindStatistics;
-
-- (void)checkForProtectedFolders:(NSString * _Nonnull)folder;
-
+@interface FileSystemDoc (Private)
+- (NSMutableDictionary *) viewOptions;
+- (DIXViewOptions) dix_viewOptions;
+- (DIXNodeID) dix_zoomedNodeID;
+- (void) bumpGeneration;
+- (void) dix_cancelKindStatisticsToken;
+- (void) postViewOptionChangedNotificationForOption: (NSString *) optionName;
+- (void) postNotificationName: (NSString *) name oldItem: (DIXNodeSnapshot *) old newItem: (DIXNodeSnapshot *) new;
+- (void) dix_applySelectedItemSnapshot: (DIXNodeSnapshot *) item forceNotify: (BOOL) force;
 - (void) reserveColorsForLargestKinds;
-
-- (void) recalculateTotalSize;
-
-- (NSMutableDictionary*) viewOptions;
-
-- (void) postViewOptionChangedNotificationForOption: (NSString*) optionName;
-- (void) postNotificationName: (NSString*) name oldItem: (FSItem*) old newItem:  (FSItem*) new;
-
-
+- (void) checkForProtectedFolders: (NSString *) folder;
+- (DIXScanResult *) runSQLiteScanOfURL: (NSURL *) rootURL
+                           databaseURL: (NSURL *) databaseURL
+                        progressWindow: (NSWindow *) window
+                         operationMode: (LoadingPanelOperationMode) mode;
+- (NSWindow *) dix_progressWindow;
+- (void) dix_loadKindStatisticsWithToken: (DIXQueryToken *) token
+                              generation: (NSUInteger) generation
+                              completion: (void (^)(BOOL updated)) completion;
+- (void) dix_enqueueMutationBlock: (void (^)(void)) block;
+- (void) dix_finishMutation;
+- (BOOL) dix_isPath: (NSString *) path insideSubtreePath: (NSString *) root;
+- (NSString *) dix_remapPath: (NSString *) path
+              throughChanges: (NSArray *) changes
+                   removed: (BOOL *) outRemoved;
+- (void) dix_resolveZoomPaths: (NSArray *) paths
+                      options: (DIXViewOptions) options
+                 zoomedNodeID: (DIXNodeID) zoomedID
+                        token: (DIXQueryToken *) token
+                   generation: (NSUInteger) generation
+                        index: (NSUInteger) index
+                      results: (NSMutableArray *) results
+                   completion: (void (^)(NSArray *resolved)) completion;
+- (void) dix_startRefreshItem: (DIXNodeSnapshot *) item
+                   completion: (void (^)(BOOL changed)) completion;
+- (void) dix_completeRefreshWithOldTarget: (DIXNodeSnapshot *) oldTarget
+                             oldZoomPaths: (NSArray *) oldZoomPaths
+                          oldSelectedPath: (NSString *) oldSelectedPath
+                               oldZoomed: (DIXNodeSnapshot *) oldZoomed
+                                newTarget: (DIXNodeSnapshot *) newTarget
+                                newParent: (DIXNodeSnapshot *) newParent
+                                  newRoot: (DIXNodeSnapshot *) newRoot
+                               generation: (NSUInteger) generation
+                                    token: (DIXQueryToken *) token
+                          originalZoomedID: (DIXNodeID) originalZoomedID
+                               completion: (void (^)(BOOL ok)) completion;
+- (void) dix_startItemsMovedToTrash: (NSArray *) items
+                       resultingURLs: (NSArray *) newFileURLs
+                          completion: (void (^)(void)) completion;
+- (void) dix_showRefreshAlertWithMessage: (NSString *) message
+                              informative: (NSString *) informative;
 @end
 
 //=========== implementation FileSystemDoc ==========================================================
@@ -92,18 +119,19 @@ void DIXClearCancelledOpenFlag(void)
     self = [super init];
     if ( self != nil )
     {
-        // Add your subclass-specific initialization here.
-        // If an error occurs here, send a [self release] message and return nil.
-		
         _zoomStack = [[NSMutableArray alloc] init];
-		
-		_viewOptions = [[NSMutableDictionary alloc] initWithDefaults];
-		
-		NSUserDefaultsController *sharedDefsController = [NSUserDefaultsController sharedUserDefaultsController];
-		[sharedDefsController addObserver: self
-							   forKeyPath: [@"values." stringByAppendingString: ShareKindColors]
-								  options: 0
-								  context: ShareKindColors];
+        _viewOptions = [[NSMutableDictionary alloc] initWithDefaults];
+        _fileKindStatistics = [[NSMutableDictionary alloc] init];
+        _scanErrors = [[NSMutableArray alloc] init];
+        _scanSkippedPaths = [[NSMutableArray alloc] init];
+        _registeredTokens = [[NSHashTable weakObjectsHashTable] retain];
+        _pendingMutationBlocks = [[NSMutableArray alloc] init];
+
+        NSUserDefaultsController *sharedDefsController = [NSUserDefaultsController sharedUserDefaultsController];
+        [sharedDefsController addObserver: self
+                               forKeyPath: [@"values." stringByAppendingString: ShareKindColors]
+                                  options: 0
+                                  context: ShareKindColors];
         NSArray *optionKeys = @[ ShowPackageContents, ShowFreeSpace, ShowOtherSpace,
                                  ShowPhysicalFileSize, IgnoreCreatorCode ];
         for ( NSString *key in optionKeys )
@@ -117,89 +145,272 @@ void DIXClearCancelledOpenFlag(void)
 
 - (void) dealloc
 {
-    [[NSNotificationCenter defaultCenter] removeObserver: self];        
-	
-	NSUserDefaultsController *sharedDefsController = [NSUserDefaultsController sharedUserDefaultsController];
-	[sharedDefsController removeObserver: self forKeyPath: [@"values." stringByAppendingString: ShareKindColors]];
+    [[NSNotificationCenter defaultCenter] removeObserver: self];
+
+    NSUserDefaultsController *sharedDefsController = [NSUserDefaultsController sharedUserDefaultsController];
+    [sharedDefsController removeObserver: self forKeyPath: [@"values." stringByAppendingString: ShareKindColors]];
     for ( NSString *key in @[ ShowPackageContents, ShowFreeSpace, ShowOtherSpace, ShowPhysicalFileSize, IgnoreCreatorCode ] )
         [sharedDefsController removeObserver: self forKeyPath: [@"values." stringByAppendingString: key]];
-	
-	[_viewOptions release];
+
+    NSArray *tokens = [[_registeredTokens allObjects] retain];
+    for ( DIXQueryToken *token in tokens )
+        [token cancel];
+    [tokens release];
+    [_registeredTokens removeAllObjects];
+    [_registeredTokens release];
+    _registeredTokens = nil;
+    [self dix_cancelKindStatisticsToken];
+
+    [_viewOptions release];
     [_fileKindStatistics release];
     [_zoomStack release];
-	
     [_rootItem release];
-	
-	[_directoryStack release];
-
-	[_kindColors release];
+    [_selectedItem release];
+    [_kindColors release];
+    [_progressController release];
     [_activeScanner release];
     [_scanErrors release];
     [_scanSkippedPaths release];
-    [_lazyKindItems release];
-    [_lazyKindItemsByKind release];
-    [_lazyAllKindItems release];
-	
+    [_pendingMutationBlocks release];
+    _pendingMutationBlocks = nil;
+
+    if ( _scanStore != nil )
+    {
+        DIXScanStore *store = _scanStore;
+        _scanStore = nil;
+        [store closeAndDeleteDatabaseWithCompletion: nil];
+        [store release];
+    }
+
     [super dealloc];
 }
 
-- (NSArray *) scanErrors
+#pragma mark ----------------- state/options/notifications -------------------
+
+- (DIXScanStore *) scanStore
 {
-    return _scanErrors;
+    return _scanStore;
 }
 
-- (NSUInteger) scanErrorCount
+- (DIXQueryToken *) newQueryToken
 {
-    return [_scanErrors count];
+    DIXQueryToken *token = _scanStore != nil ? [_scanStore newQueryToken] : [[DIXQueryToken alloc] init];
+    token.generation = _generation;
+    if ( _registeredTokens != nil )
+        [_registeredTokens addObject: token];
+    return token;
 }
 
-- (NSUInteger) scanSkippedCount
+- (NSUInteger) generation
 {
-    return [_scanSkippedPaths count];
+    return _generation;
 }
 
-- (NSArray *) scanSkippedPaths
+- (void) bumpGeneration
 {
-    return _scanSkippedPaths;
+    _generation++;
+    if ( _registeredTokens != nil )
+    {
+        NSArray *tokens = [[_registeredTokens allObjects] retain];
+        for ( DIXQueryToken *token in tokens )
+            [token cancel];
+        [tokens release];
+        [_registeredTokens removeAllObjects];
+    }
+    [self dix_cancelKindStatisticsToken];
 }
 
-- (void) setScanSkippedPaths: (NSArray *) paths
+- (void) dix_cancelKindStatisticsToken
 {
-    [_scanSkippedPaths release];
-    _scanSkippedPaths = [paths copy];
-    [[NSNotificationCenter defaultCenter] postNotificationName: ScanErrorsChangedNotification object: self];
+    if ( _kindStatisticsToken != nil )
+    {
+        [_kindStatisticsToken cancel];
+        [_kindStatisticsToken release];
+        _kindStatisticsToken = nil;
+    }
 }
 
-- (void) setScanErrors: (NSArray *) errors
+- (NSMutableDictionary *) viewOptions
 {
-    if ( _scanErrors == errors )
-        return;
-    [_scanErrors release];
-    _scanErrors = [errors copy];
-    [[NSNotificationCenter defaultCenter] postNotificationName: ScanErrorsChangedNotification object: self];
+    return _viewOptions;
+}
+
+- (DIXViewOptions) dix_viewOptions
+{
+    return DIXViewOptionsMake([self showPhysicalFileSize], [self showPackageContents]);
+}
+
+- (DIXNodeID) dix_zoomedNodeID
+{
+    DIXNodeSnapshot *zoomed = [self zoomedItem];
+    return zoomed != nil ? zoomed.nodeID : DIXRootNodeID;
+}
+
+- (void) postViewOptionChangedNotificationForOption: (NSString *) optionName
+{
+    NSDictionary *userInfo = [NSDictionary dictionaryWithObject: optionName forKey: ChangedViewOption];
+    [[NSNotificationCenter defaultCenter] postNotificationName: ViewOptionChangedNotification
+                                                        object: self
+                                                      userInfo: userInfo];
+}
+
+- (void) postNotificationName: (NSString *) name oldItem: (DIXNodeSnapshot *) old newItem: (DIXNodeSnapshot *) new
+{
+    NSMutableDictionary *info = [NSMutableDictionary dictionary];
+    if ( old != nil )
+        [info setObject: old forKey: OldItem];
+    if ( new != nil )
+        [info setObject: new forKey: NewItem];
+    [[NSNotificationCenter defaultCenter] postNotificationName: name object: self userInfo: info];
+}
+
+- (void) dix_showRefreshAlertWithMessage: (NSString *) message
+                              informative: (NSString *) informative
+{
+    NSWindow *window = [self dix_progressWindow];
+    NSBeginInformationalAlertSheet( message,
+                                   NSLocalizedString(@"OK", @""),
+                                   nil, nil,
+                                   window,
+                                   nil, NULL, NULL, nil,
+                                   @"%@",
+                                   informative ?: @"" );
+}
+
+- (NSWindow *) dix_progressWindow
+{
+    if ( [[self windowControllers] count] > 0 )
+        return [[[self windowControllers] objectAtIndex: 0] window];
+    return nil;
 }
 
 - (void) makeWindowControllers
 {
-    // Override method to instantiate controllers for multiple document windows.
     MainWindowController *controller = [[MainWindowController alloc] initWithWindowNibName: [self windowNibName]];
     [self addWindowController:controller];
     [controller release];
 }
 
-
 - (NSString *)windowNibName
 {
-    // Override returning the nib file name of the document
-    // If you need to use a subclass of NSWindowController or if your document supports multiple NSWindowControllers, you should remove this method and override -makeWindowControllers instead.
     return @"TreeMap";
 }
 
 - (void)windowControllerDidLoadNib:(NSWindowController *) aController
 {
     [super windowControllerDidLoadNib:aController];
-    // Add any code here that needs to be executed once the windowController has loaded the document's window.
 }
+
+- (void) closeDocumentStoreWithCompletion: (void (^)(void)) completion
+{
+    [self bumpGeneration];
+    _closed = YES;
+    DIXScanStore *store = _scanStore;
+    _scanStore = nil;
+    if ( store != nil )
+    {
+        [store closeAndDeleteDatabaseWithCompletion: completion];
+        [store release];
+    }
+    else if ( completion != nil )
+    {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(); });
+    }
+}
+
+- (void) close
+{
+    [self closeDocumentStoreWithCompletion: nil];
+    [super close];
+}
+
+#pragma mark ----------------- view options -------------------
+
+- (BOOL) showPhysicalFileSize
+{
+    return [[self viewOptions] showPhysicalFileSize];
+}
+
+- (void) setShowPhysicalFileSize: (BOOL) show
+{
+    [[self viewOptions] setShowPhysicalFileSize: show];
+    [self bumpGeneration];
+    [self postViewOptionChangedNotificationForOption: ShowPhysicalFileSize];
+    [self fetchKindStatisticsWithCompletion: nil];
+}
+
+- (BOOL) showPackageContents
+{
+    return [[self viewOptions] showPackageContents];
+}
+
+- (void) setShowPackageContents: (BOOL) show
+{
+    show = (show == 0) ? NO : YES;
+    if ( show == [[self viewOptions] showPackageContents] )
+        return;
+
+    [[self viewOptions] setShowPackageContents: show];
+    [self bumpGeneration];
+
+    DIXNodeSnapshot *selected = [self selectedItem];
+    if ( !show && selected != nil && selected.insidePackage )
+        [self setSelectedItem: nil];
+
+    [self postViewOptionChangedNotificationForOption: ShowPackageContents];
+    [self fetchKindStatisticsWithCompletion: nil];
+}
+
+- (BOOL) showFreeSpace
+{
+    return [[self viewOptions] showFreeSpace];
+}
+
+- (void) setShowFreeSpace: (BOOL) show
+{
+    [[self viewOptions] setShowFreeSpace: show];
+    [self bumpGeneration];
+    [self postViewOptionChangedNotificationForOption: ShowFreeSpace];
+}
+
+- (BOOL) showOtherSpace
+{
+    return [[self viewOptions] showOtherSpace];
+}
+
+- (void) setShowOtherSpace: (BOOL) show
+{
+    [[self viewOptions] setShowOtherSpace: show];
+    [self bumpGeneration];
+    [self postViewOptionChangedNotificationForOption: ShowOtherSpace];
+}
+
+- (BOOL) ignoreCreatorCode
+{
+    return [[self viewOptions] ignoreCreatorCode];
+}
+
+- (void) setIgnoreCreatorCode: (BOOL) ignoreIt
+{
+    if ( [[self viewOptions] ignoreCreatorCode] == ignoreIt )
+        return;
+    [[self viewOptions] setIgnoreCreatorCode: ignoreIt];
+    [self bumpGeneration];
+    [self postViewOptionChangedNotificationForOption: IgnoreCreatorCode];
+}
+
+- (BOOL) itemIsNode: (DIXNodeSnapshot *) item
+{
+    if ( item == nil || item.type != DIXNodeTypeFile )
+        return NO;
+    if ( [[self zoomedItem] isEqual: item] )
+        return YES;
+    if ( [self showPackageContents] )
+        return [item isFolder];
+    return [item isFolder] && ![item isPackage];
+}
+
+#pragma mark ----------------- scan / load -------------------
 
 static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 {
@@ -216,35 +427,39 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
     return [NSString stringWithFormat: NSLocalizedString(@"%@...%@", @""), head, tail];
 }
 
-- (ScanResult *) runScanOfURL: (NSURL *) rootURL progressWindow: (NSWindow *) window
+- (DIXScanResult *) runSQLiteScanOfURL: (NSURL *) rootURL
+                           databaseURL: (NSURL *) databaseURL
+                        progressWindow: (NSWindow *) window
+                         operationMode: (LoadingPanelOperationMode) mode
 {
     NSAssert( _progressController == nil, @"progress panel wasn't destroyed after last use" );
     if ( window != nil )
     {
         _progressController = [[LoadingPanelController alloc] initAsSheetForWindow: window];
-        [_progressController setOperationMode: LoadingPanelOperationModeRefresh];
+        [_progressController setOperationMode: mode];
     }
     else
         _progressController = [[LoadingPanelController alloc] init];
     [_progressController setMessageTextImmediately: NSLocalizedString(@"Preparing scan...", @"")];
-    
-    DirectoryScanner *scanner = [[DirectoryScanner alloc] initWithRootURL: rootURL
+
+    DIXSQLiteScanner *scanner = [[DIXSQLiteScanner alloc] initWithRootURL: rootURL
                                                           usePhysicalSize: [self showPhysicalFileSize]
-                                                       showPackageContents: [self showPackageContents]];
+                                                       showPackageContents: [self showPackageContents]
+                                                             databaseURL: databaseURL];
     scanner.excludedPatterns = [ScanSettings excludedPatterns];
     [_activeScanner release];
     _activeScanner = [scanner retain];
     if ( [_progressController cancelPressed] )
         [scanner requestCancel];
-    
+
     NSCondition *condition = [[NSCondition alloc] init];
-    __block ScanResult *scanResult = nil;
+    __block DIXScanResult *scanResult = nil;
     __block BOOL finished = NO;
-    
+
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         @autoreleasepool
         {
-            ScanResult *result = [[scanner scanWithProgressHandler: nil] retain];
+            DIXScanResult *result = [[scanner scanWithProgressHandler: nil] retain];
             [condition lock];
             scanResult = result;
             finished = YES;
@@ -252,10 +467,10 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
             [condition unlock];
         }
     });
-    
+
     FileSizeFormatter *sizeFormatter = [[FileSizeFormatter alloc] init];
     NSString *rootPath = [rootURL path];
-    
+
     for ( ;; )
     {
         NSAutoreleasePool *iterationPool = [[NSAutoreleasePool alloc] init];
@@ -267,21 +482,21 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
             [iterationPool drain];
             break;
         }
-        
+
         if ( [_progressController cancelPressed] )
             [scanner requestCancel];
-        
-        ScanProgress *progress = [scanner latestProgress];
+
+        DIXScanProgress *progress = [scanner latestProgress];
         if ( progress != nil )
         {
             NSString *phase = nil;
             switch ( progress.phase )
             {
-                case ScanPhasePreparing: phase = NSLocalizedString(@"Preparing", @""); break;
-                case ScanPhaseEnumerating: phase = NSLocalizedString(@"Scanning", @""); break;
-                case ScanPhaseClassifying: phase = NSLocalizedString(@"Classifying files", @""); break;
-                case ScanPhaseFinished: phase = NSLocalizedString(@"Finishing", @""); break;
-                case ScanPhaseCancelled: phase = NSLocalizedString(@"Cancelling", @""); break;
+                case DIXScanPhasePreparing: phase = NSLocalizedString(@"Preparing", @""); break;
+                case DIXScanPhaseEnumerating: phase = NSLocalizedString(@"Scanning", @""); break;
+                case DIXScanPhaseClassifying: phase = NSLocalizedString(@"Classifying files", @""); break;
+                case DIXScanPhaseFinished: phase = NSLocalizedString(@"Finishing", @""); break;
+                case DIXScanPhaseCancelled: phase = NSLocalizedString(@"Cancelling", @""); break;
             }
             unsigned long long totalSeconds = (unsigned long long)MAX(0, progress.elapsed);
             NSString *sizeText = [sizeFormatter stringForObjectValue: [NSNumber numberWithUnsignedLongLong: progress.bytes]];
@@ -298,617 +513,233 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
                                  progress.errorCount];
             [_progressController setMessageTextImmediately: message];
         }
-        
+
         [_progressController processEvents];
         [iterationPool drain];
         usleep(50000);
     }
     [sizeFormatter release];
-    
+
     [_progressController close];
     [_progressController release];
     _progressController = nil;
-    
+
     [condition lock];
-    ScanResult *finalResult = scanResult;
+    DIXScanResult *finalResult = scanResult;
     scanResult = nil;
     [condition unlock];
     [condition release];
-    
+
     [_activeScanner release];
     _activeScanner = nil;
     [scanner release];
-    
+
     return [finalResult autorelease];
 }
 
 - (BOOL) readFromFile: (NSString *) folder ofType: (NSString *) docType
 {
-    [self checkForProtectedFolders:folder];
-    
+    [self checkForProtectedFolders: folder];
+
     NSURL *rootURL = [NSURL fileURLWithPath: folder];
     if ( ![rootURL stillExists] )
     {
         LOG( @"readFromFile: path '%@' doesn't exits", folder );
         return NO;
     }
-    
+
+    NSError *tempError = nil;
+    NSURL *tempDirectoryURL = DIXCreateTemporaryScanDirectoryURL(&tempError);
+    if ( tempDirectoryURL == nil )
+    {
+        LOG( @"readFromFile: unable to create temporary scan directory: %@", tempError );
+        return NO;
+    }
+    NSURL *databaseURL = [tempDirectoryURL URLByAppendingPathComponent: @"scan.sqlite"];
+
     uint64_t startTime = getTime();
-    ScanResult *result = [self runScanOfURL: rootURL progressWindow: nil];
-    LOG (@"loading time:  %.2f seconds", subtractTime(getTime(), startTime));
-    
+    DIXScanResult *result = [self runSQLiteScanOfURL: rootURL
+                                         databaseURL: databaseURL
+                                      progressWindow: nil
+                                       operationMode: LoadingPanelOperationModeScan];
+    LOG (@"loading time: %.2f seconds", subtractTime(getTime(), startTime));
+
     if ( result == nil || result.cancelled )
     {
+        DIXRemoveTempScanDirectory(tempDirectoryURL);
         LOG( @"scan cancelled" );
         g_cancelledOpenFlag = YES;
         return NO;
     }
-    
-    if ( result.failed && result.rootItem == nil )
+
+    if ( result.failed || result.rootSnapshot == nil || result.databaseURL == nil )
     {
+        DIXRemoveTempScanDirectory(tempDirectoryURL);
         NSRunInformationalAlertPanel( NSLocalizedString( @"The folder's content could not be loaded.", @""),
                                       @"%@", nil, nil, nil,
                                       result.failureReason ?: @"");
         return NO;
     }
-    
+
+    [self bumpGeneration];
+    _closed = NO;
+
+    DIXScanStore *oldStore = _scanStore;
+    DIXScanStore *newStore = [[DIXScanStore alloc] initWithDatabaseURL: result.databaseURL];
+    _scanStore = newStore;
+
     [_rootItem release];
-    _rootItem = [result.rootItem retain];
-    [_rootItem setDelegate: self];
-    
-    [self setScanErrors: result.errors];
-    [self setScanSkippedPaths: result.skippedPaths];
-    
+    _rootItem = [result.rootSnapshot retain];
+    [_zoomStack removeAllObjects];
+    [_selectedItem release];
+    _selectedItem = nil;
+
     [self willChangeValueForKey: @"kindStatistics"];
     [_fileKindStatistics release];
-    _fileKindStatistics = [result.kindStatistics retain];
+    _fileKindStatistics = [[NSMutableDictionary alloc] init];
     [self didChangeValueForKey: @"kindStatistics"];
-    [self invalidateLazyKindItems];
-    [self reserveColorsForLargestKinds];
-    
-    g_fileCount = (unsigned)result.files;
-    g_folderCount = (unsigned)result.folders;
-    
+
+    _scanErrorCount = (NSUInteger)result.errorCount;
+    _scanSkippedCount = (NSUInteger)result.skippedCount;
+    [_scanErrors removeAllObjects];
+    [_scanSkippedPaths removeAllObjects];
+
+    // Populate the small scan-issue summary arrays before returning so the
+    // summary accessors behave like the legacy synchronous scan result.
+    __block BOOL errorsLoaded = NO;
+    __block BOOL skippedLoaded = NO;
+    [newStore fetchScanErrorsWithCompletion: ^(NSArray<DIXScanErrorEntry *> *errors, NSError *error) {
+        if ( errors != nil )
+        {
+            [_scanErrors setArray: errors];
+            _scanErrorCount = [_scanErrors count];
+        }
+        errorsLoaded = YES;
+    }];
+    [newStore fetchSkippedPathsWithCompletion: ^(NSArray<NSString *> *paths, NSError *error) {
+        if ( paths != nil )
+        {
+            [_scanSkippedPaths setArray: paths];
+            _scanSkippedCount = [_scanSkippedPaths count];
+        }
+        skippedLoaded = YES;
+    }];
+    NSDate *issueDeadline = [NSDate dateWithTimeIntervalSinceNow: 5.0];
+    while ( (!errorsLoaded || !skippedLoaded) && [issueDeadline timeIntervalSinceNow] > 0 )
+        [[NSRunLoop currentRunLoop] runMode: NSDefaultRunLoopMode
+                                 beforeDate: [NSDate dateWithTimeIntervalSinceNow: 0.01]];
+    [[NSNotificationCenter defaultCenter] postNotificationName: ScanErrorsChangedNotification object: self];
+
+    [self fetchKindStatisticsWithCompletion: nil];
     [RecentLocations addLocation: folder];
-    
+
+    if ( oldStore != nil && oldStore != newStore )
+        [oldStore closeAndDeleteDatabaseWithCompletion: nil];
+    [oldStore release];
+
     LOG(@"************** Loading complete *******************" );
-    LOG(@"%u items created", g_fileCount + g_folderCount );
-    LOG(@"%u files", g_fileCount );
-    LOG(@"%u folders", g_folderCount );
-    
     return YES;
 }
 
-- (IBAction) cancelScanningFolder:(id)sender
+- (IBAction) cancelScanningFolder: (id) sender
 {
-	[[NSApplication sharedApplication] stopModal];
+    [[NSApplication sharedApplication] stopModal];
 }
 
-- (BOOL) showPhysicalFileSize;
-{
-    return [[self viewOptions] showPhysicalFileSize];
-}
+#pragma mark ----------------- snapshots / selection / zoom -------------------
 
-- (void) setShowPhysicalFileSize: (BOOL) show
-{
-	[[self viewOptions] setShowPhysicalFileSize: show];
-	
-	[self recalculateTotalSize];
-	[self recalculateFileKindStatisticSizes];
-	
-	[self postViewOptionChangedNotificationForOption: ShowPhysicalFileSize];
-}
-
-- (BOOL) showPackageContents
-{
-    return [[self viewOptions] showPackageContents];
-}
-
-- (void) setShowPackageContents: (BOOL) show
-{
-    show = (show == 0) ? NO : YES;
-    if ( show == [[self viewOptions] showPackageContents] )
-		return;
-    
-	// update kind statistics to reflect the chnage in view
-    {
-        //remove all packages from kind statistic as they are now regarded differently (file<->folder)
-        //[self removePackagesFromFileKindStatistic: nil];
-        
-        [[self viewOptions] setShowPackageContents: show];
-
-        // the methods "removePackagesFromFileKindStatistic" (was called above) and "addPackagesToFileKindStatistic" (was called below)
-        // do not work correctly in all cases
-        // so for now, we just rebuild the whole statictics which takes more time, but works
-        [self refreshFileKindStatistics];
-
-        //re-add packages to statistic
-        //[self addPackagesToFileKindStatistic: nil];
-    }
-    
-    FSItem* selectedItem = [self selectedItem];
-	
-	//invalidate current selection, as the selection might be an item in a package
-	//(if "show package content" is turned off, files in packages aren't visible any more)
-	if ( ![self showPackageContents] && selectedItem != nil )
-		[self setSelectedItem: nil];
-	
-	[self postViewOptionChangedNotificationForOption: ShowPackageContents];
-	
-	//if "show package contents" is turned off, check if selection is within a package
-	//(as the selection got invalid)
-	if ( ![self showPackageContents] && selectedItem != nil)
-	{
-		//select it's farest parent which is a package
-		FSItem *packageItem = nil;
-		FSItem *parentItem = [selectedItem parent];
-		while ( parentItem != nil && parentItem != [self zoomedItem] )
-		{
-			if ( [parentItem isPackage] )
-				packageItem = parentItem;
-			parentItem = [parentItem parent];
-		}
-		
-		selectedItem = packageItem;
-	}
-	
-	//restore selection
-	if ( ![self showPackageContents] && selectedItem != nil )
-		[self setSelectedItem: selectedItem];
-}
-
-- (BOOL) showFreeSpace
-{
-    return [[self viewOptions] showFreeSpace];
-}
-
-- (void) setShowFreeSpace: (BOOL) show
-{
-	[[self viewOptions] setShowFreeSpace: show];
-	
-	[self postViewOptionChangedNotificationForOption: ShowFreeSpace];
-}
-
-- (BOOL) showOtherSpace
-{
-    return [[self viewOptions] showOtherSpace];
-}
-
-- (void) setShowOtherSpace: (BOOL) show
-{
-	[[self viewOptions] setShowOtherSpace: show];
-	
-	[self postViewOptionChangedNotificationForOption: ShowOtherSpace];
-}
-
-- (BOOL) ignoreCreatorCode
-{
-	return [[self viewOptions] ignoreCreatorCode];
-}
-
-- (void) setIgnoreCreatorCode: (BOOL) ignoreIt
-{
-    if ( [[self viewOptions] ignoreCreatorCode] == ignoreIt )
-        return;
-    [[self viewOptions] setIgnoreCreatorCode: ignoreIt];
-    [self postViewOptionChangedNotificationForOption: IgnoreCreatorCode];
-}
-
-//helper method; returns YES/NO for packages in dependency of the showPackageContents-Flag
-- (BOOL) itemIsNode: (FSItem*) item
-{
-    //the zoomed item is always a node, even if it is a package and "show package contents" is turned off
-    //(you can always zoom into packages)
-    if ( item == [self zoomedItem] )
-        return YES;
-    
-    if ( [self showPackageContents] )
-        return [item isFolder];
-    else
-        return [item isFolder] && ![item isPackage];
-}
-
-- (FSItem*) rootItem;
+- (DIXNodeSnapshot *) rootItem
 {
     return _rootItem;
 }
 
-+ (BOOL) moveItemAtURLToTrash: (NSURL*) itemURL
-                 resultingURL: (NSURL**) newFileInTrash
-                       error: (NSError**) error
-{
-    if ( newFileInTrash != NULL )
-        *newFileInTrash = nil;
-    
-	//As the trash visible to the user only shows trashed files/folders on local volumes,
-	//we delete files/folders on network volumes (like the Finder does).
-	//If we would perform a NSWorkspaceRecycleOperation on a file/folder residing on a network volume,
-	//it would be moved to .Trashes/.<user-id> on that volume.
-	
-	if ( [itemURL isLocalVolume] )
-	{
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSURL *resultingURL = nil;
-        
-        // move file/folder to trash
-        if ( ![fm trashItemAtURL:itemURL resultingItemURL:&resultingURL error:error] )
-            return NO;
-        
-        if ( newFileInTrash != NULL )
-            *newFileInTrash = [resultingURL retain];
-        return YES;
-	}
-	else
-    {
-        // delete file
-        return [[NSFileManager defaultManager] removeItemAtURL:itemURL error: error];
-    }
-}
-
-- (void) itemMovedToTrash: (FSItem*) item
-              originalURL: (NSURL*) originalURL
-           resultingURL: (NSURL*) newFileInTrash
-{
-	NSParameterAssert( item != nil && item != [self zoomedItem] && ![item isSpecialItem] );
-	
-	//if the selected item should be removed, invalidate our selection
-	if ( [self selectedItem] == item )
-		[self setSelectedItem: nil];
-	
-	// remove the item from the parent's list
-	FSItem *parent = [item parent];
-	NSAssert( parent != nil, @"root item shouldn't be deletable" );
-	
-	//retain and autorelease "item", so it will be accessible till all is done
-	[[item retain] autorelease];
-	
-    NSUInteger oldIndex = [parent indexOfChild: item];
-	[parent removeChild: item updateParent: YES];
-	
-	// FSItem representing the trash folder
-	FSItem *trashItem = nil;
-	
-	//the users's trash may have been created with the trash operation (if item is not on the same volume as the user's home)
-	//in this case, we won't see the trashed item, as we are not showing the trash folder currently 
-	if ( newFileInTrash != nil )
-	{
-        NSURL *trashURL = [newFileInTrash URLByDeletingLastPathComponent];
-        if ( trashURL != nil )
-            trashItem = [[self rootItem] findItemByAbsolutePath: [trashURL path] allowAncestors: NO];
-	}
-	
-    FSItemChange *change = nil;
-	if ( trashItem != nil && newFileInTrash != nil && trashItem != item && ![trashItem isDescendantOf: item] )
-    {
-        // item stays inside the scanned tree (only its parent changes to the trash folder),
-        // so the file kind statistic is unaffected
-        [item setFileURL: newFileInTrash];
-        [trashItem insertChild: item updateParent: YES];
-        NSUInteger newIndex = [trashItem indexOfChild: item];
-        change = [FSItemChange moveChangeForItem: item
-                                     fromParent: parent
-                                          index: oldIndex
-                                       toParent: trashItem
-                                       newIndex: newIndex];
-    }
-	else
-	{
-        // item left the scanned tree; remove it (and all its descendants) from the kind statistics
-        [self willChangeValueForKey: @"kindStatistics"];
-        [self removeItemFromFileKindStatistic: item includingChilds: YES];
-        [self didChangeValueForKey: @"kindStatistics"];
-        change = [FSItemChange removeChangeForItem: item parent: parent index: oldIndex];
-	}
-	
-	//notify observers of the change
-	[[NSNotificationCenter defaultCenter] postNotificationName: FSItemsChangedNotification
-                                                        object: self
-                                                      userInfo: [NSDictionary dictionaryWithObject: change forKey: FSItemChangeKey]];
-	
-	//try to set "parent" as new selection
-	if ( parent != [self zoomedItem] )
-		[self setSelectedItem: parent];
-}
-
-- (void) itemsMovedToTrash: (NSArray *) items resultingURLs: (NSArray *) newFileURLs
-{
-    if ( [items count] == 0 )
-        return;
-    FSItem *selected = [self selectedItem];
-    BOOL selectedRemoved = (selected != nil && [items indexOfObjectIdenticalTo: selected] != NSNotFound);
-    if ( selectedRemoved )
-        [self setSelectedItem: nil];
-    
-    [self willChangeValueForKey: @"kindStatistics"];
-    [self invalidateLazyKindItems];
-    NSMutableArray *changes = [NSMutableArray array];
-    FSItem *newSelection = nil;
-    for ( NSUInteger i = 0; i < [items count]; i++ )
-    {
-        FSItem *item = [items objectAtIndex: i];
-        if ( item == nil || item == [self zoomedItem] || [item isSpecialItem] )
-            continue;
-        NSURL *newFileInTrash = nil;
-        if ( i < [newFileURLs count] )
-        {
-            id value = [newFileURLs objectAtIndex: i];
-            if ( value != [NSNull null] )
-                newFileInTrash = value;
-        }
-        FSItem *parent = [item parent];
-        if ( parent == nil )
-            continue;
-        [[item retain] autorelease];
-        NSUInteger oldIndex = [parent indexOfChild: item];
-        [parent removeChild: item updateParent: YES];
-        
-        FSItem *trashItem = nil;
-        if ( newFileInTrash != nil )
-        {
-            NSURL *trashURL = [newFileInTrash URLByDeletingLastPathComponent];
-            if ( trashURL != nil )
-                trashItem = [[self rootItem] findItemByAbsolutePath: [trashURL path] allowAncestors: NO];
-        }
-        
-        if ( trashItem != nil && newFileInTrash != nil && trashItem != item && ![trashItem isDescendantOf: item] )
-        {
-            [item setFileURL: newFileInTrash];
-            [trashItem insertChild: item updateParent: YES];
-            NSUInteger newIndex = [trashItem indexOfChild: item];
-            [changes addObject: [FSItemChange moveChangeForItem: item
-                                                    fromParent: parent
-                                                         index: oldIndex
-                                                      toParent: trashItem
-                                                      newIndex: newIndex]];
-        }
-        else
-        {
-            [self removeItemFromFileKindStatistic: item includingChilds: YES];
-            [changes addObject: [FSItemChange removeChangeForItem: item parent: parent index: oldIndex]];
-        }
-        if ( newSelection == nil && parent != [self zoomedItem] )
-            newSelection = parent;
-    }
-    [self didChangeValueForKey: @"kindStatistics"];
-    
-    FSItemChange *batch = [FSItemChange batchChangeWithChanges: changes];
-    [[NSNotificationCenter defaultCenter] postNotificationName: FSItemsChangedNotification
-                                                        object: self
-                                                      userInfo: [NSDictionary dictionaryWithObject: batch forKey: FSItemChangeKey]];
-    
-    if ( selectedRemoved && newSelection != nil )
-        [self setSelectedItem: newSelection];
-}
-
-- (BOOL) moveItemToTrash: (FSItem*) item error:(NSError **)error
-{
-	NSParameterAssert( item != nil && item != [self zoomedItem] && ![item isSpecialItem] );
-	
-	NSURL *originalURL = [item fileURL];
-	NSURL *newFileInTrash = nil;
-	
-	if ( ![[self class] moveItemAtURLToTrash: originalURL resultingURL: &newFileInTrash error: error] )
-		return NO;
-	
-	[self itemMovedToTrash: item originalURL: originalURL resultingURL: newFileInTrash];
-	
-	[newFileInTrash release];
-	
-	return YES;
-}
-
-- (void) refreshItem: (FSItem*) item
-{
-	//refresh zoomed item?
-	if ( item == nil )
-		item = [self zoomedItem];
-	
-	//remember selection path without clearing the current selection until refresh succeeds
-	NSString *selectedItemPath = nil;
-	if ( [self selectedItem] != nil )
-		selectedItemPath = [[[self selectedItem] path] copy];
-	
-	//refresh item or one of it's ancestors (whichever is still valid)
-	BOOL zoomedItemIsInvalid = NO;
-	while ( item != nil && ![item exists] )
-	{
-		if ( item == [self zoomedItem] )
-			zoomedItemIsInvalid = YES;
-		
-		item = [item parent];
-	}
-	
-	NSWindow *window = nil;
-	if ( [[self windowControllers] count] > 0 )
-		window = [[[self windowControllers] objectAtIndex: 0] window];
-	
-	if ( item == nil )
-	{
-		//the folder/volume which we are showing doesn't exist anymore!
-		[self setSelectedItem: nil];
-        NSString *msg = [NSString stringWithFormat: NSLocalizedString(@"\"%@\" does not exist any more.", @""), [[self rootItem] displayPath]];
-        NSString *subMsg = NSLocalizedString( @"The folder will remain visible in Disk Inventory X, but the files cannot be accessed (e.g. shown in the Finder).",@"");
-        
-        NSBeginInformationalAlertSheet( msg,
-                                       NSLocalizedString(@"OK",@""),
-                                       nil, nil,
-                                       window,
-                                       nil, NULL, NULL, nil,
-                                       @"%@",
-                                       subMsg );
-		[selectedItemPath release];
-		return;
-	}
-	
-	//keep item valid till we are done
-	[[item retain] autorelease];
-	
-	uint64_t startTime = getTime();
-	ScanResult *result = [self runScanOfURL: [NSURL fileURLWithPath: [item path]] progressWindow: window];
-	LOG (@"refresh time:  %.2f seconds", subtractTime(getTime(), startTime));
-	
-	if ( result == nil || result.cancelled )
-	{
-		[selectedItemPath release];
-		return;
-	}
-	
-	if ( result.failed && result.rootItem == nil )
-	{
-		[selectedItemPath release];
-		NSBeginInformationalAlertSheet( NSLocalizedString( @"The folder's content could not be loaded.", @""),
-                                       NSLocalizedString(@"OK",@""),
-                                       nil, nil,
-                                       window,
-                                       nil, NULL, NULL, nil,
-                                       @"%@",
-                                       result.failureReason ?: @"" );
-		return;
-	}
-	
-	FSItem *refreshedItem = [result.rootItem retain];
-	[refreshedItem setDelegate: self];
-
-    FSItem *oldZoomedItem = [[[self zoomedItem] retain] autorelease];
-    NSMutableArray *oldZoomPaths = [NSMutableArray array];
-    for ( FSItem *stackItem in _zoomStack )
-    {
-        NSString *stackPath = [stackItem path];
-        if ( stackPath != nil )
-            [oldZoomPaths addObject: stackPath];
-    }
-	
-	//invalidate selection before replacing the item tree
-	if ( [self selectedItem] != nil )
-		[self setSelectedItem: nil];
-	
-    FSItemChange *change = nil;
-	if ( _rootItem == item )
-	{
-        FSItem *oldRoot = [[_rootItem retain] autorelease];
-        [_rootItem release];
-		_rootItem = [refreshedItem retain];
-        change = [FSItemChange replaceChangeForOldItem: oldRoot newItem: refreshedItem parent: nil index: 0];
-		
-		[self setScanErrors: result.errors];
-		[self setScanSkippedPaths: result.skippedPaths];
-		
-		[self willChangeValueForKey: @"kindStatistics"];
-		[_fileKindStatistics release];
-		_fileKindStatistics = [result.kindStatistics retain];
-		[self didChangeValueForKey: @"kindStatistics"];
-        [self invalidateLazyKindItems];
-		[self reserveColorsForLargestKinds];
-	}
-	else
-	{
-		//update file kind statistics
-		[self willChangeValueForKey: @"kindStatistics"];
-		
-		[self removeItemFromFileKindStatistic: item includingChilds: YES];
-		
-		FSItem *parent = [item parent];
-		[parent replaceChild: item withItem: refreshedItem updateParent: YES];
-        [self invalidateLazyKindItems];
-        NSUInteger newIndex = [parent indexOfChild: refreshedItem];
-        change = [FSItemChange replaceChangeForOldItem: item newItem: refreshedItem parent: parent index: newIndex];
-		
-		[self addItemToFileKindStatistic: refreshedItem includingChilds: YES];
-		
-		[self didChangeValueForKey: @"kindStatistics"];
-		
-		// replace error entries under the refreshed subtree
-		NSString *itemPath = [item path];
-		NSMutableArray *remainingErrors = [NSMutableArray array];
-		for ( ScanErrorEntry *entry in _scanErrors )
-		{
-			NSString *errorPath = [entry path];
-			if ( ![errorPath isEqualToString: itemPath] && ![errorPath hasPrefix: [itemPath stringByAppendingString: @"/"]] )
-				[remainingErrors addObject: entry];
-		}
-		[remainingErrors addObjectsFromArray: result.errors];
-		[self setScanErrors: remainingErrors];
-		
-		NSMutableArray *remainingSkipped = [NSMutableArray array];
-		for ( NSString *skippedPath in _scanSkippedPaths )
-		{
-			if ( ![skippedPath isEqualToString: itemPath] && ![skippedPath hasPrefix: [itemPath stringByAppendingString: @"/"]] )
-				[remainingSkipped addObject: skippedPath];
-		}
-		[remainingSkipped addObjectsFromArray: result.skippedPaths];
-		[self setScanSkippedPaths: remainingSkipped];
-	}
-	
-	// Remap the zoom stack into the refreshed tree. Paths that disappeared are dropped;
-	// the deepest surviving ancestor becomes the zoomed item.
-    NSMutableArray *mappedZoomStack = [NSMutableArray array];
-    FSItem *newRootItem = [self rootItem];
-    for ( NSString *zoomPath in oldZoomPaths )
-    {
-        FSItem *mappedItem = [newRootItem findItemByAbsolutePath: zoomPath allowAncestors: NO];
-        if ( mappedItem == nil || mappedItem == newRootItem )
-            break;
-        [mappedZoomStack addObject: mappedItem];
-    }
-    [_zoomStack removeAllObjects];
-    [_zoomStack addObjectsFromArray: mappedZoomStack];
-    FSItem *newZoomedItem = [self zoomedItem];
-    BOOL zoomChanged = (newZoomedItem != oldZoomedItem);
-
-    if ( zoomChanged )
-    {
-        // The zoomed subtree may have changed even when the old zoomed item was removed.
-        // A plain model-change notification makes TreeMapView reload instead of animating
-        // from a detached renderer path.
-        change = [FSItemChange replaceChangeForOldItem: oldZoomedItem
-                                              newItem: newZoomedItem
-                                               parent: nil
-                                                index: 0];
-    }
-
-	//notify observers of the change
-	[[NSNotificationCenter defaultCenter] postNotificationName: FSItemsChangedNotification
-                                                        object: self
-                                                      userInfo: [NSDictionary dictionaryWithObject: change forKey: FSItemChangeKey]];
-
-    (void)zoomedItemIsInvalid;
-	
-	//set selection
-	if ( selectedItemPath != nil )
-	{
-		//find previously select item or one of it's ancestors (whichever still exists)
-		FSItem *zoomedItem = [self zoomedItem];
-		
-		FSItem *newSelection = [zoomedItem findItemByAbsolutePath: selectedItemPath allowAncestors: YES];
-				
-		if ( newSelection != nil && newSelection != zoomedItem )
-			[self setSelectedItem: newSelection];
-	}
-	[selectedItemPath release];
-	[refreshedItem release];
-}
-
-- (FSItem*) zoomedItem
+- (DIXNodeSnapshot *) zoomedItem
 {
     return [_zoomStack count] == 0 ? [self rootItem] : [_zoomStack lastObject];
 }
 
-- (void) zoomIntoItem: (FSItem*) item
+- (NSArray *) zoomStack
 {
-    if ( [_zoomStack count] > 0 && item == [_zoomStack lastObject] )
+    return [NSArray arrayWithArray: _zoomStack];
+}
+
+- (DIXNodeSnapshot *) selectedItem
+{
+    return _selectedItem;
+}
+
+- (void) dix_applySelectedItemSnapshot: (DIXNodeSnapshot *) item forceNotify: (BOOL) force
+{
+    if ( _selectedItem == nil && item == nil )
         return;
-	
-	FSItem *oldZoomedItem = [self zoomedItem];
-    
-    //reset selection as the currently selected item might not be a child of the item to zoom in
-    [self setSelectedItem: nil];
+    if ( _selectedItem == item )
+        return;
 
+    BOOL sameIdentity = _selectedItem != nil && item != nil && [_selectedItem isEqual: item];
+    BOOL metadataSame = sameIdentity &&
+                        _selectedItem.childCount == item.childCount &&
+                        _selectedItem.sizeValue == item.sizeValue &&
+                        [[_selectedItem path] isEqualToString: [item path]];
+    if ( metadataSame )
+    {
+        DIXNodeSnapshot *old = _selectedItem;
+        _selectedItem = [item retain];
+        [old release];
+        if ( [[InfoPanelController sharedController] panelIsVisible] )
+            [[InfoPanelController sharedController] showPanelWithNode: _selectedItem];
+        return;
+    }
+
+    DIXNodeSnapshot *old = _selectedItem;
+    [self willChangeValueForKey: DocKeySelectedItem];
+    _selectedItem = [item retain];
+    [self didChangeValueForKey: DocKeySelectedItem];
+    [self postNotificationName: GlobalSelectionChangedNotification oldItem: old newItem: _selectedItem];
+    if ( [[InfoPanelController sharedController] panelIsVisible] )
+        [[InfoPanelController sharedController] showPanelWithNode: _selectedItem];
+    [old release];
+    (void)force;
+}
+
+- (void) setSelectedItem: (DIXNodeSnapshot *) item
+{
+    if ( _selectedItem == item )
+        return;
+    if ( _selectedItem == nil && item == nil )
+        return;
+
+    if ( _selectedItem != nil && item != nil && [_selectedItem isEqual: item] )
+    {
+        DIXNodeSnapshot *old = _selectedItem;
+        _selectedItem = [item retain];
+        [old release];
+        if ( [[InfoPanelController sharedController] panelIsVisible] )
+            [[InfoPanelController sharedController] showPanelWithNode: _selectedItem];
+        return;
+    }
+
+    DIXNodeSnapshot *old = _selectedItem;
+    [self willChangeValueForKey: DocKeySelectedItem];
+    _selectedItem = [item retain];
+    [self didChangeValueForKey: DocKeySelectedItem];
+    [self postNotificationName: GlobalSelectionChangedNotification oldItem: old newItem: _selectedItem];
+    if ( [[InfoPanelController sharedController] panelIsVisible] )
+        [[InfoPanelController sharedController] showPanelWithNode: _selectedItem];
+    [old release];
+}
+
+- (void) zoomIntoItem: (DIXNodeSnapshot *) item
+{
+    if ( item == nil )
+        return;
+    if ( [_zoomStack count] > 0 && [item isEqual: [_zoomStack lastObject]] )
+        return;
+
+    DIXNodeSnapshot *oldZoomedItem = [[[self zoomedItem] retain] autorelease];
+    [self bumpGeneration];
+    [self dix_applySelectedItemSnapshot: nil forceNotify: YES];
     [_zoomStack addObject: item];
-    
-    //the file kind statistic should only cover the currently visible part of the file system tree
-    //(this depends on the zoomed item and whether package contents is shown or not)
-    [self refreshFileKindStatistics];
-
+    [self fetchKindStatisticsWithCompletion: nil];
     [self postNotificationName: ZoomedItemChangedNotification oldItem: oldZoomedItem newItem: [self zoomedItem]];
 }
 
@@ -916,305 +747,1023 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 {
     if ( [_zoomStack count] > 0 )
     {
-		FSItem *oldZoomedItem = [[[self zoomedItem] retain] autorelease];
-		
+        DIXNodeSnapshot *oldZoomedItem = [[[self zoomedItem] retain] autorelease];
+        [self bumpGeneration];
         [_zoomStack removeLastObject];
-        
-        //the file kind statistic should only cover the currently visible part of the file system tree
-        //(this depends on the zoomed item and whether package contents is shown or not)
-        [self refreshFileKindStatistics];
-		
-		//there is no "other" space if a complete volume is shown 
-		if ( [[self viewOptions] showOtherSpace] && [[[self zoomedItem] fileURL] isVolume] )
-			[[self viewOptions] setShowOtherSpace: NO]; //don't use our set-method as we don't want any notifications posted
-
-		[self postNotificationName: ZoomedItemChangedNotification oldItem: oldZoomedItem newItem: [self zoomedItem]];
+        DIXNodeSnapshot *newZoomed = [self zoomedItem];
+        if ( [[self viewOptions] showOtherSpace] && [[newZoomed fileURL] isVolume] )
+            [[self viewOptions] setShowOtherSpace: NO];
+        [self fetchKindStatisticsWithCompletion: nil];
+        [self postNotificationName: ZoomedItemChangedNotification oldItem: oldZoomedItem newItem: newZoomed];
     }
 }
 
-- (void) zoomOutToItem: (FSItem*) item
+- (void) zoomOutToItem: (DIXNodeSnapshot *) item
 {
     NSAssert( [_zoomStack count] > 0, @"can't zoom out if zoom stack is empty" );
-    
     NSParameterAssert( item == nil
-                       || item == [self rootItem]
-                       || [_zoomStack indexOfObjectIdenticalTo: item] != NSNotFound );
-    
-	FSItem *oldZoomedItem = [[[self zoomedItem] retain] autorelease];
-	
-    if ( item == nil || item == [self rootItem] )
+                       || [item isEqual: [self rootItem]]
+                       || [_zoomStack indexOfObject: item] != NSNotFound );
+
+    DIXNodeSnapshot *oldZoomedItem = [[[self zoomedItem] retain] autorelease];
+    [self bumpGeneration];
+
+    if ( item == nil || [item isEqual: [self rootItem]] )
     {
         [_zoomStack removeAllObjects];
     }
     else if ( [_zoomStack count] == 1 )
     {
-        NSAssert( item == [_zoomStack lastObject], @"zoom error");
+        NSAssert( [item isEqual: [_zoomStack lastObject]], @"zoom error" );
         [_zoomStack removeAllObjects];
     }
     else
     {
-        NSUInteger itemIndex = [_zoomStack indexOfObjectIdenticalTo: item];
+        NSUInteger itemIndex = [_zoomStack indexOfObject: item];
         if ( itemIndex != NSNotFound )
         {
-            unsigned itemsToRemove = [_zoomStack count] - itemIndex - 1;
-            for ( ; itemsToRemove > 0; itemsToRemove-- )
+            while ( [_zoomStack count] > itemIndex + 1 )
                 [_zoomStack removeLastObject];
         }
-        
     }
-    
-    //the file kind statistic should only cover the currently visible part of the file system tree
-    //(this depends on the zoomed item and whether package contents is shown or not)
-    [self refreshFileKindStatistics];
 
-	//there is no "other" space if a complete volume is shown 
-	if ( [[self viewOptions] showOtherSpace] && [[[self zoomedItem] fileURL] isVolume] )
-		[[self viewOptions] setShowOtherSpace: NO]; //don't use our set-method as we don't want any notifications posted
-
-	[self postNotificationName: ZoomedItemChangedNotification oldItem: oldZoomedItem newItem: [self zoomedItem]];
+    DIXNodeSnapshot *newZoomed = [self zoomedItem];
+    if ( [[self viewOptions] showOtherSpace] && [[newZoomed fileURL] isVolume] )
+        [[self viewOptions] setShowOtherSpace: NO];
+    [self fetchKindStatisticsWithCompletion: nil];
+    [self postNotificationName: ZoomedItemChangedNotification oldItem: oldZoomedItem newItem: newZoomed];
 }
 
-- (NSArray*) zoomStack
+- (NSString *) fileName
 {
-	return _zoomStack;
-}
-
-- (FSItem*) selectedItem
-{
-    return _selectedItem;
-}
-
-- (void) setSelectedItem: (FSItem*) item
-{
-    if ( _selectedItem == item )
-        return;
-
-	FSItem *oldSelectedItem = _selectedItem;
-    
-	_selectedItem = item;
-		
-    //post notification
-	[self postNotificationName: GlobalSelectionChangedNotification oldItem: oldSelectedItem newItem: _selectedItem];
-	
-	//keep info panel in sync
-	if ( [[InfoPanelController sharedController] panelIsVisible] )
-		[[InfoPanelController sharedController] showPanelWithFSItem: _selectedItem];
-}
-
-- (NSString *)fileName
-{
-    //we should override this method so the window controller will display
-    //the icon of the currently zoomed item (or of the root item) in the window's title bar
     return [[self zoomedItem] path];
 }
 
-- (NSString *)displayName
+- (NSString *) displayName
 {
-    NSString *displayName = [[self zoomedItem] displayName];
-	
-	FileSizeFormatter *sizeFormatter = [[[FileSizeFormatter alloc] init] autorelease];
-
-    displayName = [displayName stringByAppendingFormat: @" (%@)", [sizeFormatter stringForObjectValue: [[self zoomedItem] size]]];
-
+    DIXNodeSnapshot *zoomed = [self zoomedItem];
+    if ( zoomed == nil )
+        return [super displayName];
+    FileSizeFormatter *sizeFormatter = [[[FileSizeFormatter alloc] init] autorelease];
+    NSString *displayName = [[zoomed displayName] stringByAppendingFormat: @" (%@)",
+                             [sizeFormatter stringForObjectValue: [zoomed size]]];
     return displayName;
 }
 
-- (NSDictionary*) kindStatistics
-{
-    NSAssert( _fileKindStatistics != nil, @"kind statistics aren't collected yet" );
+#pragma mark ----------------- kind statistics -------------------
 
-    return _fileKindStatistics;
+- (NSDictionary *) kindStatistics
+{
+    return _fileKindStatistics != nil ? _fileKindStatistics : [NSDictionary dictionary];
 }
 
-- (FileKindStatistic*) kindStatisticForItem: (FSItem*) item
+- (FileKindStatistic *) kindStatisticForItem: (DIXNodeSnapshot *) item
 {
+    if ( item == nil )
+        return nil;
     return [self kindStatisticForKind: [item kindName]];
 }
 
-- (FileKindStatistic*) kindStatisticForKind: (NSString*) kindName
+- (FileKindStatistic *) kindStatisticForKind: (NSString *) kindName
 {
+    if ( kindName == nil )
+        return nil;
     return [[self kindStatistics] objectForKey: kindName];
 }
 
-- (NSSet *) collectKindItemsMatchingKindName: (NSString *) kindName
+- (void) reserveColorsForLargestKinds
 {
-    NSMutableSet *items = [NSMutableSet set];
-    FSItem *root = [self zoomedItem];
-    if ( root == nil )
-        return items;
-    
-    NSMutableArray *stack = [NSMutableArray arrayWithObject: root];
-    while ( [stack count] > 0 )
+    NSArray *kinds = [[self kindStatistics] allValues];
+    kinds = [kinds sortedArrayUsingSelector: @selector(compareSizeDescendingly:)];
+    for ( FileKindStatistic *kindStat in kinds )
+        [[self fileTypeColors] colorForKind: [kindStat kindName]];
+}
+
+- (void) dix_loadKindStatisticsWithToken: (DIXQueryToken *) token
+                              generation: (NSUInteger) generation
+                              completion: (void (^)(BOOL updated)) completion
+{
+    DIXScanStore *store = _scanStore;
+    if ( store == nil || _rootItem == nil )
     {
-        FSItem *item = [stack lastObject];
-        [stack removeLastObject];
-        if ( [self itemIsNode: item] )
+        if ( completion != nil )
+            completion(NO);
+        return;
+    }
+    DIXNodeID zoomedID = [self dix_zoomedNodeID];
+    DIXViewOptions options = [self dix_viewOptions];
+    [store fetchKindStatisticsForZoomedNodeID: zoomedID options: options token: token
+                                   completion: ^(NSArray<FileKindStatistic *> *stats, NSError *error) {
+        BOOL stale = (generation != _generation) || [token isCancelled];
+        if ( stale || error != nil || stats == nil )
         {
-            for ( unsigned i = 0; i < [item childCount]; i++ )
-                [stack addObject: [item childAtIndex: i]];
+            if ( completion != nil )
+                completion(NO);
+            return;
         }
-        else
+        NSMutableDictionary *dictionary = [NSMutableDictionary dictionary];
+        for ( FileKindStatistic *stat in stats )
         {
-            NSString *itemKind = [item kindName];
-            if ( itemKind != nil && (kindName == nil || [itemKind isEqualToString: kindName]) )
-                [items addObject: item];
+            if ( [stat kindName] != nil )
+                [dictionary setObject: stat forKey: [stat kindName]];
+        }
+        [self willChangeValueForKey: @"kindStatistics"];
+        [_fileKindStatistics release];
+        _fileKindStatistics = [dictionary retain];
+        [self reserveColorsForLargestKinds];
+        [self didChangeValueForKey: @"kindStatistics"];
+        if ( completion != nil )
+            completion(YES);
+    }];
+}
+
+- (void) fetchKindStatisticsWithCompletion: (void (^)(void)) completion
+{
+    [self fetchKindStatisticsWithToken: nil completion: completion];
+}
+
+- (void) fetchKindStatisticsWithToken: (DIXQueryToken *) token
+                           completion: (void (^)(void)) completion
+{
+    NSUInteger generation = _generation;
+    DIXQueryToken *effectiveToken = token;
+    BOOL ownsToken = NO;
+    if ( effectiveToken == nil )
+    {
+        [self dix_cancelKindStatisticsToken];
+        effectiveToken = [self newQueryToken]; // retained (+1)
+        _kindStatisticsToken = [effectiveToken retain];
+        ownsToken = YES;
+    }
+    else
+    {
+        [self dix_cancelKindStatisticsToken];
+    }
+
+    [self dix_loadKindStatisticsWithToken: effectiveToken
+                               generation: generation
+                               completion: ^(BOOL updated) {
+        (void)updated;
+        if ( ownsToken )
+        {
+            if ( _kindStatisticsToken == effectiveToken )
+            {
+                [_kindStatisticsToken release];
+                _kindStatisticsToken = nil;
+            }
+            [effectiveToken release];
+        }
+        if ( completion != nil )
+            completion();
+    }];
+}
+
+- (FileTypeColors *) fileTypeColors
+{
+    if ( _kindColors == nil )
+    {
+        if ( [[NSUserDefaults standardUserDefaults] boolForKey: ShareKindColors] )
+            _kindColors = [[FileTypeColors instance] retain];
+        else
+            _kindColors = [[FileTypeColors alloc] init];
+    }
+    return _kindColors;
+}
+
+#pragma mark ----------------- async queries -------------------
+
+- (void)fetchNodeWithID: (DIXNodeID) nodeID
+                  token: (DIXQueryToken *) token
+             completion: (void (^)(DIXNodeSnapshot *snapshot, NSError *error)) completion
+{
+    DIXScanStore *store = _scanStore;
+    if ( store == nil || _rootItem == nil )
+    {
+        if ( completion != nil )
+            completion(nil, [NSError errorWithDomain: DIXScanStoreErrorDomain
+                                                code: DIXScanStoreErrorDatabaseUnavailable
+                                            userInfo: nil]);
+        return;
+    }
+    NSUInteger generation = _generation;
+    DIXQueryToken *effectiveToken = token;
+    BOOL ownsToken = NO;
+    if ( effectiveToken == nil )
+    {
+        effectiveToken = [self newQueryToken];
+        ownsToken = YES;
+    }
+    DIXNodeID zoomedID = [self dix_zoomedNodeID];
+    DIXViewOptions options = [self dix_viewOptions];
+    [store fetchNodeWithID: nodeID options: options zoomedNodeID: zoomedID token: effectiveToken
+               completion: ^(DIXNodeSnapshot *snapshot, NSError *error) {
+        BOOL stale = (generation != _generation) || [effectiveToken isCancelled];
+        if ( !stale && completion != nil )
+            completion(error != nil ? nil : snapshot, error);
+        if ( ownsToken )
+        {
+            [_registeredTokens removeObject: effectiveToken];
+            [effectiveToken release];
+        }
+    }];
+}
+
+- (void)fetchChildrenOfNodeID: (DIXNodeID) parentID
+                       offset: (NSUInteger) offset
+                        limit: (NSUInteger) limit
+                        token: (DIXQueryToken *) token
+                   completion: (void (^)(DIXNodePage *page, NSError *error)) completion
+{
+    DIXScanStore *store = _scanStore;
+    if ( store == nil || _rootItem == nil )
+    {
+        if ( completion != nil )
+            completion([DIXNodePage pageWithRows: nil offset: offset hasMore: NO],
+                       [NSError errorWithDomain: DIXScanStoreErrorDomain
+                                           code: DIXScanStoreErrorDatabaseUnavailable
+                                       userInfo: nil]);
+        return;
+    }
+    NSUInteger generation = _generation;
+    DIXQueryToken *effectiveToken = token;
+    BOOL ownsToken = NO;
+    if ( effectiveToken == nil )
+    {
+        effectiveToken = [self newQueryToken];
+        ownsToken = YES;
+    }
+    DIXNodeID zoomedID = [self dix_zoomedNodeID];
+    DIXViewOptions options = [self dix_viewOptions];
+    [store fetchChildrenOfNodeID: parentID zoomedNodeID: zoomedID offset: offset limit: limit
+                         options: options token: effectiveToken
+                      completion: ^(DIXNodePage *page, NSError *error) {
+        BOOL stale = (generation != _generation) || [effectiveToken isCancelled];
+        if ( !stale && completion != nil )
+            completion(page, error);
+        if ( ownsToken )
+        {
+            [_registeredTokens removeObject: effectiveToken];
+            [effectiveToken release];
+        }
+    }];
+}
+
+- (void)fetchSelectionPageForKindName: (NSString *) kindName
+                           searchText: (NSString *) searchText
+                               scopes: (DIXSearchScope) scopes
+                      sortDescriptors: (NSArray *) sortDescriptors
+                               offset: (NSUInteger) offset
+                                limit: (NSUInteger) limit
+                                token: (DIXQueryToken *) token
+                           completion: (void (^)(DIXNodePage *page, NSError *error)) completion
+{
+    DIXScanStore *store = _scanStore;
+    if ( store == nil || _rootItem == nil )
+    {
+        if ( completion != nil )
+            completion([DIXNodePage pageWithRows: nil offset: offset hasMore: NO],
+                       [NSError errorWithDomain: DIXScanStoreErrorDomain
+                                           code: DIXScanStoreErrorDatabaseUnavailable
+                                       userInfo: nil]);
+        return;
+    }
+    NSUInteger generation = _generation;
+    DIXQueryToken *effectiveToken = token;
+    BOOL ownsToken = NO;
+    if ( effectiveToken == nil )
+    {
+        effectiveToken = [self newQueryToken];
+        ownsToken = YES;
+    }
+    DIXNodeID zoomedID = [self dix_zoomedNodeID];
+    DIXViewOptions options = [self dix_viewOptions];
+    [store fetchSelectionPageForKindName: kindName
+                            zoomedNodeID: zoomedID
+                              searchText: searchText
+                                  scopes: scopes
+                         sortDescriptors: sortDescriptors
+                                  offset: offset
+                                   limit: limit
+                                 options: options
+                                   token: effectiveToken
+                              completion: ^(DIXNodePage *page, NSError *error) {
+        BOOL stale = (generation != _generation) || [effectiveToken isCancelled];
+        if ( !stale && completion != nil )
+            completion(page, error);
+        if ( ownsToken )
+        {
+            [_registeredTokens removeObject: effectiveToken];
+            [effectiveToken release];
+        }
+    }];
+}
+
+- (void)fetchTreeMapSnapshotForBoundsSize: (NSSize) size
+                                    token: (DIXQueryToken *) token
+                               completion: (void (^)(DIXTreeMapSnapshot *snapshot, NSError *error)) completion
+{
+    DIXScanStore *store = _scanStore;
+    if ( store == nil || _rootItem == nil )
+    {
+        if ( completion != nil )
+            completion(nil, [NSError errorWithDomain: DIXScanStoreErrorDomain
+                                                code: DIXScanStoreErrorDatabaseUnavailable
+                                            userInfo: nil]);
+        return;
+    }
+    NSUInteger generation = _generation;
+    DIXQueryToken *effectiveToken = token;
+    BOOL ownsToken = NO;
+    if ( effectiveToken == nil )
+    {
+        effectiveToken = [self newQueryToken];
+        ownsToken = YES;
+    }
+    DIXNodeID zoomedID = [self dix_zoomedNodeID];
+    DIXTreeMapOptions options = DIXTreeMapOptionsMake([self dix_viewOptions], [self showFreeSpace], [self showOtherSpace]);
+    [store buildTreeMapSnapshotForRootID: zoomedID boundsSize: size options: options token: effectiveToken
+                              completion: ^(DIXTreeMapSnapshot *snapshot, NSError *error) {
+        BOOL stale = (generation != _generation) || [effectiveToken isCancelled];
+        if ( !stale && completion != nil )
+            completion(snapshot, error);
+        if ( ownsToken )
+        {
+            [_registeredTokens removeObject: effectiveToken];
+            [effectiveToken release];
+        }
+    }];
+}
+
+#pragma mark ----------------- scan issues -------------------
+
+- (NSArray *) scanErrors
+{
+    return _scanErrors != nil ? _scanErrors : [NSArray array];
+}
+
+- (NSUInteger) scanErrorCount
+{
+    return _scanErrorCount;
+}
+
+- (NSUInteger) scanSkippedCount
+{
+    return _scanSkippedCount;
+}
+
+- (NSArray *) scanSkippedPaths
+{
+    return _scanSkippedPaths != nil ? _scanSkippedPaths : [NSArray array];
+}
+
+- (void)fetchScanErrorsWithCompletion: (void (^)(NSArray<DIXScanErrorEntry *> *errors, NSError *error)) completion
+{
+    DIXScanStore *store = _scanStore;
+    if ( store == nil )
+    {
+        if ( completion != nil )
+            completion([NSArray array], [NSError errorWithDomain: DIXScanStoreErrorDomain
+                                                            code: DIXScanStoreErrorDatabaseUnavailable
+                                                        userInfo: nil]);
+        return;
+    }
+    NSUInteger generation = _generation;
+    [store fetchScanErrorsWithCompletion: ^(NSArray<DIXScanErrorEntry *> *errors, NSError *error) {
+        if ( generation == _generation && errors != nil )
+        {
+            [_scanErrors setArray: errors];
+            _scanErrorCount = [_scanErrors count];
+            [[NSNotificationCenter defaultCenter] postNotificationName: ScanErrorsChangedNotification object: self];
+        }
+        if ( completion != nil )
+            completion(errors, error);
+    }];
+}
+
+- (void)fetchSkippedPathsWithCompletion: (void (^)(NSArray<NSString *> *paths, NSError *error)) completion
+{
+    DIXScanStore *store = _scanStore;
+    if ( store == nil )
+    {
+        if ( completion != nil )
+            completion([NSArray array], [NSError errorWithDomain: DIXScanStoreErrorDomain
+                                                            code: DIXScanStoreErrorDatabaseUnavailable
+                                                        userInfo: nil]);
+        return;
+    }
+    NSUInteger generation = _generation;
+    [store fetchSkippedPathsWithCompletion: ^(NSArray<NSString *> *paths, NSError *error) {
+        if ( generation == _generation && paths != nil )
+        {
+            [_scanSkippedPaths setArray: paths];
+            _scanSkippedCount = [_scanSkippedPaths count];
+            [[NSNotificationCenter defaultCenter] postNotificationName: ScanErrorsChangedNotification object: self];
+        }
+        if ( completion != nil )
+            completion(paths, error);
+    }];
+}
+
+#pragma mark ----------------- mutations / refresh -------------------
+
+- (void) dix_enqueueMutationBlock: (void (^)(void)) block
+{
+    if ( block == nil || _closed )
+        return;
+    if ( !_mutationInProgress )
+    {
+        _mutationInProgress = YES;
+        void (^copied)(void) = [block copy];
+        copied();
+        [copied release];
+    }
+    else
+    {
+        void (^copied)(void) = [block copy];
+        [_pendingMutationBlocks addObject: copied];
+        [copied release];
+    }
+}
+
+- (void) dix_finishMutation
+{
+    if ( !_mutationInProgress )
+        return;
+    _mutationInProgress = NO;
+    if ( !_closed && [_pendingMutationBlocks count] > 0 )
+    {
+        void (^next)(void) = [[_pendingMutationBlocks objectAtIndex: 0] copy];
+        [_pendingMutationBlocks removeObjectAtIndex: 0];
+        _mutationInProgress = YES;
+        next();
+        [next release];
+    }
+}
+
+- (BOOL) dix_isPath: (NSString *) path insideSubtreePath: (NSString *) root
+{
+    if ( [path length] == 0 || [root length] == 0 )
+        return NO;
+    if ( [path isEqualToString: root] )
+        return YES;
+    if ( [root isEqualToString: @"/"] )
+        return [path hasPrefix: @"/"] && [path length] > 1;
+    return [path hasPrefix: [root stringByAppendingString: @"/"]];
+}
+
+- (NSString *) dix_remapPath: (NSString *) path
+              throughChanges: (NSArray *) changes
+                   removed: (BOOL *) outRemoved
+{
+    NSString *current = path;
+    BOOL removed = NO;
+    for ( DIXModelChange *change in changes )
+    {
+        if ( current == nil )
+            break;
+        NSString *oldPath = change.oldItem.path;
+        if ( [oldPath length] == 0 && change.oldItem != nil )
+            oldPath = change.oldItem.path;
+        if ( [oldPath length] == 0 )
+            continue;
+        if ( ! [self dix_isPath: current insideSubtreePath: oldPath] )
+            continue;
+        if ( change.type == DIXModelChangeMove )
+        {
+            NSString *newPath = change.newItem.path;
+            if ( [newPath length] == 0 )
+                continue;
+            if ( [current isEqualToString: oldPath] )
+                current = newPath;
+            else
+                current = [newPath stringByAppendingString: [current substringFromIndex: [oldPath length]]];
+        }
+        else if ( change.type == DIXModelChangeRemove )
+        {
+            removed = YES;
+            current = nil;
+            break;
         }
     }
-    return items;
+    if ( outRemoved != NULL )
+        *outRemoved = removed;
+    return current;
 }
 
-- (void) invalidateLazyKindItems
+- (void) dix_resolveZoomPaths: (NSArray *) paths
+                      options: (DIXViewOptions) options
+                 zoomedNodeID: (DIXNodeID) zoomedID
+                        token: (DIXQueryToken *) token
+                   generation: (NSUInteger) generation
+                        index: (NSUInteger) index
+                      results: (NSMutableArray *) results
+                   completion: (void (^)(NSArray *resolved)) completion
 {
-    [_lazyKindItems removeAllObjects];
-    [_lazyKindItemsByKind release];
-    _lazyKindItemsByKind = nil;
-    [_lazyAllKindItems release];
-    _lazyAllKindItems = nil;
-}
-
-- (void) collectItemsIntoSet: (NSMutableSet *) items matchingKindName: (NSString *) kindName
-{
-    FSItem *root = [self zoomedItem];
-    if ( root == nil )
-        return;
-    NSMutableArray *stack = [NSMutableArray arrayWithObject: root];
-    while ( [stack count] > 0 )
+    if ( index >= [paths count] || generation != _generation || [token isCancelled] )
     {
-        FSItem *item = [stack lastObject];
-        [stack removeLastObject];
-        if ( [self itemIsNode: item] )
+        if ( completion != nil )
+            completion(results);
+        return;
+    }
+    DIXScanStore *store = _scanStore;
+    if ( store == nil )
+    {
+        if ( completion != nil )
+            completion(nil);
+        return;
+    }
+    NSString *path = [paths objectAtIndex: index];
+    [store fetchPathNodeIDForPath: path nearestAncestor: NO options: options zoomedNodeID: zoomedID
+                            token: token
+                       completion: ^(DIXNodeSnapshot *snapshot, NSError *error) {
+        if ( generation != _generation || [token isCancelled] )
         {
-            for ( unsigned i = 0; i < [item childCount]; i++ )
-                [stack addObject: [item childAtIndex: i]];
+            if ( completion != nil )
+                completion(nil);
+            return;
         }
-        else
+        if ( snapshot == nil || snapshot.nodeID == DIXRootNodeID )
         {
-            if ( kindName == nil )
+            if ( completion != nil )
+                completion(results);
+            return;
+        }
+        [results addObject: snapshot];
+        [self dix_resolveZoomPaths: paths options: options zoomedNodeID: zoomedID token: token
+                       generation: generation index: index + 1 results: results completion: completion];
+    }];
+}
+
+- (void)refreshItem: (DIXNodeSnapshot *) item
+         completion: (void (^)(BOOL changed)) completion
+{
+    void (^start)(void) = ^{
+        [self dix_startRefreshItem: item completion: completion];
+    };
+    [self dix_enqueueMutationBlock: [[start copy] autorelease]];
+}
+
+- (void) dix_startRefreshItem: (DIXNodeSnapshot *) item
+                   completion: (void (^)(BOOL changed)) completion
+{
+    [self bumpGeneration];
+    NSUInteger generation = _generation;
+    DIXScanStore *store = _scanStore;
+    if ( store == nil || _rootItem == nil )
+    {
+        if ( completion != nil ) completion(NO);
+        [self dix_finishMutation];
+        return;
+    }
+
+    DIXNodeSnapshot *requested = item != nil ? item : [self zoomedItem];
+    if ( requested == nil )
+    {
+        if ( completion != nil ) completion(NO);
+        [self dix_finishMutation];
+        return;
+    }
+    NSString *scanPath = [[requested.path copy] autorelease];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    while ( [scanPath length] > 0 && ![fm fileExistsAtPath: scanPath] )
+    {
+        if ( [scanPath isEqualToString: @"/"] )
+        {
+            scanPath = nil;
+            break;
+        }
+        NSString *parent = [scanPath stringByDeletingLastPathComponent];
+        if ( [parent length] == 0 || [parent isEqualToString: scanPath] )
+        {
+            scanPath = nil;
+            break;
+        }
+        scanPath = parent;
+    }
+    if ( [scanPath length] == 0 )
+    {
+        NSString *msg = [NSString stringWithFormat: NSLocalizedString(@"\"%@\" does not exist any more.", @""), [[self rootItem] displayPath]];
+        NSString *subMsg = NSLocalizedString(@"The folder will remain visible in Disk Inventory X, but the files cannot be accessed (e.g. shown in the Finder).", @"");
+        [self dix_showRefreshAlertWithMessage: msg informative: subMsg];
+        if ( completion != nil ) completion(NO);
+        [self dix_finishMutation];
+        return;
+    }
+
+    DIXQueryToken *token = [[self newQueryToken] autorelease];
+    DIXViewOptions options = [self dix_viewOptions];
+    DIXNodeID zoomedID = [self dix_zoomedNodeID];
+
+    [store fetchPathNodeIDForPath: scanPath nearestAncestor: NO options: options zoomedNodeID: zoomedID
+                            token: token
+                       completion: ^(DIXNodeSnapshot *targetSnapshot, NSError *error) {
+        if ( generation != _generation || [token isCancelled] )
+        {
+            if ( completion != nil ) completion(NO);
+            [self dix_finishMutation];
+            return;
+        }
+        if ( targetSnapshot == nil )
+        {
+            [self dix_showRefreshAlertWithMessage: NSLocalizedString(@"The folder's content could not be loaded.", @"")
+                                      informative: error != nil ? [error localizedDescription] : @""];
+            if ( completion != nil ) completion(NO);
+            [self dix_finishMutation];
+            return;
+        }
+
+        NSError *tempError = nil;
+        NSURL *stagingDirectoryURL = DIXCreateTemporaryScanDirectoryURL(&tempError);
+        if ( stagingDirectoryURL == nil )
+        {
+            if ( completion != nil ) completion(NO);
+            [self dix_finishMutation];
+            return;
+        }
+        NSURL *stagingDatabaseURL = [stagingDirectoryURL URLByAppendingPathComponent: @"staging.sqlite"];
+        NSWindow *window = [self dix_progressWindow];
+        DIXScanResult *result = [self runSQLiteScanOfURL: [NSURL fileURLWithPath: scanPath]
+                                             databaseURL: stagingDatabaseURL
+                                          progressWindow: window
+                                           operationMode: LoadingPanelOperationModeRefresh];
+        if ( generation != _generation || [token isCancelled] )
+        {
+            DIXRemoveTempScanDirectory(stagingDirectoryURL);
+            if ( completion != nil ) completion(NO);
+            [self dix_finishMutation];
+            return;
+        }
+        if ( result == nil || result.cancelled )
+        {
+            DIXRemoveTempScanDirectory(stagingDirectoryURL);
+            if ( completion != nil ) completion(NO);
+            [self dix_finishMutation];
+            return;
+        }
+        if ( result.failed || result.rootSnapshot == nil )
+        {
+            DIXRemoveTempScanDirectory(stagingDirectoryURL);
+            [self dix_showRefreshAlertWithMessage: NSLocalizedString(@"The folder's content could not be loaded.", @"")
+                                      informative: result.failureReason ?: @""];
+            if ( completion != nil ) completion(NO);
+            [self dix_finishMutation];
+            return;
+        }
+
+        DIXNodeSnapshot *oldTarget = [[targetSnapshot retain] autorelease];
+        DIXNodeSnapshot *oldZoomed = [[[self zoomedItem] retain] autorelease];
+        NSMutableArray *oldZoomPaths = [NSMutableArray array];
+        for ( DIXNodeSnapshot *stackItem in _zoomStack )
+        {
+            if ( stackItem.path != nil )
+                [oldZoomPaths addObject: stackItem.path];
+        }
+        NSString *oldSelectedPath = _selectedItem != nil ? [[[_selectedItem path] copy] autorelease] : nil;
+        BOOL isRoot = (oldTarget.nodeID == DIXRootNodeID);
+
+        [store mergeStagingDatabaseAtURL: result.databaseURL
+                           replacingPath: oldTarget.path
+                                targetID: oldTarget.nodeID
+                                parentID: oldTarget.parentID
+                                  isRoot: isRoot
+                                 options: options
+                            zoomedNodeID: zoomedID
+                                   token: token
+                              completion: ^(DIXNodeSnapshot *newTarget,
+                                            DIXNodeSnapshot *newParent,
+                                            DIXNodeSnapshot *newRoot,
+                                            DIXNodeID oldTargetID,
+                                            DIXNodeID newTargetID,
+                                            NSError *mergeError) {
+            DIXRemoveTempScanDirectory(stagingDirectoryURL);
+            if ( generation != _generation || [token isCancelled] || mergeError != nil || newTarget == nil )
             {
-                [items addObject: item];
+                if ( mergeError != nil && generation == _generation && ![token isCancelled] )
+                    [self dix_showRefreshAlertWithMessage: NSLocalizedString(@"The folder's content could not be loaded.", @"")
+                                              informative: [mergeError localizedDescription]];
+                if ( completion != nil ) completion(NO);
+                [self dix_finishMutation];
+                return;
+            }
+            [self dix_completeRefreshWithOldTarget: oldTarget
+                                       oldZoomPaths: oldZoomPaths
+                                    oldSelectedPath: oldSelectedPath
+                                         oldZoomed: oldZoomed
+                                          newTarget: newTarget
+                                          newParent: newParent
+                                            newRoot: newRoot
+                                         generation: generation
+                                              token: token
+                                    originalZoomedID: zoomedID
+                                         completion: ^(BOOL ok) {
+                if ( completion != nil ) completion(ok);
+                [self dix_finishMutation];
+            }];
+        }];
+    }];
+}
+
+- (void) dix_completeRefreshWithOldTarget: (DIXNodeSnapshot *) oldTarget
+                             oldZoomPaths: (NSArray *) oldZoomPaths
+                          oldSelectedPath: (NSString *) oldSelectedPath
+                               oldZoomed: (DIXNodeSnapshot *) oldZoomed
+                                newTarget: (DIXNodeSnapshot *) newTarget
+                                newParent: (DIXNodeSnapshot *) newParent
+                                  newRoot: (DIXNodeSnapshot *) newRoot
+                               generation: (NSUInteger) generation
+                                    token: (DIXQueryToken *) token
+                          originalZoomedID: (DIXNodeID) originalZoomedID
+                               completion: (void (^)(BOOL ok)) completion
+{
+    if ( generation != _generation || [token isCancelled] )
+    {
+        if ( completion != nil ) completion(NO);
+        return;
+    }
+    if ( newRoot != nil )
+    {
+        [_rootItem release];
+        _rootItem = [newRoot retain];
+    }
+
+    NSMutableArray *resolvedZoom = [NSMutableArray array];
+    DIXViewOptions options = [self dix_viewOptions];
+    DIXNodeID zoomedLookupID = newTarget.nodeID;
+    [self dix_resolveZoomPaths: oldZoomPaths
+                       options: options
+                  zoomedNodeID: zoomedLookupID
+                         token: token
+                    generation: generation
+                         index: 0
+                       results: resolvedZoom
+                    completion: ^(NSArray *resolved) {
+        if ( generation != _generation || [token isCancelled] || resolved == nil )
+        {
+            if ( completion != nil ) completion(NO);
+            return;
+        }
+        [_zoomStack removeAllObjects];
+        [_zoomStack addObjectsFromArray: resolved];
+        DIXNodeSnapshot *newZoomed = [self zoomedItem];
+        BOOL zoomedChanged = oldZoomed == nil || newZoomed == nil ||
+                             oldZoomed.nodeID != newZoomed.nodeID ||
+                             ![oldZoomed.path isEqualToString: newZoomed.path];
+        if ( zoomedChanged )
+            [self postNotificationName: ZoomedItemChangedNotification oldItem: oldZoomed newItem: newZoomed];
+
+        if ( _selectedItem != nil )
+            [self dix_applySelectedItemSnapshot: nil forceNotify: YES];
+
+        DIXModelChange *change = [DIXModelChange replaceChangeForOldItem: oldTarget
+                                                                  newItem: newTarget
+                                                                   parent: newParent
+                                                                    index: 0];
+        [[NSNotificationCenter defaultCenter] postNotificationName: FSItemsChangedNotification
+                                                            object: self
+                                                          userInfo: [NSDictionary dictionaryWithObject: change forKey: DIXModelChangeKey]];
+
+        [self fetchScanErrorsWithCompletion: nil];
+        [self fetchSkippedPathsWithCompletion: nil];
+
+        DIXNodeID newZoomedID = newZoomed != nil ? newZoomed.nodeID : DIXRootNodeID;
+        void (^finishWithUpdatedStats)(void) = ^{
+            [self dix_loadKindStatisticsWithToken: token
+                                       generation: generation
+                                       completion: ^(BOOL updated) {
+                (void)updated;
+                if ( completion != nil ) completion(generation == _generation && ![token isCancelled]);
+            }];
+        };
+
+        if ( oldSelectedPath == nil )
+        {
+            finishWithUpdatedStats();
+            return;
+        }
+        DIXScanStore *store = _scanStore;
+        if ( store == nil )
+        {
+            [self dix_applySelectedItemSnapshot: nil forceNotify: YES];
+            finishWithUpdatedStats();
+            return;
+        }
+        [store fetchPathNodeIDForPath: oldSelectedPath
+                       nearestAncestor: YES
+                               options: options
+                          zoomedNodeID: newZoomedID
+                                 token: token
+                            completion: ^(DIXNodeSnapshot *snapshot, NSError *error) {
+            if ( generation != _generation || [token isCancelled] )
+            {
+                if ( completion != nil ) completion(NO);
+                return;
+            }
+            DIXNodeSnapshot *newSelection = nil;
+            if ( snapshot != nil && (newZoomed == nil || ![snapshot isEqual: newZoomed]) )
+                newSelection = snapshot;
+            [self dix_applySelectedItemSnapshot: newSelection forceNotify: YES];
+            finishWithUpdatedStats();
+        }];
+    }];
+}
+
+- (void)itemsMovedToTrash: (NSArray *) items
+            resultingURLs: (NSArray *) newFileURLs
+               completion: (void (^)(void)) completion
+{
+    void (^start)(void) = ^{
+        [self dix_startItemsMovedToTrash: items resultingURLs: newFileURLs completion: completion];
+    };
+    [self dix_enqueueMutationBlock: [[start copy] autorelease]];
+}
+
+- (void) dix_startItemsMovedToTrash: (NSArray *) items
+                       resultingURLs: (NSArray *) newFileURLs
+                          completion: (void (^)(void)) completion
+{
+    [self bumpGeneration];
+    NSUInteger generation = _generation;
+    DIXScanStore *store = _scanStore;
+    if ( store == nil || _rootItem == nil || [items count] == 0 )
+    {
+        if ( completion != nil ) completion();
+        [self dix_finishMutation];
+        return;
+    }
+
+    DIXNodeSnapshot *oldZoomed = [[[self zoomedItem] retain] autorelease];
+    NSMutableArray *oldZoomPaths = [NSMutableArray array];
+    for ( DIXNodeSnapshot *stackItem in _zoomStack )
+    {
+        if ( stackItem.path != nil )
+            [oldZoomPaths addObject: stackItem.path];
+    }
+    NSString *oldSelectedPath = _selectedItem != nil ? [[[_selectedItem path] copy] autorelease] : nil;
+    DIXQueryToken *token = [[self newQueryToken] autorelease];
+    DIXViewOptions options = [self dix_viewOptions];
+    DIXNodeID zoomedID = [self dix_zoomedNodeID];
+
+    [store applyTrashOperationsWithItems: items resultingURLs: newFileURLs options: options
+                             zoomedNodeID: zoomedID token: token
+                              completion: ^(NSArray<DIXModelChange *> *changes,
+                                            DIXNodeSnapshot *newRootSnapshot,
+                                            NSError *error) {
+        if ( generation != _generation || [token isCancelled] )
+        {
+            if ( completion != nil ) completion();
+            [self dix_finishMutation];
+            return;
+        }
+        if ( error != nil || changes == nil )
+        {
+            if ( completion != nil ) completion();
+            [self dix_finishMutation];
+            return;
+        }
+        if ( newRootSnapshot != nil )
+        {
+            [_rootItem release];
+            _rootItem = [newRootSnapshot retain];
+        }
+        if ( [changes count] == 0 )
+        {
+            if ( completion != nil ) completion();
+            [self dix_finishMutation];
+            return;
+        }
+
+        NSMutableArray *mappedZoomPaths = [NSMutableArray array];
+        for ( NSString *oldPath in oldZoomPaths )
+        {
+            BOOL removed = NO;
+            NSString *mapped = [self dix_remapPath: oldPath throughChanges: changes removed: &removed];
+            if ( removed || mapped == nil )
+                break;
+            [mappedZoomPaths addObject: mapped];
+        }
+
+        NSMutableArray *resolvedZoom = [NSMutableArray array];
+        [self dix_resolveZoomPaths: mappedZoomPaths
+                           options: options
+                      zoomedNodeID: DIXRootNodeID
+                             token: token
+                        generation: generation
+                             index: 0
+                           results: resolvedZoom
+                        completion: ^(NSArray *resolved) {
+            if ( generation != _generation || [token isCancelled] || resolved == nil )
+            {
+                if ( completion != nil ) completion();
+                [self dix_finishMutation];
+                return;
+            }
+            [_zoomStack removeAllObjects];
+            [_zoomStack addObjectsFromArray: resolved];
+            DIXNodeSnapshot *newZoomed = [self zoomedItem];
+            BOOL zoomedChanged = oldZoomed == nil || newZoomed == nil ||
+                                 oldZoomed.nodeID != newZoomed.nodeID ||
+                                 ![oldZoomed.path isEqualToString: newZoomed.path];
+            if ( zoomedChanged )
+                [self postNotificationName: ZoomedItemChangedNotification oldItem: oldZoomed newItem: newZoomed];
+
+            DIXModelChange *batch = [DIXModelChange batchChangeWithChanges: changes];
+            [[NSNotificationCenter defaultCenter] postNotificationName: FSItemsChangedNotification
+                                                                object: self
+                                                              userInfo: [NSDictionary dictionaryWithObject: batch forKey: DIXModelChangeKey]];
+            [self fetchScanErrorsWithCompletion: nil];
+            [self fetchSkippedPathsWithCompletion: nil];
+
+            void (^finishWithUpdatedStats)(void) = ^{
+                [self dix_loadKindStatisticsWithToken: token
+                                           generation: generation
+                                           completion: ^(BOOL updated) {
+                    (void)updated;
+                    if ( completion != nil ) completion();
+                    [self dix_finishMutation];
+                }];
+            };
+
+            if ( oldSelectedPath == nil )
+            {
+                finishWithUpdatedStats();
+                return;
+            }
+
+            NSString *targetSelectionPath = nil;
+            BOOL selectedRemoved = NO;
+            NSString *mappedSelection = [self dix_remapPath: oldSelectedPath throughChanges: changes removed: &selectedRemoved];
+            if ( !selectedRemoved && mappedSelection != nil )
+            {
+                targetSelectionPath = mappedSelection;
             }
             else
             {
-                NSString *itemKind = [item kindName];
-                if ( itemKind == nil )
-                    itemKind = @"";
-                if ( [itemKind isEqualToString: kindName] )
-                    [items addObject: item];
+                NSString *candidate = [oldSelectedPath stringByDeletingLastPathComponent];
+                while ( [candidate length] > 0 )
+                {
+                    BOOL candidateRemoved = NO;
+                    NSString *candidateMapped = [self dix_remapPath: candidate throughChanges: changes removed: &candidateRemoved];
+                    if ( !candidateRemoved && candidateMapped != nil )
+                    {
+                        targetSelectionPath = candidateMapped;
+                        break;
+                    }
+                    if ( [candidate isEqualToString: @"/"] )
+                        break;
+                    candidate = [candidate stringByDeletingLastPathComponent];
+                }
             }
-        }
-    }
+
+            if ( targetSelectionPath == nil )
+            {
+                [self dix_applySelectedItemSnapshot: nil forceNotify: YES];
+                finishWithUpdatedStats();
+                return;
+            }
+
+            DIXNodeID newZoomedID = newZoomed != nil ? newZoomed.nodeID : DIXRootNodeID;
+            [store fetchPathNodeIDForPath: targetSelectionPath
+                           nearestAncestor: YES
+                                   options: options
+                              zoomedNodeID: newZoomedID
+                                     token: token
+                                completion: ^(DIXNodeSnapshot *snapshot, NSError *fetchError) {
+                if ( generation != _generation || [token isCancelled] )
+                {
+                    if ( completion != nil ) completion();
+                    [self dix_finishMutation];
+                    return;
+                }
+                DIXNodeSnapshot *newSelection = nil;
+                if ( snapshot != nil && (newZoomed == nil || ![snapshot isEqual: newZoomed]) )
+                    newSelection = snapshot;
+                [self dix_applySelectedItemSnapshot: newSelection forceNotify: YES];
+                finishWithUpdatedStats();
+            }];
+        }];
+    }];
 }
 
-- (NSSet *) itemsForKind: (NSString *) kindName
-{
-    if ( kindName == nil )
-        return [NSSet set];
-    if ( _lazyKindItemsByKind == nil )
-        _lazyKindItemsByKind = [[NSMutableDictionary alloc] init];
-    NSSet *items = [_lazyKindItemsByKind objectForKey: kindName];
-    if ( items != nil )
-        return items;
-    NSMutableSet *collected = [NSMutableSet set];
-    [self collectItemsIntoSet: collected matchingKindName: kindName];
-    NSSet *snapshot = [collected copy];
-    [_lazyKindItemsByKind setObject: snapshot forKey: kindName];
-    [snapshot release];
-    return snapshot;
-}
+#pragma mark ----------------- filesystem trash helper -------------------
 
-- (NSSet *) allItemsForKindStatistics
++ (BOOL) moveItemAtURLToTrash: (NSURL *) itemURL
+                 resultingURL: (NSURL **) newFileInTrash
+                       error: (NSError **) error
 {
-    if ( _lazyAllKindItems == nil )
+    if ( newFileInTrash != NULL )
+        *newFileInTrash = nil;
+
+    if ( [itemURL isLocalVolume] )
     {
-        NSMutableSet *collected = [NSMutableSet set];
-        [self collectItemsIntoSet: collected matchingKindName: nil];
-        _lazyAllKindItems = [collected copy];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSURL *resultingURL = nil;
+        if ( ![fm trashItemAtURL: itemURL resultingItemURL: &resultingURL error: error] )
+            return NO;
+        if ( newFileInTrash != NULL )
+            *newFileInTrash = [resultingURL retain];
+        return YES;
     }
-    return _lazyAllKindItems;
-}
-
-- (FileTypeColors*) fileTypeColors
-{
-	if ( _kindColors == nil )
-	{
-		if ( [[NSUserDefaults standardUserDefaults] boolForKey: ShareKindColors] )
-			_kindColors = [[FileTypeColors instance] retain];
-		else
-			_kindColors = [[FileTypeColors alloc] init];
-	}
-
-	return _kindColors;
-}
-
-- (void) refreshFileKindStatistics
-{
-	[self willChangeValueForKey: @"kindStatistics"];
-	[self invalidateLazyKindItems];
-	
-	//collect sizes and file count of all file kinds 
-	[self addItemToFileKindStatistic: nil includingChilds: YES];
-	
-	//reserve the predefined colors for the kinds with the biggest size sums of the appropriate files
-	[self reserveColorsForLargestKinds];
-	
-	[self didChangeValueForKey: @"kindStatistics"];
-}
-
-#pragma mark ----------------------FSItem delegates-----------------------------------
-
-- (BOOL) fsItemEnteringFolder: (FSItem*) item
-{
-	//if we don't show the progress panel, we don't need to do anything
-	if ( _progressController == nil )
-		return YES; //YES == continue loading
-	
-	if ( _directoryStack == nil )
-		_directoryStack = [[NSMutableArray alloc] initWithCapacity: 20];
-	
-	NSParameterAssert( [_directoryStack lastObject] == [item parent] );
-	[_directoryStack addObject: item];
-
-	//we display only folders 4 levels deep and we don't go into packages
-	if ( [_directoryStack count] <= 4 )
-	{
-		FSItem* parentItem = [item parent];
-		while ( parentItem != nil && ![parentItem isPackage] )
-			parentItem = [parentItem parent];
-		
-		if ( parentItem == nil )
-			[_progressController setMessageText: [item displayPath]];
-	}
-
-	[_progressController runEventLoop];
-	
-	return ![_progressController cancelPressed];
-}
-
-- (BOOL) fsItemExittingFolder: (FSItem*) item
-{
-	//if we don't show the progress panel, we don't need to do anything
-	if ( _progressController == nil )
-		return YES; //YES == continue loading
-	
-    NSAssert( [_directoryStack lastObject] == item, @"last stack object: %@, item: %@", [[_directoryStack lastObject] fileURL], [item fileURL] );
-	[_directoryStack removeLastObject];
-	
-	return YES;
-}
-
-- (BOOL) fsItemShouldIgnoreCreatorCode: (FSItem*) item
-{
-	return [self ignoreCreatorCode];
-}
-
-- (BOOL) fsItemShouldLookIntoPackages: (FSItem*) item
-{
-	return [self showPackageContents];
-}
-
-- (BOOL) fsItemShouldUsePhysicalFileSize: (FSItem*) item
-{
-	return [self showPhysicalFileSize];
+    return [[NSFileManager defaultManager] removeItemAtURL: itemURL error: error];
 }
 
 #pragma mark --------KVO-----------------
@@ -1225,15 +1774,12 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 					   context:(void*)context
 {
 	LOG( @"FileSystemDoc.observeValueForKeyPath: keyPath: %@, change dict:%@", keyPath, change );
-	
-	//this global preference option is cached in an instance variable for performance reasons
+
 	if ( context == ShareKindColors )
 	{
-		//if "share colors" was enabled previously, reset the shared colors so we get "fresh" colors the next time it is turned on again
 		[_kindColors reset];
 		[_kindColors release];
 		_kindColors = nil;
-		
 		[self reserveColorsForLargestKinds];
         return;
 	}
@@ -1270,206 +1816,6 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
     }
 }
 
-@end
-
-//================ implementation FileSystemDoc(Private) ======================================================
-
-@implementation FileSystemDoc(Private)
-
-- (NSMutableDictionary*) viewOptions
-{
-	return _viewOptions;
-}
-
-- (void) postViewOptionChangedNotificationForOption: (NSString*) optionName
-{
-	NSDictionary *userInfo = [NSDictionary dictionaryWithObject: optionName forKey: ChangedViewOption];
-	
-	[[NSNotificationCenter defaultCenter] postNotificationName: ViewOptionChangedNotification
-														object: self
-													  userInfo: userInfo];
-}
-
-- (void) postNotificationName: (NSString*) name oldItem: (FSItem*) old newItem: (FSItem*) new
-{
-	NSDictionary *info = [NSDictionary dictionaryWithObjectsAndKeys: old, OldItem, new, NewItem, nil];
-	
-	[[NSNotificationCenter defaultCenter] postNotificationName: name object: self userInfo: info];
-}
-
-- (void) recalculateTotalSize
-{
-	[[self rootItem] recalculateSize: [self showPhysicalFileSize] updateParent: NO];
-}
-
-- (void) addItemToFileKindStatistic: (FSItem*) item includingChilds: (BOOL) includingChilds
-{
-    [self invalidateLazyKindItems];
-    //if we are called with nil as item, we rebuild the statistic
-    if ( item == nil )
-    {
-        [_fileKindStatistics release];
-		_fileKindStatistics = [[NSMutableDictionary alloc] init];
-        
-        item = [self zoomedItem];
-    }
-    
-    if ( item == nil )
-        return;
-	
-    // iterative walk so very deep trees cannot overflow the stack
-    NSMutableArray *stack = [NSMutableArray arrayWithObject: item];
-    while ( [stack count] > 0 )
-    {
-        FSItem *current = [stack lastObject];
-        [stack removeLastObject];
-        
-        if ( ![self itemIsNode: current] )
-        {
-            //item is a file (or regarded as such if item is a package and "show package contents" is turned off),
-            //so add it's informations to the appropriate statistic object
-            if ( [current kindName] != nil )
-            {
-                FileKindStatistic* kindStatistic = [self kindStatisticForItem: current];
-                if ( kindStatistic == nil )
-                {
-                    //we don't have a statistic object for the item's kind yet, so create one
-                    kindStatistic = [[FileKindStatistic alloc] initWithItem: current];
-                    [_fileKindStatistics setObject: kindStatistic forKey: [current kindName]];
-                    [kindStatistic release];
-                }
-                else
-                    [kindStatistic addItem: current];
-            }
-        }
-        else if ( includingChilds )
-        {
-            for ( unsigned i = 0; i < [current childCount]; i++ )
-                [stack addObject: [current childAtIndex: i]];
-        }
-    }
-}
-
-- (void) removeItemFromFileKindStatistic: (FSItem*) item includingChilds: (BOOL) includingChilds
-{
-	NSParameterAssert( item != nil );
-    [self invalidateLazyKindItems];
-	
-    NSMutableArray *stack = [NSMutableArray arrayWithObject: item];
-    while ( [stack count] > 0 )
-    {
-        FSItem *current = [stack lastObject];
-        [stack removeLastObject];
-        
-        if ( ![self itemIsNode: current] )
-        {
-            //item is a file (or regarded as such if item is a package and "show package contents" is turned off),
-            //so remove it's information from the appropriate statistic object
-            FileKindStatistic* kindStatistic = [self kindStatisticForItem: current];
-            if ( kindStatistic != nil )
-                [kindStatistic removeItem: current];
-        }
-        else if ( includingChilds )
-        {
-            for ( unsigned i = 0; i < [current childCount]; i++ )
-                [stack addObject: [current childAtIndex: i]];
-        }
-    }
-}
-
-- (void) recalculateFileKindStatisticSizes
-{
-    [self refreshFileKindStatistics];
-}
-
-- (void) removePackagesFromFileKindStatistic: (FSItem*) item
-{
-	BOOL bDoKVO = NO;
-	if ( item == nil )
-	{
-		bDoKVO = YES;
-		[self willChangeValueForKey: @"kindStatistics"];
-		item = [self zoomedItem];
-	}
-	
-	if ( [self itemIsNode: item] )
-	{
-		//if the item is regarded as a folder, recurse through it's childs
-		unsigned i = [item childCount];
-		while ( i-- )
-			[self removePackagesFromFileKindStatistic: [item childAtIndex: i]];
-	}
-	else
-	{
-		if ( [item isPackage] )
-			[self removeItemFromFileKindStatistic: item includingChilds: YES];
-	}
-	
-	if ( bDoKVO )
-	{
-		[self removeEmptyKindStatistics];
-		[self didChangeValueForKey: @"kindStatistics"];
-	}
-}
-
-// !! does not work correctly in all cases (see comment in "setShowPackageContents")
-- (void) addPackagesToFileKindStatistic: (FSItem*) item
-{
-	BOOL bDoKVO = NO;
-	if ( item == nil )
-	{
-		bDoKVO = YES;
-		[self willChangeValueForKey: @"kindStatistics"];
-		item = [self zoomedItem];
-	}
-	
-	if ( [self itemIsNode: item] )
-	{
-		//if the item is regarded as a folder, recurse through it's childs
-		unsigned i = [item childCount];
-		while ( i-- )
-			[self addPackagesToFileKindStatistic: [item childAtIndex: i]];
-	}
-	else
-	{
-		if ( [item isPackage] )
-			[self addItemToFileKindStatistic: item includingChilds: YES];
-	}
-	
-	if ( bDoKVO )
-		[self didChangeValueForKey: @"kindStatistics"];
-}
-
-- (void) removeEmptyKindStatistics
-{
-	NSEnumerator *keyEnumerator = [[[self kindStatistics] allKeys] objectEnumerator];
-	NSString *kindName;
-	while ( (kindName = [keyEnumerator nextObject]) != nil )
-	{
-		FileKindStatistic *stat = [_fileKindStatistics objectForKey: kindName];
-		if ( [stat fileCount] == 0 )
-			[_fileKindStatistics removeObjectForKey: kindName];
-	}
-}
-
-- (void) reserveColorsForLargestKinds
-{
-	//get a mutable copy of the keys
-    NSMutableArray *kinds = [[[self kindStatistics] allValues] mutableCopy];
-
-    //order Statistics descendantly by size
-    [kinds sortUsingSelector: @selector(compareSizeDescendingly:)];
-
-    NSEnumerator *kindNameEnum = [kinds objectEnumerator];
-    FileKindStatistic *kindStat;
-    while ( ( kindStat = [kindNameEnum nextObject] ) != nil )
-    {
-        [[self fileTypeColors] colorForKind: [kindStat kindName]];
-    }
-	
-	[kinds release]; //mutableCopy returns a retained object (not autoreleased)
-}
-
 - (void)checkForProtectedFolders:(NSString * _Nonnull)folder
 {
     NSFileManager *fileMgr = [NSFileManager defaultManager];
@@ -1480,27 +1826,27 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
         if ( ![defaults boolForVersionDependantKey: DontShowPrivacyWarningMessage] )
         {
             NSAlert *alert = [[[NSAlert alloc] init] autorelease];
-            
+
             alert.alertStyle = NSAlertStyleInformational;
-            
+
             alert.messageText = NSLocalizedString(@"Some folders which will be scanned contain private files. The access is protected by the macOS privacy protection.\n\nUpon first access macOS will ask whether you allow Disk Inventory X access to these folders and files.\n\nDisk Inventory X does not read any data - just information like file sizes and types are collected.", @"");
             alert.informativeText = NSLocalizedString(@"You can change the access settings in the System Preferences (Security/Privacy).", @"");
-            
+
             alert.showsSuppressionButton = YES;
             alert.suppressionButton.title = NSLocalizedString(@"Do not show this information again.", @"");
-            
+
             [alert runModal];
-            
+
             if (alert.suppressionButton.state == NSOnState)
             {
                 // Suppress this alert for the current version
                 [defaults setBool: YES forVersionDependantKey: DontShowPrivacyWarningMessage];
             }
-            
+
             // let the alert disappear before the consent dialogs pop up
             [[NSRunLoop currentRunLoop] runUntilDate: [NSDate date]];
         }
-        
+
         [fileMgr triggerConsentDialogForPrivacyProtectedFolders:protectedFolders];
     }
 }
@@ -1519,16 +1865,15 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
     @catch (NSException *exception)
     {
         NSString *msg = [exception reason];
-        
+
         NSLog(@"%@ exception catched: %@", [exception className], msg);
-        
-        
+
         NSError *error = NULL;
         NSRegularExpression *regex = [NSRegularExpression
                                       regularExpressionWithPattern:@"0x([a-f]*\\d*)*(\\w|$)"
                                       options:NSRegularExpressionCaseInsensitive
                                       error:&error];
-        
+
         [regex enumerateMatchesInString:msg
                                 options:NSMatchingReportCompletion
                                   range:NSMakeRange(0, [msg length])
@@ -1538,7 +1883,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
              {
                  NSObject *obj = nil;
                  NSString *objAddress = [msg substringWithRange:[match rangeAtIndex:i]];
-                 
+
                  NSScanner* scanner = [NSScanner scannerWithString:objAddress];
                  if ( [scanner scanHexLongLong:(unsigned long long*)&objAddress] )
                  {
@@ -1550,11 +1895,9 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
                  }
              }
          }];
-        
+
         @throw exception;
     }
 }
 
-
 @end
-

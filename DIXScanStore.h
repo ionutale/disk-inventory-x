@@ -80,6 +80,19 @@ typedef NS_ENUM(NSInteger, DIXScanStoreErrorCode)
 @class DIXNodeSnapshot;
 @class FileKindStatistic;
 @class DIXTreeMapSnapshot;
+@class DIXScanErrorEntry;
+@class DIXModelChange;
+
+typedef void (^DIXStagingMergeCompletion)(DIXNodeSnapshot *newTargetSnapshot,
+                                          DIXNodeSnapshot *newParentSnapshot,
+                                          DIXNodeSnapshot *newRootSnapshot,
+                                          DIXNodeID oldTargetID,
+                                          DIXNodeID newTargetID,
+                                          NSError *error);
+
+typedef void (^DIXTrashMutationCompletion)(NSArray<DIXModelChange *> *changes,
+                                           DIXNodeSnapshot *newRootSnapshot,
+                                           NSError *error);
 
 // Atomic cancelable query token. Store operations check it before starting,
 // from their SQLite progress handler, and before delivering results. A
@@ -141,6 +154,8 @@ NSString *DIXTempScanRootPath(void);
 // completing with an empty result and/or NSError (domain DIXScanStoreErrorDomain).
 @interface DIXScanStore : NSObject
 
+@property (nonatomic, readonly, copy) NSURL *databaseURL;
+
 // Returns a retained (+1) query token; the caller owns and must release it.
 - (DIXQueryToken *)newQueryToken;
 - (instancetype)initWithDatabaseURL: (NSURL *) url;
@@ -173,6 +188,14 @@ NSString *DIXTempScanRootPath(void);
                           token: (DIXQueryToken *) token
                      completion: (void (^)(DIXNodeSnapshot *snapshot, NSError *error)) completion;
 
+// Variant using explicit view options and zoomed package-visibility context.
+- (void)fetchPathNodeIDForPath: (NSString *) path
+                nearestAncestor: (BOOL) nearestAncestor
+                        options: (DIXViewOptions) options
+                   zoomedNodeID: (DIXNodeID) zoomedID
+                          token: (DIXQueryToken *) token
+                     completion: (void (^)(DIXNodeSnapshot *snapshot, NSError *error)) completion;
+
 - (void)fetchKindStatisticsForZoomedNodeID: (DIXNodeID) zoomedID
                                    options: (DIXViewOptions) options
                                      token: (DIXQueryToken *) token
@@ -194,6 +217,41 @@ NSString *DIXTempScanRootPath(void);
                                options: (DIXTreeMapOptions) options
                                  token: (DIXQueryToken *) token
                             completion: (void (^)(DIXTreeMapSnapshot *snapshot, NSError *error)) completion;
+
+// Scan error/skipped path details (bounded tables written by the scanner).
+- (void)fetchScanErrorsWithCompletion: (void (^)(NSArray<DIXScanErrorEntry *> *errors, NSError *error)) completion;
+- (void)fetchSkippedPathsWithCompletion: (void (^)(NSArray<NSString *> *paths, NSError *error)) completion;
+
+// Atomically merges a staging scan database (fresh scan of a refreshed
+// target) into the live database. Subfolder replacement deletes the old
+// subtree and inserts staging rows under newly allocated live node IDs under
+// the existing parent; root replacement preserves root ID 1 while replacing
+// descendants. Updates ancestor totals, kind_stats, meta totals, scan
+// errors/skipped rows and next_id in a single transaction. On failure the live
+// rows are untouched (rollback). The staging database artifacts are removed at
+// the end of the operation.
+- (void)mergeStagingDatabaseAtURL: (NSURL *) stagingURL
+                    replacingPath: (NSString *) oldPath
+                         targetID: (DIXNodeID) targetID
+                         parentID: (DIXNodeID) parentID
+                           isRoot: (BOOL) isRoot
+                          options: (DIXViewOptions) options
+                     zoomedNodeID: (DIXNodeID) zoomedID
+                            token: (DIXQueryToken *) token
+                       completion: (DIXStagingMergeCompletion) completion;
+
+// Atomically applies successful trash/delete operations as a batch. Each item
+// either moves when the resulting URL's destination parent directory exists
+// in the scanned tree (and is not the item or inside its subtree), rewriting
+// parent/path/package ancestry and ancestor totals, or removes the subtree
+// (updating ancestor totals/counts and kind_stats). Changes are returned in
+// input order; overlapping/missing items are skipped.
+- (void)applyTrashOperationsWithItems: (NSArray<DIXNodeSnapshot *> *) items
+                       resultingURLs: (NSArray *) newFileURLs
+                              options: (DIXViewOptions) options
+                         zoomedNodeID: (DIXNodeID) zoomedID
+                                token: (DIXQueryToken *) token
+                           completion: (DIXTrashMutationCompletion) completion;
 
 // Cancels queued/in-flight operations, drains the serial queue and closes the
 // connection. Close-and-delete only removes this database's files (and its

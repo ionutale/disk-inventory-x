@@ -25,6 +25,8 @@
 		CD2000000000000000000002 /* DIXScanStore.m in Sources */ = {isa = PBXBuildFile; fileRef = CC2000000000000000000004 /* DIXScanStore.m */; };
 		CD2000000000000000000003 /* DIXSQLiteScanner.m in Sources */ = {isa = PBXBuildFile; fileRef = CC2000000000000000000006 /* DIXSQLiteScanner.m */; };
 		CD2000000000000000000004 /* DIXTreeMapSnapshot.m in Sources */ = {isa = PBXBuildFile; fileRef = CC2000000000000000000008 /* DIXTreeMapSnapshot.m */; };
+		CD2000000000000000000005 /* DIXModelChange.m in Sources */ = {isa = PBXBuildFile; fileRef = CC200000000000000000000A /* DIXModelChange.m */; };
+		BB2000000000000000000016 /* DIXModelChange.m in Sources */ = {isa = PBXBuildFile; fileRef = CC200000000000000000000A /* DIXModelChange.m */; };
 		BB2000000000000000000011 /* DIXNodeSnapshot.m in Sources */ = {isa = PBXBuildFile; fileRef = CC2000000000000000000002 /* DIXNodeSnapshot.m */; };
 		BB2000000000000000000012 /* DIXScanStore.m in Sources */ = {isa = PBXBuildFile; fileRef = CC2000000000000000000004 /* DIXScanStore.m */; };
 		BB2000000000000000000013 /* DIXSQLiteScanner.m in Sources */ = {isa = PBXBuildFile; fileRef = CC2000000000000000000006 /* DIXSQLiteScanner.m */; };
@@ -164,6 +166,8 @@
 		CC2000000000000000000006 /* DIXSQLiteScanner.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DIXSQLiteScanner.m; sourceTree = "<group>"; };
 		CC2000000000000000000007 /* DIXTreeMapSnapshot.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = DIXTreeMapSnapshot.h; sourceTree = "<group>"; };
 		CC2000000000000000000008 /* DIXTreeMapSnapshot.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DIXTreeMapSnapshot.m; sourceTree = "<group>"; };
+		CC2000000000000000000009 /* DIXModelChange.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = DIXModelChange.h; sourceTree = "<group>"; };
+		CC200000000000000000000A /* DIXModelChange.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DIXModelChange.m; sourceTree = "<group>"; };
 		AA1000000000000000000002 /* DiskInventoryXTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = DiskInventoryXTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		1058C7A7FEA54F5311CA2CBB /* Cocoa.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Cocoa.framework; path = /System/Library/Frameworks/Cocoa.framework; sourceTree = "<absolute>"; };
 		2A37F4C4FDCFA73011CA2CEA /* AppKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppKit.framework; path = /System/Library/Frameworks/AppKit.framework; sourceTree = "<absolute>"; };
@@ -412,6 +416,8 @@
 				CC2000000000000000000006 /* DIXSQLiteScanner.m */,
 				CC2000000000000000000007 /* DIXTreeMapSnapshot.h */,
 				CC2000000000000000000008 /* DIXTreeMapSnapshot.m */,
+				CC2000000000000000000009 /* DIXModelChange.h */,
+				CC200000000000000000000A /* DIXModelChange.m */,
 				CC100000000000000000000D /* DIXTableCellViews.h */,
 				CC100000000000000000000E /* DIXTableCellViews.m */,
 				CC100000000000000000000B /* RecentLocations.h */,
@@ -892,6 +898,7 @@
 				BB2000000000000000000012 /* DIXScanStore.m in Sources */,
 				BB2000000000000000000013 /* DIXSQLiteScanner.m in Sources */,
 				BB2000000000000000000015 /* DIXTreeMapSnapshot.m in Sources */,
+				BB2000000000000000000016 /* DIXModelChange.m in Sources */,
 				BB2000000000000000000003 /* FSItem.m in Sources */,
 				BB2000000000000000000004 /* FSItem-Utilities.m in Sources */,
 				BB2000000000000000000005 /* NSURL-Extensions.m in Sources */,
@@ -970,6 +977,7 @@
 				CD2000000000000000000002 /* DIXScanStore.m in Sources */,
 				CD2000000000000000000003 /* DIXSQLiteScanner.m in Sources */,
 				CD2000000000000000000004 /* DIXTreeMapSnapshot.m in Sources */,
+				CD2000000000000000000005 /* DIXModelChange.m in Sources */,
 );
 			runOnlyForDeploymentPostprocessing = 0;
 		};
