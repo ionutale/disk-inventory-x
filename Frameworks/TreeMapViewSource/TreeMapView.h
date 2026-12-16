@@ -91,6 +91,10 @@ typedef TMVItem* TMVCellId;
 /* Optional: text shown on large blocks. If not implemented, the framework
    falls back to the item's -displayName. Return nil/empty to hide the label. */
 - (NSString*) treeMapView: (TreeMapView*) view labelForItem: (id) item;
+/* Optional: return NO to exclude an item from user selection, activation
+   (keyboard/accessibility), and keyboard/VoiceOver item traversal. Non-selectable
+   items are still drawn and receive hover/tooltip handling. If not implemented,
+   all items with a non-nil item are selectable. */
 - (BOOL) treeMapView: (TreeMapView*) view shouldSelectItem: (id) item;
 - (void) treeMapView: (TreeMapView*) view willShowMenuForEvent: (NSEvent*) event;
 /* Optional: activate (select/zoom) an item from keyboard or accessibility. */
