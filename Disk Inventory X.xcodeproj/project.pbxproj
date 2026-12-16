@@ -21,6 +21,13 @@
 		CD1000000000000000000002 /* DirectoryScanner.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000004 /* DirectoryScanner.m */; };
 		CD1000000000000000000003 /* FileKindStatistic.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000002 /* FileKindStatistic.m */; };
 		CD1000000000000000000004 /* DirectoryScanner.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000004 /* DirectoryScanner.m */; };
+		CD2000000000000000000001 /* DIXNodeSnapshot.m in Sources */ = {isa = PBXBuildFile; fileRef = CC2000000000000000000002 /* DIXNodeSnapshot.m */; };
+		CD2000000000000000000002 /* DIXScanStore.m in Sources */ = {isa = PBXBuildFile; fileRef = CC2000000000000000000004 /* DIXScanStore.m */; };
+		CD2000000000000000000003 /* DIXSQLiteScanner.m in Sources */ = {isa = PBXBuildFile; fileRef = CC2000000000000000000006 /* DIXSQLiteScanner.m */; };
+		BB2000000000000000000011 /* DIXNodeSnapshot.m in Sources */ = {isa = PBXBuildFile; fileRef = CC2000000000000000000002 /* DIXNodeSnapshot.m */; };
+		BB2000000000000000000012 /* DIXScanStore.m in Sources */ = {isa = PBXBuildFile; fileRef = CC2000000000000000000004 /* DIXScanStore.m */; };
+		BB2000000000000000000013 /* DIXSQLiteScanner.m in Sources */ = {isa = PBXBuildFile; fileRef = CC2000000000000000000006 /* DIXSQLiteScanner.m */; };
+		BB2000000000000000000014 /* DIXSQLiteModelTests.m in Sources */ = {isa = PBXBuildFile; fileRef = AA1000000000000000000004 /* DIXSQLiteModelTests.m */; };
 		BB2000000000000000000001 /* DIXModelTests.m in Sources */ = {isa = PBXBuildFile; fileRef = AA1000000000000000000001 /* DIXModelTests.m */; };
 		BB2000000000000000000002 /* DIXTestStubs.m in Sources */ = {isa = PBXBuildFile; fileRef = AA1000000000000000000003 /* DIXTestStubs.m */; };
 		BB2000000000000000000003 /* FSItem.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB2FE097FA42B009EA2B6 /* FSItem.m */; };
@@ -146,6 +153,13 @@
 		CC1000000000000000000004 /* DirectoryScanner.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DirectoryScanner.m; sourceTree = "<group>"; };
 		AA1000000000000000000001 /* DIXModelTests.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DiskInventoryXTests/DIXModelTests.m; sourceTree = SOURCE_ROOT; };
 		AA1000000000000000000003 /* DIXTestStubs.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DiskInventoryXTests/DIXTestStubs.m; sourceTree = SOURCE_ROOT; };
+		AA1000000000000000000004 /* DIXSQLiteModelTests.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DiskInventoryXTests/DIXSQLiteModelTests.m; sourceTree = SOURCE_ROOT; };
+		CC2000000000000000000001 /* DIXNodeSnapshot.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = DIXNodeSnapshot.h; sourceTree = "<group>"; };
+		CC2000000000000000000002 /* DIXNodeSnapshot.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DIXNodeSnapshot.m; sourceTree = "<group>"; };
+		CC2000000000000000000003 /* DIXScanStore.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = DIXScanStore.h; sourceTree = "<group>"; };
+		CC2000000000000000000004 /* DIXScanStore.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DIXScanStore.m; sourceTree = "<group>"; };
+		CC2000000000000000000005 /* DIXSQLiteScanner.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = DIXSQLiteScanner.h; sourceTree = "<group>"; };
+		CC2000000000000000000006 /* DIXSQLiteScanner.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DIXSQLiteScanner.m; sourceTree = "<group>"; };
 		AA1000000000000000000002 /* DiskInventoryXTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = DiskInventoryXTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		1058C7A7FEA54F5311CA2CBB /* Cocoa.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Cocoa.framework; path = /System/Library/Frameworks/Cocoa.framework; sourceTree = "<absolute>"; };
 		2A37F4C4FDCFA73011CA2CEA /* AppKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppKit.framework; path = /System/Library/Frameworks/AppKit.framework; sourceTree = "<absolute>"; };
@@ -349,6 +363,7 @@
 			isa = PBXGroup;
 			children = (
 				AA1000000000000000000001 /* DIXModelTests.m */,
+				AA1000000000000000000004 /* DIXSQLiteModelTests.m */,
 				AA1000000000000000000003 /* DIXTestStubs.m */,
 			);
 			name = DiskInventoryXTests;
@@ -385,6 +400,12 @@
 		2A37F4AAFDCFA73011CA2CEA /* Disk Inventory X */ = {
 			isa = PBXGroup;
 			children = (
+				CC2000000000000000000001 /* DIXNodeSnapshot.h */,
+				CC2000000000000000000002 /* DIXNodeSnapshot.m */,
+				CC2000000000000000000003 /* DIXScanStore.h */,
+				CC2000000000000000000004 /* DIXScanStore.m */,
+				CC2000000000000000000005 /* DIXSQLiteScanner.h */,
+				CC2000000000000000000006 /* DIXSQLiteScanner.m */,
 				CC100000000000000000000D /* DIXTableCellViews.h */,
 				CC100000000000000000000E /* DIXTableCellViews.m */,
 				CC100000000000000000000B /* RecentLocations.h */,
@@ -859,7 +880,11 @@
 			buildActionMask = 2147483647;
 			files = (
 				BB2000000000000000000001 /* DIXModelTests.m in Sources */,
+				BB2000000000000000000014 /* DIXSQLiteModelTests.m in Sources */,
 				BB2000000000000000000002 /* DIXTestStubs.m in Sources */,
+				BB2000000000000000000011 /* DIXNodeSnapshot.m in Sources */,
+				BB2000000000000000000012 /* DIXScanStore.m in Sources */,
+				BB2000000000000000000013 /* DIXSQLiteScanner.m in Sources */,
 				BB2000000000000000000003 /* FSItem.m in Sources */,
 				BB2000000000000000000004 /* FSItem-Utilities.m in Sources */,
 				BB2000000000000000000005 /* NSURL-Extensions.m in Sources */,
@@ -934,6 +959,9 @@
 				CD1000000000000000000009 /* DirectoryDeleter.m in Sources */,
 				CD100000000000000000000B /* RecentLocations.m in Sources */,
 				CD100000000000000000000E /* DIXTableCellViews.m in Sources */,
+				CD2000000000000000000001 /* DIXNodeSnapshot.m in Sources */,
+				CD2000000000000000000002 /* DIXScanStore.m in Sources */,
+				CD2000000000000000000003 /* DIXSQLiteScanner.m in Sources */,
 );
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1118,6 +1146,7 @@
 				);
 				MACOSX_DEPLOYMENT_TARGET = 12.0;
 				OTHER_LDFLAGS = (
+					"-lsqlite3",
 					"-framework",
 					XCTest,
 					"-framework",
@@ -1151,6 +1180,7 @@
 				);
 				MACOSX_DEPLOYMENT_TARGET = 12.0;
 				OTHER_LDFLAGS = (
+					"-lsqlite3",
 					"-framework",
 					XCTest,
 					"-framework",
@@ -1189,6 +1219,7 @@
 				MARKETING_VERSION = 1.5.1;
 				ONLY_ACTIVE_ARCH = YES;
 				OTHER_LDFLAGS = (
+					"-lsqlite3",
 					"-framework",
 					Quartz,
 				);
@@ -1226,6 +1257,7 @@
 				MACOSX_DEPLOYMENT_TARGET = 12.0;
 				MARKETING_VERSION = 1.5.1;
 				OTHER_LDFLAGS = (
+					"-lsqlite3",
 					"-framework",
 					Quartz,
 				);
