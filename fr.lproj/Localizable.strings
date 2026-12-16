@@ -228,3 +228,8 @@
 
 /* scan progress with skipped/error counts */
 "%@: %@\n%llu files, %llu folders, %@ - %02llu:%02llu, %llu skipped, %llu errors" = "%@: %@\n%llu fichiers, %llu dossiers, %@ - %02llu:%02llu, %llu ignorés, %llu erreurs";
+
+/* sqlite treemap aggregate and loading strings */
+"%lu smaller items" = "%lu éléments plus petits";
+"%lu smaller items (%@)" = "%lu éléments plus petits (%@)";
+"Loading…" = "Chargement…";
