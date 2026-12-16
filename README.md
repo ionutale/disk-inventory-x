@@ -62,6 +62,23 @@ The app is produced at:
 build/DerivedData/Build/Products/Release/Disk Inventory X.app
 ```
 
+## Scan storage and memory
+
+Scanning stores the live folder/file tree in a temporary per-document SQLite
+database instead of keeping the full tree in RAM. This keeps memory use roughly
+bounded instead of growing with every scanned item. The app uses macOS's system
+`libsqlite3`, so no external SQLite dependency is required.
+
+The temporary database is created under the system temporary directory, one
+per open document, and is deleted when the document closes or the scan is
+cancelled or fails. It is a scratch store for the current session, not a
+persistent scan history or archive.
+
+Very large scans temporarily need scratch disk space proportional to the
+number of scanned items — roughly hundreds of MB for multi-million-file disks,
+depending on path lengths and indexes. Make sure the system temporary volume
+has sufficient free space when scanning large volumes.
+
 ## Continuous Integration and Releases
 
 The workflow in `.github/workflows/build.yml`:
