@@ -90,6 +90,25 @@ static BOOL DIXPathIsInsideTempScanRoot(NSString *path)
     return [standardized hasPrefix: prefix];
 }
 
+// Dedicated scan temp directories are direct UUID children of the app temp
+// scan root as created by DIXCreateTemporaryScanDirectoryURL. Nested or
+// shared directories under the same root are never removed.
+static BOOL DIXPathIsDedicatedTempScanDirectory(NSString *path)
+{
+    if ( [path length] == 0 )
+        return NO;
+    NSString *root = DIXTempScanRootPath();
+    NSString *standardized = [path stringByStandardizingPath];
+    NSString *parent = [standardized stringByDeletingLastPathComponent];
+    if ( ![parent isEqualToString: root] )
+        return NO;
+    NSString *name = [standardized lastPathComponent];
+    if ( [name length] == 0 )
+        return NO;
+    NSUUID *uuid = [[[NSUUID alloc] initWithUUIDString: name] autorelease];
+    return uuid != nil;
+}
+
 NSURL *DIXCreateTemporaryScanDirectoryURL(NSError **error)
 {
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -110,9 +129,40 @@ void DIXRemoveTempScanDirectory(NSURL *url)
     if ( url == nil || ![url isFileURL] )
         return;
     NSString *path = [[url path] stringByStandardizingPath];
-    if ( !DIXPathIsInsideTempScanRoot(path) )
+    if ( !DIXPathIsDedicatedTempScanDirectory(path) )
         return;
     [[NSFileManager defaultManager] removeItemAtPath: path error: NULL];
+}
+
+// Removes only this database's file and SQLite sidecars when they live inside
+// the application temp scan root, then removes the parent directory only if it
+// is a dedicated per-scan UUID directory and is now empty. Shared parent
+// directories, sibling files and non-temp paths are always left untouched.
+static void DIXRemoveScanDatabaseFilesInTempRoot(NSURL *databaseURL)
+{
+    if ( databaseURL == nil || ![databaseURL isFileURL] )
+        return;
+    NSString *databasePath = [[databaseURL path] stringByStandardizingPath];
+    if ( !DIXPathIsInsideTempScanRoot(databasePath) )
+        return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL isDirectory = NO;
+    if ( [fm fileExistsAtPath: databasePath isDirectory: &isDirectory] && !isDirectory )
+        [fm removeItemAtPath: databasePath error: NULL];
+    NSArray *sidecarSuffixes = @[ @"-wal", @"-shm", @"-journal" ];
+    for ( NSString *suffix in sidecarSuffixes )
+    {
+        NSString *sidecarPath = [databasePath stringByAppendingString: suffix];
+        if ( [fm fileExistsAtPath: sidecarPath isDirectory: &isDirectory] && !isDirectory )
+            [fm removeItemAtPath: sidecarPath error: NULL];
+    }
+    NSURL *parentURL = [databaseURL URLByDeletingLastPathComponent];
+    NSString *parentPath = [[parentURL path] stringByStandardizingPath];
+    if ( !DIXPathIsDedicatedTempScanDirectory(parentPath) )
+        return;
+    NSArray *remaining = [fm contentsOfDirectoryAtPath: parentPath error: NULL];
+    if ( remaining != nil && [remaining count] == 0 )
+        DIXRemoveTempScanDirectory(parentURL);
 }
 
 NSUInteger DIXCleanupStaleTempScanDirectories(NSTimeInterval maximumAge)
@@ -325,14 +375,6 @@ static void DIXStoreCasefoldFunction(sqlite3_context *context, int argumentCount
     [pool drain];
 }
 
-static int DIXStoreProgressCallback(void *context)
-{
-    DIXQueryToken *token = (DIXQueryToken *)context;
-    if ( token == nil )
-        return 0;
-    return [token isCancelled] ? 1 : 0;
-}
-
 static void DIXStoreSubtreeBounds(NSString *zoomedPath, NSString **outLower, NSString **outUpper)
 {
     NSString *lower = nil;
@@ -442,6 +484,10 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
     dispatch_queue_t _queue;
     sqlite3 *_db;
     BOOL _closed;
+    int32_t _closeRequested;
+    DIXQueryToken *_progressToken; // assigned; valid only while a SQLite step runs on _queue
+    NSLock *_stateLock;
+    NSMutableSet *_activeTokens;
     NSString *_rootPath;
     BOOL _metaUsePhysicalSize;
     BOOL _metaShowPackageContents;
@@ -449,6 +495,12 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
     NSMutableArray *_statementOrder;
 }
 - (void)closeAndDelete:(BOOL)deleteDatabase completion:(void (^)(void))completion;
+- (void)requestCloseForPendingOperations;
+- (void)registerActiveToken:(DIXQueryToken *)token;
+- (void)unregisterActiveToken:(DIXQueryToken *)token;
+- (BOOL)shouldInterruptProgress;
+- (BOOL)isTokenOrCloseCancelled:(DIXQueryToken *)token;
+- (BOOL)isClosedError:(NSError *)error;
 - (NSError *)errorWithCode:(DIXScanStoreErrorCode)code message:(NSString *)message;
 - (NSError *)cancelledError;
 - (NSError *)closedError;
@@ -477,6 +529,14 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                                                     error:(NSError **)error;
 @end
 
+static int DIXStoreProgressCallback(void *context)
+{
+    DIXScanStore *store = (DIXScanStore *)context;
+    if ( store == nil )
+        return 0;
+    return [store shouldInterruptProgress] ? 1 : 0;
+}
+
 @implementation DIXScanStore
 
 - (instancetype) initWithDatabaseURL: (NSURL *) url
@@ -489,10 +549,14 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
         _queue = dispatch_queue_create("com.derlien.DiskInventoryX.scan-store", attr);
         _db = NULL;
         _closed = NO;
+        _closeRequested = 0;
+        _progressToken = nil;
         _metaUsePhysicalSize = NO;
         _metaShowPackageContents = NO;
         _statementCache = [[NSMutableDictionary alloc] init];
         _statementOrder = [[NSMutableArray alloc] init];
+        _stateLock = [[NSLock alloc] init];
+        _activeTokens = [[NSMutableSet alloc] init];
     }
     return self;
 }
@@ -507,6 +571,8 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
     }
     [_statementCache release];
     [_statementOrder release];
+    [_stateLock release];
+    [_activeTokens release];
     [_databaseURL release];
     [_rootPath release];
     if ( _queue != NULL )
@@ -521,7 +587,54 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
 
 - (DIXQueryToken *) newQueryToken
 {
-    return [[[DIXQueryToken alloc] init] autorelease];
+    return [[DIXQueryToken alloc] init];
+}
+
+- (void) registerActiveToken: (DIXQueryToken *) token
+{
+    if ( token == nil )
+        return;
+    [_stateLock lock];
+    [_activeTokens addObject: token];
+    [_stateLock unlock];
+}
+
+- (void) unregisterActiveToken: (DIXQueryToken *) token
+{
+    if ( token == nil )
+        return;
+    [_stateLock lock];
+    [_activeTokens removeObject: token];
+    [_stateLock unlock];
+}
+
+- (void) requestCloseForPendingOperations
+{
+    __atomic_store_n(&_closeRequested, 1, __ATOMIC_RELEASE);
+    [_stateLock lock];
+    NSArray *tokens = [[_activeTokens allObjects] retain];
+    [_stateLock unlock];
+    for ( DIXQueryToken *token in tokens )
+        [token cancel];
+    [tokens release];
+}
+
+- (BOOL) isTokenOrCloseCancelled: (DIXQueryToken *) token
+{
+    if ( token != nil && [token isCancelled] )
+        return YES;
+    return __atomic_load_n(&_closeRequested, __ATOMIC_ACQUIRE) != 0;
+}
+
+- (BOOL) isClosedError: (NSError *) error
+{
+    return error != nil && [error.domain isEqualToString: DIXScanStoreErrorDomain] &&
+           error.code == DIXScanStoreErrorClosed;
+}
+
+- (BOOL) shouldInterruptProgress
+{
+    return [self isTokenOrCloseCancelled: _progressToken];
 }
 
 #pragma mark -----------------errors/connection-----------------------
@@ -705,14 +818,16 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
 
 - (void) beginProgressForToken: (DIXQueryToken *) token
 {
+    _progressToken = token;
     if ( _db != NULL )
-        sqlite3_progress_handler(_db, 1000, DIXStoreProgressCallback, token);
+        sqlite3_progress_handler(_db, 1000, DIXStoreProgressCallback, self);
 }
 
 - (void) endProgress
 {
     if ( _db != NULL )
         sqlite3_progress_handler(_db, 0, NULL, NULL);
+    _progressToken = nil;
 }
 
 - (DIXNodeSnapshot *) snapshotForNodeID: (DIXNodeID) nodeID
@@ -721,7 +836,13 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                                  token: (DIXQueryToken *) token
                                  error: (NSError **) error
 {
-    if ( token != nil && [token isCancelled] )
+    if ( _closed )
+    {
+        if ( error != NULL )
+            *error = [self closedError];
+        return nil;
+    }
+    if ( [self isTokenOrCloseCancelled: token] )
     {
         if ( error != NULL )
             *error = [self cancelledError];
@@ -747,7 +868,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
         snapshot = DIXStoreSnapshotFromRow(stmt, options, zoomedID, _rootPath);
     else if ( rc != SQLITE_DONE )
     {
-        if ( token != nil && [token isCancelled] )
+        if ( [self isTokenOrCloseCancelled: token] )
         {
             if ( error != NULL )
                 *error = [self cancelledError];
@@ -757,7 +878,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
     }
     [self endProgress];
     [self resetStatement: stmt];
-    if ( token != nil && [token isCancelled] )
+    if ( [self isTokenOrCloseCancelled: token] )
     {
         snapshot = nil;
         if ( error != NULL && *error == nil )
@@ -773,15 +894,27 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                   token: (DIXQueryToken *) token
              completion: (void (^)(DIXNodeSnapshot *snapshot, NSError *error)) completion
 {
+    [self fetchNodeWithID: nodeID options: options zoomedNodeID: DIXRootNodeID token: token completion: completion];
+}
+
+- (void) fetchNodeWithID: (DIXNodeID) nodeID
+                options: (DIXViewOptions) options
+           zoomedNodeID: (DIXNodeID) zoomedID
+                  token: (DIXQueryToken *) token
+             completion: (void (^)(DIXNodeSnapshot *snapshot, NSError *error)) completion
+{
+    [self registerActiveToken: token];
     dispatch_async(_queue, ^{
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         NSError *error = nil;
         DIXNodeSnapshot *snapshot = nil;
-        if ( token != nil && [token isCancelled] )
+        if ( _closed )
+            error = [self closedError];
+        else if ( [self isTokenOrCloseCancelled: token] )
             error = [self cancelledError];
         else
-            snapshot = [self snapshotForNodeID: nodeID options: options zoomedID: DIXRootNodeID token: token error: &error];
-        if ( token != nil && [token isCancelled] )
+            snapshot = [self snapshotForNodeID: nodeID options: options zoomedID: zoomedID token: token error: &error];
+        if ( ![self isClosedError: error] && [self isTokenOrCloseCancelled: token] )
         {
             snapshot = nil;
             error = [self cancelledError];
@@ -789,11 +922,14 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
         dispatch_async(dispatch_get_main_queue(), ^{
             if ( completion != nil )
             {
-                if ( token != nil && [token isCancelled] )
+                if ( [self isClosedError: error] )
+                    completion(nil, error);
+                else if ( [self isTokenOrCloseCancelled: token] )
                     completion(nil, [self cancelledError]);
                 else
                     completion(snapshot, error);
             }
+            [self unregisterActiveToken: token];
         });
         [pool drain];
     });
@@ -807,11 +943,14 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                         token: (DIXQueryToken *) token
                    completion: (void (^)(DIXNodePage *page, NSError *error)) completion
 {
+    [self registerActiveToken: token];
     dispatch_async(_queue, ^{
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         NSError *error = nil;
         DIXNodePage *page = nil;
-        if ( token != nil && [token isCancelled] )
+        if ( _closed )
+            error = [self closedError];
+        else if ( [self isTokenOrCloseCancelled: token] )
             error = [self cancelledError];
         else if ( ![self openDatabaseIfNeeded: &error] )
         {
@@ -842,7 +981,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                     }
                     else if ( rc != SQLITE_DONE )
                     {
-                        if ( token != nil && [token isCancelled] )
+                        if ( [self isTokenOrCloseCancelled: token] )
                             error = [self cancelledError];
                         else
                             error = [self sqlErrorWithContext: @"Checking parent node"];
@@ -851,7 +990,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                 }
                 [self resetStatement: parentStmt];
             }
-            if ( token != nil && [token isCancelled] )
+            if ( [self isTokenOrCloseCancelled: token] )
             {
                 error = [self cancelledError];
                 parentIsVisibleNode = NO;
@@ -896,7 +1035,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                                 break;
                             else
                             {
-                                if ( token != nil && [token isCancelled] )
+                                if ( [self isTokenOrCloseCancelled: token] )
                                     error = [self cancelledError];
                                 else
                                     error = [self sqlErrorWithContext: @"Fetching children"];
@@ -905,7 +1044,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                         }
                         [self endProgress];
                         [self resetStatement: stmt];
-                        if ( token != nil && [token isCancelled] )
+                        if ( [self isTokenOrCloseCancelled: token] )
                         {
                             error = [self cancelledError];
                             page = nil;
@@ -918,7 +1057,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                 }
             }
         }
-        if ( token != nil && [token isCancelled] )
+        if ( ![self isClosedError: error] && [self isTokenOrCloseCancelled: token] )
         {
             error = [self cancelledError];
             page = nil;
@@ -928,11 +1067,14 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
         dispatch_async(dispatch_get_main_queue(), ^{
             if ( completion != nil )
             {
-                if ( token != nil && [token isCancelled] )
+                if ( [self isClosedError: error] )
+                    completion([DIXNodePage pageWithRows: nil offset: offset hasMore: NO], error);
+                else if ( [self isTokenOrCloseCancelled: token] )
                     completion([DIXNodePage pageWithRows: nil offset: offset hasMore: NO], [self cancelledError]);
                 else
                     completion(page, error);
             }
+            [self unregisterActiveToken: token];
         });
         [pool drain];
     });
@@ -943,11 +1085,14 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                           token: (DIXQueryToken *) token
                      completion: (void (^)(DIXNodeSnapshot *snapshot, NSError *error)) completion
 {
+    [self registerActiveToken: token];
     dispatch_async(_queue, ^{
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         NSError *error = nil;
         DIXNodeSnapshot *snapshot = nil;
-        if ( token != nil && [token isCancelled] )
+        if ( _closed )
+            error = [self closedError];
+        else if ( [self isTokenOrCloseCancelled: token] )
             error = [self cancelledError];
         else if ( ![self openDatabaseIfNeeded: &error] )
         {
@@ -959,7 +1104,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
             DIXViewOptions lookupOptions = DIXViewOptionsMake(_metaUsePhysicalSize, _metaShowPackageContents);
             while ( [candidate length] > 0 )
             {
-                if ( token != nil && [token isCancelled] )
+                if ( [self isTokenOrCloseCancelled: token] )
                 {
                     error = [self cancelledError];
                     snapshot = nil;
@@ -987,7 +1132,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                 [self resetStatement: stmt];
                 if ( rc != SQLITE_DONE )
                 {
-                    if ( token != nil && [token isCancelled] )
+                    if ( [self isTokenOrCloseCancelled: token] )
                         error = [self cancelledError];
                     else
                         error = [self sqlErrorWithContext: @"Looking up path"];
@@ -1003,7 +1148,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                 candidate = parent;
             }
         }
-        if ( token != nil && [token isCancelled] )
+        if ( ![self isClosedError: error] && [self isTokenOrCloseCancelled: token] )
         {
             snapshot = nil;
             error = [self cancelledError];
@@ -1011,11 +1156,14 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
         dispatch_async(dispatch_get_main_queue(), ^{
             if ( completion != nil )
             {
-                if ( token != nil && [token isCancelled] )
+                if ( [self isClosedError: error] )
+                    completion(nil, error);
+                else if ( [self isTokenOrCloseCancelled: token] )
                     completion(nil, [self cancelledError]);
                 else
                     completion(snapshot, error);
             }
+            [self unregisterActiveToken: token];
         });
         [pool drain];
     });
@@ -1026,11 +1174,14 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                                      token: (DIXQueryToken *) token
                                 completion: (void (^)(NSArray<FileKindStatistic *> *stats, NSError *error)) completion
 {
+    [self registerActiveToken: token];
     dispatch_async(_queue, ^{
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         NSError *error = nil;
         NSArray *stats = nil;
-        if ( token != nil && [token isCancelled] )
+        if ( _closed )
+            error = [self closedError];
+        else if ( [self isTokenOrCloseCancelled: token] )
             error = [self cancelledError];
         else if ( ![self openDatabaseIfNeeded: &error] )
         {
@@ -1057,7 +1208,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                     }
                     else if ( rc != SQLITE_DONE )
                     {
-                        if ( token != nil && [token isCancelled] )
+                        if ( [self isTokenOrCloseCancelled: token] )
                             error = [self cancelledError];
                         else
                             error = [self sqlErrorWithContext: @"Fetching zoomed node"];
@@ -1066,7 +1217,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                 }
                 [self resetStatement: zoomedStmt];
             }
-            if ( token != nil && [token isCancelled] )
+            if ( [self isTokenOrCloseCancelled: token] )
             {
                 error = [self cancelledError];
                 stats = [NSArray array];
@@ -1115,7 +1266,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                                     break;
                                 else
                                 {
-                                    if ( token != nil && [token isCancelled] )
+                                    if ( [self isTokenOrCloseCancelled: token] )
                                         error = [self cancelledError];
                                     else
                                         error = [self sqlErrorWithContext: @"Fetching root kind statistics"];
@@ -1194,7 +1345,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                                     break;
                                 else
                                 {
-                                    if ( token != nil && [token isCancelled] )
+                                    if ( [self isTokenOrCloseCancelled: token] )
                                         error = [self cancelledError];
                                     else
                                         error = [self sqlErrorWithContext: @"Fetching subtree kind statistics"];
@@ -1206,11 +1357,11 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                         [self resetStatement: stmt];
                     }
                 }
-                if ( error == nil && !(token != nil && [token isCancelled]) )
+                if ( error == nil && !([self isTokenOrCloseCancelled: token]) )
                     stats = [NSArray arrayWithArray: result];
             }
         }
-        if ( token != nil && [token isCancelled] )
+        if ( ![self isClosedError: error] && [self isTokenOrCloseCancelled: token] )
         {
             error = [self cancelledError];
             stats = [NSArray array];
@@ -1220,11 +1371,14 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
         dispatch_async(dispatch_get_main_queue(), ^{
             if ( completion != nil )
             {
-                if ( token != nil && [token isCancelled] )
+                if ( [self isClosedError: error] )
+                    completion([NSArray array], error);
+                else if ( [self isTokenOrCloseCancelled: token] )
                     completion([NSArray array], [self cancelledError]);
                 else
                     completion(stats, error);
             }
+            [self unregisterActiveToken: token];
         });
         [pool drain];
     });
@@ -1241,11 +1395,14 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                                 token: (DIXQueryToken *) token
                            completion: (void (^)(DIXNodePage *page, NSError *error)) completion
 {
+    [self registerActiveToken: token];
     dispatch_async(_queue, ^{
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         NSError *error = nil;
         DIXNodePage *page = nil;
-        if ( token != nil && [token isCancelled] )
+        if ( _closed )
+            error = [self closedError];
+        else if ( [self isTokenOrCloseCancelled: token] )
             error = [self cancelledError];
         else if ( ![self openDatabaseIfNeeded: &error] )
         {
@@ -1276,7 +1433,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                     }
                     else if ( rc != SQLITE_DONE )
                     {
-                        if ( token != nil && [token isCancelled] )
+                        if ( [self isTokenOrCloseCancelled: token] )
                             error = [self cancelledError];
                         else
                             error = [self sqlErrorWithContext: @"Fetching zoomed node"];
@@ -1285,7 +1442,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                 }
                 [self resetStatement: zoomedStmt];
             }
-            if ( token != nil && [token isCancelled] )
+            if ( [self isTokenOrCloseCancelled: token] )
                 error = [self cancelledError];
             if ( error == nil && found && (zoomedFlags & DIXNodeFlagDirectory) != 0 )
             {
@@ -1402,7 +1559,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                                 break;
                             else
                             {
-                                if ( token != nil && [token isCancelled] )
+                                if ( [self isTokenOrCloseCancelled: token] )
                                     error = [self cancelledError];
                                 else
                                     error = [self sqlErrorWithContext: @"Fetching selection page"];
@@ -1411,7 +1568,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                         }
                         [self endProgress];
                         [self resetStatement: stmt];
-                        if ( token != nil && [token isCancelled] )
+                        if ( [self isTokenOrCloseCancelled: token] )
                         {
                             error = [self cancelledError];
                             page = nil;
@@ -1422,7 +1579,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                 }
             }
         }
-        if ( token != nil && [token isCancelled] )
+        if ( ![self isClosedError: error] && [self isTokenOrCloseCancelled: token] )
         {
             error = [self cancelledError];
             page = nil;
@@ -1432,11 +1589,14 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
         dispatch_async(dispatch_get_main_queue(), ^{
             if ( completion != nil )
             {
-                if ( token != nil && [token isCancelled] )
+                if ( [self isClosedError: error] )
+                    completion([DIXNodePage pageWithRows: nil offset: offset hasMore: NO], error);
+                else if ( [self isTokenOrCloseCancelled: token] )
                     completion([DIXNodePage pageWithRows: nil offset: offset hasMore: NO], [self cancelledError]);
                 else
                     completion(page, error);
             }
+            [self unregisterActiveToken: token];
         });
         [pool drain];
     });
@@ -1450,7 +1610,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                                         token: (DIXQueryToken *) token
                                         error: (NSError **) error
 {
-    if ( token != nil && [token isCancelled] )
+    if ( [self isTokenOrCloseCancelled: token] )
     {
         if ( error != NULL )
             *error = [self cancelledError];
@@ -1477,7 +1637,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
     [self beginProgressForToken: token];
     while ( true )
     {
-        if ( token != nil && [token isCancelled] )
+        if ( [self isTokenOrCloseCancelled: token] )
         {
             cancelled = YES;
             break;
@@ -1495,7 +1655,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
             break;
         else
         {
-            if ( token != nil && [token isCancelled] )
+            if ( [self isTokenOrCloseCancelled: token] )
                 cancelled = YES;
             else
                 localError = [self sqlErrorWithContext: @"Fetching tree-map children"];
@@ -1504,7 +1664,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
     }
     [self endProgress];
     [self resetStatement: stmt];
-    if ( token != nil && [token isCancelled] )
+    if ( [self isTokenOrCloseCancelled: token] )
         cancelled = YES;
     if ( cancelled )
     {
@@ -1543,6 +1703,25 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
     unsigned long long otherSize = 0;
     if ( showFree || showOther )
     {
+        // Legacy behavior computes other space against the document root's
+        // total size, even when the treemap is zoomed into a subfolder.
+        unsigned long long documentRootSize = rootSnapshot.sizeValue;
+        if ( showOther && rootID != DIXRootNodeID )
+        {
+            NSError *rootError = nil;
+            DIXNodeSnapshot *documentRootSnapshot = [self snapshotForNodeID: DIXRootNodeID
+                                                                    options: options.viewOptions
+                                                                   zoomedID: DIXRootNodeID
+                                                                      token: token
+                                                                      error: &rootError];
+            if ( documentRootSnapshot == nil )
+            {
+                if ( error != NULL )
+                    *error = rootError != nil ? rootError : [self cancelledError];
+                return nil;
+            }
+            documentRootSize = documentRootSnapshot.sizeValue;
+        }
         NSString *rootPath = _rootPath != nil ? _rootPath : rootSnapshot.path;
         NSURL *rootURL = [NSURL fileURLWithPath: rootPath != nil ? rootPath : @""];
         NSNumber *totalCapacity = nil;
@@ -1554,9 +1733,8 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
         {
             unsigned long long totalValue = [totalCapacity unsignedLongLongValue];
             unsigned long long availableValue = [availableCapacity unsignedLongLongValue];
-            unsigned long long rootSize = rootSnapshot.sizeValue;
-            unsigned long long availableAboveRoot = (totalValue > rootSize && (totalValue - rootSize) > availableValue)
-                ? totalValue - rootSize - availableValue : 0;
+            unsigned long long availableAboveRoot = (totalValue > documentRootSize && (totalValue - documentRootSize) > availableValue)
+                ? totalValue - documentRootSize - availableValue : 0;
             freeSize = showFree ? availableValue : 0;
             otherSize = showOther ? availableAboveRoot : 0;
         }
@@ -1593,7 +1771,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
         BOOL aborted = NO;
         while ( stackCount > 0 )
         {
-            if ( token != nil && [token isCancelled] )
+            if ( [self isTokenOrCloseCancelled: token] )
             {
                 if ( error != NULL )
                     *error = [self cancelledError];
@@ -1635,7 +1813,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                     break;
                 }
             }
-            if ( token != nil && [token isCancelled] )
+            if ( [self isTokenOrCloseCancelled: token] )
             {
                 if ( error != NULL )
                     *error = [self cancelledError];
@@ -1741,7 +1919,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
             return nil;
     }
 
-    if ( token != nil && [token isCancelled] )
+    if ( [self isTokenOrCloseCancelled: token] )
     {
         if ( error != NULL )
             *error = [self cancelledError];
@@ -1792,11 +1970,14 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                                  token: (DIXQueryToken *) token
                             completion: (void (^)(DIXTreeMapSnapshot *snapshot, NSError *error)) completion
 {
+    [self registerActiveToken: token];
     dispatch_async(_queue, ^{
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         NSError *error = nil;
         DIXTreeMapSnapshot *snapshot = nil;
-        if ( token != nil && [token isCancelled] )
+        if ( _closed )
+            error = [self closedError];
+        else if ( [self isTokenOrCloseCancelled: token] )
             error = [self cancelledError];
         else if ( ![self openDatabaseIfNeeded: &error] )
         {
@@ -1809,7 +1990,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
                                                          token: token
                                                          error: &error];
         }
-        if ( token != nil && [token isCancelled] )
+        if ( ![self isClosedError: error] && [self isTokenOrCloseCancelled: token] )
         {
             snapshot = nil;
             error = [self cancelledError];
@@ -1817,11 +1998,14 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
         dispatch_async(dispatch_get_main_queue(), ^{
             if ( completion != nil )
             {
-                if ( token != nil && [token isCancelled] )
+                if ( [self isClosedError: error] )
+                    completion(nil, error);
+                else if ( [self isTokenOrCloseCancelled: token] )
                     completion(nil, [self cancelledError]);
                 else
                     completion(snapshot, error);
             }
+            [self unregisterActiveToken: token];
         });
         [pool drain];
     });
@@ -1841,6 +2025,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
 
 - (void) closeAndDelete: (BOOL) deleteDatabase completion: (void (^)(void)) completion
 {
+    [self requestCloseForPendingOperations];
     NSURL *databaseURL = [_databaseURL retain];
     dispatch_async(_queue, ^{
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
@@ -1857,10 +2042,7 @@ static DIXTreeMapBuildItem *DIXTreeMapBuildItemCreate(DIXNodeSnapshot *snapshot,
             _closed = YES;
         }
         if ( deleteDatabase && databaseURL != nil )
-        {
-            NSURL *directoryURL = [databaseURL URLByDeletingLastPathComponent];
-            DIXRemoveTempScanDirectory(directoryURL);
-        }
+            DIXRemoveScanDatabaseFilesInTempRoot(databaseURL);
         dispatch_async(dispatch_get_main_queue(), ^{
             if ( completion != nil )
                 completion();

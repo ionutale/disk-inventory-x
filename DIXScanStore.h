@@ -122,8 +122,9 @@ extern NSString * const DIXScanSchemaV1SQL;
 NSURL *DIXCreateTemporaryScanDirectoryURL(NSError **error);
 
 // Safely removes a scan temp directory created by
-// DIXCreateTemporaryScanDirectoryURL. Ignores nil/missing paths and refuses to
-// delete paths outside the application's temp scan root.
+// DIXCreateTemporaryScanDirectoryURL. Ignores nil/missing paths and refuses
+// paths that are not dedicated per-scan UUID directories directly under the
+// application's temp scan root.
 void DIXRemoveTempScanDirectory(NSURL *url);
 
 // Removes scan temp directories under the application's temp scan root whose
@@ -140,12 +141,22 @@ NSString *DIXTempScanRootPath(void);
 // completing with an empty result and/or NSError (domain DIXScanStoreErrorDomain).
 @interface DIXScanStore : NSObject
 
-// Returns an autoreleased query token.
+// Returns a retained (+1) query token; the caller owns and must release it.
 - (DIXQueryToken *)newQueryToken;
 - (instancetype)initWithDatabaseURL: (NSURL *) url;
 
+// Fetches a node snapshot using the document root (id 1) as the package
+// visibility context. Use the zoomedNodeID variant below to fetch a snapshot
+// whose effective package childCount follows a specific zoomed root (e.g. a
+// package being zoomed into while showPackageContents is off).
 - (void)fetchNodeWithID: (DIXNodeID) nodeID
                 options: (DIXViewOptions) options
+                  token: (DIXQueryToken *) token
+             completion: (void (^)(DIXNodeSnapshot *snapshot, NSError *error)) completion;
+
+- (void)fetchNodeWithID: (DIXNodeID) nodeID
+                options: (DIXViewOptions) options
+           zoomedNodeID: (DIXNodeID) zoomedID
                   token: (DIXQueryToken *) token
              completion: (void (^)(DIXNodeSnapshot *snapshot, NSError *error)) completion;
 
@@ -184,9 +195,11 @@ NSString *DIXTempScanRootPath(void);
                                  token: (DIXQueryToken *) token
                             completion: (void (^)(DIXTreeMapSnapshot *snapshot, NSError *error)) completion;
 
-// Drains the serial queue and closes the connection. Close-and-delete only
-// removes the dedicated scan temp directory created under the app temp scan
-// root; paths outside that root are never removed.
+// Cancels queued/in-flight operations, drains the serial queue and closes the
+// connection. Close-and-delete only removes this database's files (and its
+// dedicated UUID temp directory when empty) under the app temp scan root;
+// paths outside that root and shared/non-dedicated parent directories are
+// never removed.
 - (void)closeWithCompletion: (void (^)(void)) completion;
 - (void)closeAndDeleteDatabaseWithCompletion: (void (^)(void)) completion;
 
