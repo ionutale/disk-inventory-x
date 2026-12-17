@@ -233,3 +233,13 @@
 "%lu smaller items" = "%lu éléments plus petits";
 "%lu smaller items (%@)" = "%lu éléments plus petits (%@)";
 "Loading…" = "Chargement…";
+
+/* sqlite async model errors */
+"Query cancelled" = "Requête annulée";
+"Scan database is unavailable" = "La base de données d'analyse n'est pas disponible";
+"Scan failed" = "L'analyse a échoué";
+"Scan store is closed" = "Le stockage d'analyse est fermé";
+"Unable to create scan database" = "Impossible de créer la base de données d'analyse";
+"Unable to create scan database directory" = "Impossible de créer le répertoire de base de données d'analyse";
+"Unable to open scan database" = "Impossible d'ouvrir la base de données d'analyse";
+"Unknown" = "Inconnu";

@@ -233,3 +233,13 @@
 "%lu smaller items" = "%lu smaller items";
 "%lu smaller items (%@)" = "%lu smaller items (%@)";
 "Loading…" = "Loading…";
+
+/* sqlite async model errors */
+"Query cancelled" = "Query cancelled";
+"Scan database is unavailable" = "Scan database is unavailable";
+"Scan failed" = "Scan failed";
+"Scan store is closed" = "Scan store is closed";
+"Unable to create scan database" = "Unable to create scan database";
+"Unable to create scan database directory" = "Unable to create scan database directory";
+"Unable to open scan database" = "Unable to open scan database";
+"Unknown" = "Unknown";
