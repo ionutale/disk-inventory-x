@@ -362,22 +362,22 @@ static void DIXHideMenuItemWithAction(NSMenu *menu, SEL action)
 	unsigned i;
 	for ( i = 0; i < [zoomStack count]; i++ )
 	{
-		FSItem *fsItem = nil;
+		DIXNodeSnapshot *snapshot = nil;
 		if ( i == 0 )
-			fsItem = [doc rootItem];
+			snapshot = [doc rootItem];
 		else
-			fsItem = [zoomStack objectAtIndex: i-1];
+			snapshot = [zoomStack objectAtIndex: i-1];
 		
 		if ( i >= ((unsigned) [zoomStackMenu numberOfItems]) )
 			[zoomStackMenu addItem: [[[NSMenuItem alloc] init] autorelease]];
 		
 		NSMenuItem *menuItem = [zoomStackMenu itemAtIndex: i];
 		
-		[menuItem setTitle: [fsItem displayName]];
+		[menuItem setTitle: [snapshot displayName]];
 		if ( i > 0 ) //no tooltip for first item as the tooltip is the same as the title
-			[menuItem setToolTip: [fsItem displayPath]];
-		[menuItem setImage: [fsItem iconWithSize: 16]];
-		[menuItem setRepresentedObject: fsItem];
+			[menuItem setToolTip: [snapshot displayPath]];
+		[menuItem setImage: [snapshot iconWithSize: 16]];
+		[menuItem setRepresentedObject: snapshot];
 		[menuItem setTarget: nil];
 		[menuItem setAction: @selector(zoomOutTo:)];
 	}

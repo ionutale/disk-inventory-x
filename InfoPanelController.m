@@ -15,6 +15,7 @@
 
 #import "InfoPanelController.h"
 #import "DIXFileInfoView.h"
+#import "DIXNodeSnapshot.h"
 
 @implementation InfoPanelController
 
@@ -83,11 +84,11 @@
 	return _infoPanel;
 }
 
-- (void) showPanelWithFSItem: (FSItem*) fsItem
+- (void) showPanelWithNode: (DIXNodeSnapshot*) node
 {
 	[self showPanel];
 	
-	if ( fsItem == nil || [fsItem fileURL] == nil)
+	if ( node == nil || [node fileURL] == nil )
 	{
 		[_displayNameTextField setStringValue: @""];
 		[_iconImageView setImage: nil];
@@ -95,12 +96,12 @@
 		[_infoView setURL: nil];
 	}
 	else if ( [_infoView URL] == nil
-             || ![[fsItem fileURL] isEqualToURL: [_infoView URL]] )
+             || ![[node fileURL] isEqualToURL: [_infoView URL]] )
 	{
-		[_displayNameTextField setStringValue: [fsItem displayName]];
-		[_iconImageView setImage: [fsItem iconWithSize: 32]];
+		[_displayNameTextField setStringValue: [node displayName]];
+		[_iconImageView setImage: [node iconWithSize: 32]];
         
-        [_infoView setURL: [fsItem fileURL]];
+        [_infoView setURL: [node fileURL]];
 	}
 }
 

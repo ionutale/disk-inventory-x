@@ -1,5 +1,5 @@
 #import <Cocoa/Cocoa.h>
-#import "FSItem.h"
+#import "DIXNodeSnapshot.h"
 #import "FileTypeColors.h"
 #import "InfoPanelController.h"
 #import "LoadingPanelController.h"
@@ -14,7 +14,6 @@ BOOL g_testCancelLoadingPanel = NO;
 - (BOOL) panelIsVisible { return NO; }
 - (void) showPanel {}
 - (void) hidePanel {}
-- (void) showPanelWithFSItem: (FSItem *) fsItem {}
 - (void) showPanelWithNode: (DIXNodeSnapshot *) node {}
 - (NSWindow *) panel { return nil; }
 @end
@@ -45,7 +44,7 @@ BOOL g_testCancelLoadingPanel = NO;
         shared = [[self alloc] init];
     return shared;
 }
-- (NSColor *) colorForItem: (FSItem *) item { return [self colorForKind: [item kindName]]; }
+- (NSColor *) colorForNode: (DIXNodeSnapshot *) node { return [self colorForKind: [node kindName]]; }
 - (NSColor *) colorForKind: (NSString *) kind { return [NSColor blackColor]; }
 - (void) reset {}
 @end

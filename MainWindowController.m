@@ -18,18 +18,77 @@
 #import "InfoPanelController.h"
 #import "Timing.h"
 #import <TreeMapView/TreeMapView.h>
-#import "FSItem-Utilities.h"
+#import "DIXTreeMapSnapshot.h"
+#import "DIXSQLiteScanner.h"
 #import "FileSizeTransformer.h"
 #import "AppsForItem.h"
 #import "NSURL-Extensions.h"
 #import <dispatch/dispatch.h>
-#import "DirectoryScanner.h"
 #import "DirectoryDeleter.h"
 #import <Quartz/Quartz.h>
+#import <objc/runtime.h>
+
+static BOOL DIXSnapshotsEqual(DIXNodeSnapshot *first, DIXNodeSnapshot *second)
+{
+    if ( first == second )
+        return YES;
+    if ( first == nil || second == nil )
+        return NO;
+    return [first isEqual: second];
+}
+
+static BOOL DIXSnapshotExists(DIXNodeSnapshot *snapshot)
+{
+    if ( snapshot == nil || [snapshot isSpecialItem] )
+        return NO;
+    NSString *path = [snapshot path];
+    return [path length] > 0 && [[NSFileManager defaultManager] fileExistsAtPath: path];
+}
+
+static id DIXCurrentTreeMapSnapshot(TreeMapView *view)
+{
+    if ( view == nil )
+        return nil;
+    id dataSource = [view valueForKey: @"dataSource"];
+    if ( dataSource == nil )
+        return nil;
+    SEL snapshotSelector = NSSelectorFromString(@"currentSnapshot");
+    if ( [dataSource respondsToSelector: snapshotSelector] )
+        return [dataSource performSelector: snapshotSelector];
+    Ivar ivar = class_getInstanceVariable(object_getClass(dataSource), "_currentSnapshot");
+    if ( ivar != NULL )
+        return object_getIvar(dataSource, ivar);
+    return nil;
+}
+
+static DIXTreeMapNode *DIXFindTreeMapNodeForSnapshot(id dataSource, TreeMapView *view, id item, DIXNodeSnapshot *target, NSUInteger depth)
+{
+    if ( depth > 64 )
+        return nil;
+    if ( [item isKindOfClass: [DIXTreeMapNode class]] )
+    {
+        DIXTreeMapNode *node = (DIXTreeMapNode *)item;
+        if ( DIXSnapshotsEqual([node snapshot], target) )
+            return node;
+    }
+    if ( dataSource == nil || ![dataSource respondsToSelector: @selector(treeMapView:numberOfChildrenOfItem:)] )
+        return nil;
+    unsigned count = [dataSource treeMapView: view numberOfChildrenOfItem: item];
+    for ( unsigned i = 0; i < count; i++ )
+    {
+        id child = [dataSource treeMapView: view child: i ofItem: item];
+        if ( child == nil )
+            continue;
+        DIXTreeMapNode *found = DIXFindTreeMapNodeForSnapshot(dataSource, view, child, target, depth + 1);
+        if ( found != nil )
+            return found;
+    }
+    return nil;
+}
 
 @interface DIXTrashOutcome : NSObject
 {
-    FSItem *_item;
+    DIXNodeSnapshot *_item;
     BOOL _success;
     NSURL *_newURL;
     NSError *_error;
@@ -37,14 +96,14 @@
     BOOL _partialDeletion;
     BOOL _cancelled;
 }
-@property (nonatomic, retain) FSItem *item;
+@property (nonatomic, retain) DIXNodeSnapshot *item;
 @property (nonatomic, assign) BOOL success;
 @property (nonatomic, retain) NSURL *newURL;
 @property (nonatomic, retain) NSError *error;
 @property (nonatomic, assign) unsigned long long deletedCount;
 @property (nonatomic, assign) BOOL partialDeletion;
 @property (nonatomic, assign) BOOL cancelled;
-- (id) initWithItem: (FSItem *) item success: (BOOL) success newURL: (NSURL *) newURL error: (NSError *) error;
+- (id) initWithItem: (DIXNodeSnapshot *) item success: (BOOL) success newURL: (NSURL *) newURL error: (NSError *) error;
 @end
 
 @implementation DIXTrashOutcome
@@ -56,7 +115,7 @@
 @synthesize partialDeletion = _partialDeletion;
 @synthesize cancelled = _cancelled;
 
-- (id) initWithItem: (FSItem *) item success: (BOOL) success newURL: (NSURL *) newURL error: (NSError *) error
+- (id) initWithItem: (DIXNodeSnapshot *) item success: (BOOL) success newURL: (NSURL *) newURL error: (NSError *) error
 {
     self = [super init];
     if ( self != nil )
@@ -82,7 +141,9 @@
 - (void) setupScanIssuesAccessory;
 - (void) updateScanIssuesUI;
 - (void) showScanIssues: (id) sender;
+- (void) presentScanIssuesWithErrors: (NSArray *) errors skipped: (NSArray *) skipped;
 - (void) scanErrorsChanged: (NSNotification *) notification;
+- (void) zoomedItemChanged: (NSNotification *) notification;
 - (NSArray *) selectedTrashableItemsInDocument: (FileSystemDoc *) doc;
 - (BOOL) urlResidesInTrash: (NSURL *) url;
 - (void) revealInTrashURL: (NSURL *) url;
@@ -95,6 +156,15 @@
 
 @interface MainWindowController(Private)
 - (void) moveToTrashSheetDidDismiss: (NSWindow*) sheet returnCode: (int) returnCode contextInfo: (void*) contextInfo;
+- (NSArray *) treeMapPathForSnapshot: (DIXNodeSnapshot *) target;
+- (void) refreshPartialItems: (NSArray *) partialItems atIndex: (NSUInteger) index completion: (void (^)(void)) completion;
+- (void) presentBulkMoveToTrashAlertWithFailures: (NSArray *) failures
+                                successfulCount: (NSUInteger) successfulCount
+                           locallyTrashedCount: (NSUInteger) locallyTrashedCount
+                       permanentlyDeletedCount: (NSUInteger) permanentlyDeletedCount
+                                    wasCancelled: (BOOL) wasCancelled
+                                  remainingTotal: (NSUInteger) remainingTotal
+                                       revealURL: (NSURL *) revealURL;
 
 @end
 
@@ -320,6 +390,10 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
                                              selector: @selector(appsCacheDidUpdate:)
                                                  name: AppsForItemCacheDidUpdateNotification
                                                object: nil];
+    [[NSNotificationCenter defaultCenter] addObserver: self
+                                             selector: @selector(zoomedItemChanged:)
+                                                 name: ZoomedItemChangedNotification
+                                               object: nil];
     [self removeTreeMapDoubleClickMonitor];
     __block MainWindowController *weakSelf = self;
     _treeMapDoubleClickMonitor = [[NSEvent addLocalMonitorForEventsMatchingMask: NSEventMaskLeftMouseDown
@@ -338,12 +412,23 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
                 if ( NSPointInRect(point, [strongSelf->_treeMapView bounds]) )
                 {
                     TMVCellId cell = [strongSelf->_treeMapView cellIdByPoint: point inViewCoords: YES];
-                    FSItem *item = cell != nil ? [strongSelf->_treeMapView itemByCellId: cell] : nil;
+                    id rawItem = cell != nil ? [strongSelf->_treeMapView itemByCellId: cell] : nil;
+                    DIXTreeMapNode *node = [rawItem isKindOfClass: [DIXTreeMapNode class]] ? (DIXTreeMapNode *)rawItem : nil;
+                    DIXNodeSnapshot *item = [node snapshot];
+                    DIXTreeMapNode *targetNode = nil;
+                    if ( item != nil && ![item isSpecialItem]
+                         && node != nil && ![node isSynthetic] && ![node isAggregate] && ![node isPlaceholder] )
+                    {
+                        targetNode = [item isFolder] ? node : [node parent];
+                    }
+                    DIXNodeSnapshot *zoomTarget = [targetNode snapshot];
+                    BOOL targetIsRealFolder = targetNode != nil
+                        && ![targetNode isSynthetic] && ![targetNode isAggregate] && ![targetNode isPlaceholder]
+                        && zoomTarget != nil && ![zoomTarget isSpecialItem] && [zoomTarget isFolder];
                     FileSystemDoc *document = [strongSelf document];
-                    FSItem *zoomTarget = [item isFolder] ? item : [item parent];
-                    if ( item != nil && ![item isSpecialItem] && zoomTarget != nil
-                         && [zoomTarget isFolder] && zoomTarget != [document zoomedItem]
-                         && zoomTarget != [document rootItem] )
+                    if ( item != nil && ![item isSpecialItem] && targetIsRealFolder && document != nil
+                         && !DIXSnapshotsEqual(zoomTarget, [document zoomedItem])
+                         && !DIXSnapshotsEqual(zoomTarget, [document rootItem]) )
                     {
                         [document setSelectedItem: zoomTarget];
                         [document zoomIntoItem: zoomTarget];
@@ -489,11 +574,36 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
     [self updateScanIssuesUI];
 }
 
+- (void) zoomedItemChanged: (NSNotification *) notification
+{
+    if ( [self window] != nil )
+        [self synchronizeWindowTitleWithDocumentName];
+}
+
 - (void) showScanIssues: (id) sender
 {
     FileSystemDoc *doc = [self document];
-    NSArray *errors = [doc scanErrors];
-    NSArray *skipped = [doc scanSkippedPaths];
+    if ( doc == nil )
+        return;
+    NSUInteger generation = [doc generation];
+    [doc fetchScanErrorsWithCompletion: ^(NSArray<DIXScanErrorEntry *> *errors, NSError *error) {
+        (void)error;
+        if ( generation != [doc generation] )
+            return;
+        [doc fetchSkippedPathsWithCompletion: ^(NSArray<NSString *> *skipped, NSError *skipError) {
+            (void)skipError;
+            if ( generation != [doc generation] )
+                return;
+            [self presentScanIssuesWithErrors: errors ?: @[] skipped: skipped ?: @[]];
+        }];
+    }];
+}
+
+- (void) presentScanIssuesWithErrors: (NSArray *) errors skipped: (NSArray *) skipped
+{
+    NSWindow *window = [self window];
+    if ( window == nil )
+        return;
     if ( [errors count] == 0 && [skipped count] == 0 )
         return;
     
@@ -503,7 +613,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
     NSUInteger shown = 0;
     NSUInteger totalIssues = [errors count] + [skipped count];
     BOOL truncated = NO;
-    for ( ScanErrorEntry *entry in errors )
+    for ( DIXScanErrorEntry *entry in errors )
     {
         if ( shown >= 25 )
         {
@@ -530,7 +640,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
         [details appendFormat: NSLocalizedString(@"\n... and %lu more", @""), (unsigned long)(totalIssues - shown)];
     alert.informativeText = details;
     [alert addButtonWithTitle: NSLocalizedString(@"OK", @"")];
-    [alert beginSheetModalForWindow: [self window] completionHandler: nil];
+    [alert beginSheetModalForWindow: window completionHandler: nil];
 }
 
 - (BOOL) isKindStatisticsPanelVisible
@@ -576,7 +686,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 	OBPRECONDITION( [sender isKindOfClass: [NSMenuItem class]] );
 	NSMenuItem *menuItem = (NSMenuItem*) sender;
 	
-	FSItem *selectedItem = [(FileSystemDoc*)[self document] selectedItem];
+	DIXNodeSnapshot *selectedItem = [(FileSystemDoc*)[self document] selectedItem];
 	NSURL *appURL = [menuItem representedObject];
 	
 	if ( appURL == nil )
@@ -587,7 +697,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 
 - (IBAction) zoomIn:(id)sender
 {
-    FSItem *selectedItem = [(FileSystemDoc*)[self document] selectedItem];
+    DIXNodeSnapshot *selectedItem = [(FileSystemDoc*)[self document] selectedItem];
 
     if ( selectedItem != nil && [selectedItem isFolder] )
     {
@@ -601,9 +711,9 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 {
     FileSystemDoc *doc = [self document];
     
-    FSItem *currentZoomedItem = [doc zoomedItem];
+    DIXNodeSnapshot *currentZoomedItem = [doc zoomedItem];
 
-    if ( currentZoomedItem != [doc rootItem] )
+    if ( !DIXSnapshotsEqual(currentZoomedItem, [doc rootItem]) )
     {
         [doc zoomOutOneStep];
 
@@ -616,12 +726,13 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 - (IBAction) zoomOutTo:(id)sender
 {
     FileSystemDoc *doc = [self document];
-	FSItem *item = [sender representedObject];
+	DIXNodeSnapshot *item = [sender representedObject];
 	
-	OBPRECONDITION( [doc rootItem] == [item root] );
-	OBPRECONDITION( [[doc zoomStack] indexOfObjectIdenticalTo: item] != NSNotFound );
+	OBPRECONDITION( item == nil
+                   || DIXSnapshotsEqual(item, [doc rootItem])
+                   || [[doc zoomStack] indexOfObject: item] != NSNotFound );
 	
-    FSItem *currentZoomedItem = [doc zoomedItem];
+    DIXNodeSnapshot *currentZoomedItem = [doc zoomedItem];
 		
 	[doc zoomOutToItem: item];
 	
@@ -632,32 +743,35 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 
 - (IBAction) showInFinder:(id)sender
 {
-    FSItem *selectedItem = [(FileSystemDoc*)[self document] selectedItem];
+    DIXNodeSnapshot *selectedItem = [(FileSystemDoc*)[self document] selectedItem];
 
-    if ( selectedItem != nil && [selectedItem exists] )
+    if ( selectedItem != nil && DIXSnapshotExists(selectedItem) )
         [[NSWorkspace sharedWorkspace] selectFile: [selectedItem path] inFileViewerRootedAtPath: @""];
 }
 
 - (IBAction) refresh:(id)sender
 {
 	FileSystemDoc *doc = [self document];
-    FSItem *selectedItem = [doc selectedItem];
+    DIXNodeSnapshot *selectedItem = [doc selectedItem];
 	
 	if ( selectedItem == nil )
 		return;
 	
-	[doc refreshItem: selectedItem];
-	
-	//the zoomed item might have changed
-	[self synchronizeWindowTitleWithDocumentName];
+	[doc refreshItem: selectedItem completion: ^(BOOL changed) {
+        (void)changed;
+		//the zoomed item might have changed
+		[self synchronizeWindowTitleWithDocumentName];
+	}];
 }	
 
 - (IBAction) refreshAll:(id)sender
 {
-	[[self document] refreshItem: nil];
-	
-	//the zoomed item might have changed
-	[self synchronizeWindowTitleWithDocumentName];
+	FileSystemDoc *doc = [self document];
+	[doc refreshItem: nil completion: ^(BOOL changed) {
+        (void)changed;
+		//the zoomed item might have changed
+		[self synchronizeWindowTitleWithDocumentName];
+	}];
 }	
 
 - (BOOL) urlResidesInTrash: (NSURL *) url
@@ -683,19 +797,19 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
     NSWindow *window = [self window];
     if ( window.firstResponder == _filesOutlineView )
     {
-        for ( FSItem *item in [_filesOutlineView selectedItems] )
+        for ( DIXNodeSnapshot *item in [_filesOutlineView selectedItems] )
             [candidates addObject: item];
     }
     if ( [candidates count] == 0 )
     {
-        FSItem *selected = [doc selectedItem];
+        DIXNodeSnapshot *selected = [doc selectedItem];
         if ( selected != nil )
             [candidates addObject: selected];
     }
     NSMutableArray *valid = [NSMutableArray array];
-    for ( FSItem *item in candidates )
+    for ( DIXNodeSnapshot *item in candidates )
     {
-        if ( item == nil || item == [doc zoomedItem] || [item isSpecialItem] )
+        if ( item == nil || DIXSnapshotsEqual(item, [doc zoomedItem]) || [item isSpecialItem] )
             continue;
         NSURL *url = [item fileURL];
         if ( url == nil )
@@ -706,9 +820,10 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
         if ( [self urlResidesInTrash: url] )
             continue;
         BOOL overlaps = NO;
-        for ( FSItem *other in valid )
+        for ( DIXNodeSnapshot *other in valid )
         {
-            if ( item == other || [item isDescendantOf: other] || [other isDescendantOf: item] )
+            if ( DIXSnapshotsEqual(item, other)
+                 || [item isDescendantOfSnapshot: other] || [other isDescendantOfSnapshot: item] )
             {
                 overlaps = YES;
                 break;
@@ -722,6 +837,8 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 
 - (IBAction) moveToTrash:(id)sender
 {
+    if ( _trashOperationInProgress )
+        return;
 	FileSystemDoc *doc = [self document];
     NSArray *items = [self selectedTrashableItemsInDocument: doc];
 	if ( [items count] == 0 )
@@ -734,7 +851,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
     NSMutableArray *pendingURLs = [NSMutableArray array];
     NSMutableArray *pendingFlags = [NSMutableArray array];
     NSUInteger nonLocalCount = 0;
-    for ( FSItem *item in items )
+    for ( DIXNodeSnapshot *item in items )
     {
         NSURL *url = [item fileURL];
         [pendingURLs addObject: url ?: (id)[NSNull null]];
@@ -755,7 +872,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
         NSString *subMsg = nil;
         if ( [items count] == 1 )
         {
-            FSItem *item = [items objectAtIndex: 0];
+            DIXNodeSnapshot *item = [items objectAtIndex: 0];
             msg = [NSString stringWithFormat: NSLocalizedString(@"The item \"%@\" could not be moved to the trash.",@""),
                                              [item displayName]];
             subMsg = NSLocalizedString(@"Would you like to delete it immediately?",@"");
@@ -790,13 +907,13 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
     NSMutableArray *items = [NSMutableArray array];
     if ( [[self window] firstResponder] == _filesOutlineView )
     {
-        for ( FSItem *item in [_filesOutlineView selectedItems] )
+        for ( DIXNodeSnapshot *item in [_filesOutlineView selectedItems] )
             if ( item != nil && ![item isSpecialItem] )
                 [items addObject: item];
     }
     if ( [items count] == 0 )
     {
-        FSItem *item = [[self document] selectedItem];
+        DIXNodeSnapshot *item = [[self document] selectedItem];
         if ( item != nil && ![item isSpecialItem] )
             [items addObject: item];
     }
@@ -809,7 +926,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
     if ( [items count] == 0 )
         return;
     NSMutableArray *paths = [NSMutableArray array];
-    for ( FSItem *item in items )
+    for ( DIXNodeSnapshot *item in items )
         [paths addObject: [item path] ?: @""];
     NSPasteboard *pb = [NSPasteboard generalPasteboard];
     [pb clearContents];
@@ -821,7 +938,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
     NSArray *items = [self selectedItemsForCopyActions];
     if ( [items count] == 0 )
         return;
-    FSItem *item = [items objectAtIndex: 0];
+    DIXNodeSnapshot *item = [items objectAtIndex: 0];
     FileSizeFormatter *formatter = [[[FileSizeFormatter alloc] init] autorelease];
     NSString *size = [formatter stringForObjectValue: [NSNumber numberWithUnsignedLongLong: [item sizeValue]]] ?: @"";
     NSString *info = [NSString stringWithFormat: @"%@\n%@\n%@\n%@",
@@ -837,7 +954,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 - (IBAction) quickLookSelectedItem: (id) sender
 {
     FileSystemDoc *doc = [self document];
-    FSItem *item = [doc selectedItem];
+    DIXNodeSnapshot *item = [doc selectedItem];
     if ( item == nil || [item isSpecialItem] )
         return;
     QLPreviewPanel *panel = [QLPreviewPanel sharedPreviewPanel];
@@ -863,7 +980,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 {
     if ( index < 0 || (NSUInteger)index >= [_quickLookItems count] )
         return nil;
-    FSItem *item = [_quickLookItems objectAtIndex: index];
+    DIXNodeSnapshot *item = [_quickLookItems objectAtIndex: index];
     return [item fileURL];
 }
 
@@ -892,13 +1009,34 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 {
     FileSystemDoc *doc = [self document];
     
-    FSItem *selectedItem = [doc selectedItem];
+    DIXNodeSnapshot *selectedItem = [doc selectedItem];
+    if ( selectedItem == nil )
+        return;
 
 	//don't set selection to parent if selected item is zoomed item or one of it's direct childs
-    if ( selectedItem != [doc zoomedItem] && [selectedItem parent] != [doc zoomedItem] )
-    {
-        [doc setSelectedItem: [selectedItem parent]];
-    }
+    DIXNodeSnapshot *zoomedItem = [doc zoomedItem];
+    if ( DIXSnapshotsEqual(selectedItem, zoomedItem) )
+        return;
+    DIXNodeID parentID = [selectedItem parentID];
+    if ( parentID == DIXInvalidNodeID || (zoomedItem != nil && parentID == zoomedItem.nodeID) )
+        return;
+    if ( DIXSnapshotsEqual(selectedItem, [doc rootItem]) )
+        return;
+
+    NSUInteger generation = [doc generation];
+    DIXQueryToken *token = [doc newQueryToken];
+    [doc fetchNodeWithID: parentID token: token completion: ^(DIXNodeSnapshot *snapshot, NSError *error) {
+        if ( generation != [doc generation] || [token isCancelled] )
+            return;
+        if ( error != nil || snapshot == nil )
+            return;
+        if ( !DIXSnapshotsEqual([doc selectedItem], selectedItem) )
+            return;
+        if ( DIXSnapshotsEqual(snapshot, [doc zoomedItem]) )
+            return;
+        [doc setSelectedItem: snapshot];
+    }];
+    [token release];
 }
 
 - (IBAction) changeSplitting:(id)sender
@@ -918,8 +1056,8 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 		[infoController hidePanel];
 	else
 	{
-		FSItem *item = [(FileSystemDoc*)[self document] selectedItem];
-		[infoController showPanelWithFSItem: item];
+		DIXNodeSnapshot *item = [(FileSystemDoc*)[self document] selectedItem];
+		[infoController showPanelWithNode: item];
 	}
 }
 
@@ -971,7 +1109,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 - (BOOL) validateMenuItem: (NSMenuItem*) menuItem
 {
     FileSystemDoc *doc = [self document];
-    FSItem *selectedItem = [doc selectedItem];
+    DIXNodeSnapshot *selectedItem = [doc selectedItem];
 	SEL menuAction = [menuItem action];
 
 #define SET_TITLE( condition, string1, string2 ) \
@@ -997,7 +1135,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
     }
     else if ( menuAction == @selector(zoomOut:) )
     {
-        return [doc rootItem] != [doc zoomedItem] && ![_treeMapView zoomingInProgress];
+        return !DIXSnapshotsEqual([doc rootItem], [doc zoomedItem]) && ![_treeMapView zoomingInProgress];
     }
     else if ( menuAction == @selector(showInFinder:)
 			  || menuAction == @selector(refresh:))
@@ -1051,7 +1189,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
     }
     else if ( menuAction == @selector(selectParentItem:) )
     {
-        return selectedItem != nil && selectedItem != [doc zoomedItem];
+        return selectedItem != nil && !DIXSnapshotsEqual(selectedItem, [doc zoomedItem]);
     }   
     else if ( menuAction == @selector(showInformationPanel:) )
     {
@@ -1083,8 +1221,8 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 {
 	if ( [[InfoPanelController sharedController] panelIsVisible] )
 	{
-		FSItem *item = [(FileSystemDoc*)[self document] selectedItem];
-		[[InfoPanelController sharedController] showPanelWithFSItem: item];
+		DIXNodeSnapshot *item = [(FileSystemDoc*)[self document] selectedItem];
+		[[InfoPanelController sharedController] showPanelWithNode: item];
 	}
 }
 
@@ -1101,10 +1239,13 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 	[[NSNotificationCenter defaultCenter] removeObserver: self
 	                                                name: AppsForItemCacheDidUpdateNotification
 	                                              object: nil];
+	[[NSNotificationCenter defaultCenter] removeObserver: self
+	                                                name: ZoomedItemChangedNotification
+	                                              object: nil];
 	if ( [[aNotification object] isMainWindow]
 		&& [[InfoPanelController sharedController] panelIsVisible] )
 	{
-		[[InfoPanelController sharedController] showPanelWithFSItem: nil];
+		[[InfoPanelController sharedController] showPanelWithNode: nil];
 	}
 }
 
@@ -1115,7 +1256,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 {	
 	OBPRECONDITION( _openWithSubMenu == menu );
 	
-    FSItem *selectedItem = [(FileSystemDoc*)[self document] selectedItem];
+    DIXNodeSnapshot *selectedItem = [(FileSystemDoc*)[self document] selectedItem];
 	if ( selectedItem == nil )
 		return;
 	
@@ -1181,12 +1322,12 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 - (id)validRequestorForSendType: (NSString *) sendType
 					 returnType: (NSString *) returnType
 {
-	FSItem *selectedItem = [(FileSystemDoc*)[self document] selectedItem];
+	DIXNodeSnapshot *selectedItem = [(FileSystemDoc*)[self document] selectedItem];
 	
     if ( selectedItem != nil
 		 && ![selectedItem isSpecialItem]
 		 && [NSString isEmptyString: returnType] //we don't accept any input, so returnType must be emty
-		 && [selectedItem exists]
+		 && DIXSnapshotExists(selectedItem)
 		 && [selectedItem supportsPasteboardType: sendType] )
 	{
 		return self;
@@ -1198,7 +1339,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 - (BOOL)writeSelectionToPasteboard:(NSPasteboard *)pboard
 							 types:(NSArray *)types
 {
-	FSItem *item = [(FileSystemDoc*)[self document] selectedItem];
+	DIXNodeSnapshot *item = [(FileSystemDoc*)[self document] selectedItem];
 	
 	if ( item != nil && ![item isSpecialItem] )
 	{
@@ -1232,8 +1373,8 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 	FileSystemDoc *doc = [self document];
     if ( [items count] == 0 || [urls count] != [items count] || [localFlags count] != [items count] )
         return;
-    for ( FSItem *item in items )
-        NSParameterAssert( item != nil && item != [doc zoomedItem] && ![item isSpecialItem] );
+    for ( DIXNodeSnapshot *item in items )
+        NSParameterAssert( item != nil && !DIXSnapshotsEqual(item, [doc zoomedItem]) && ![item isSpecialItem] );
 	
 	NSWindow *window = [self window];
 	if ( window == nil )
@@ -1252,11 +1393,15 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 	else
 	{
 		view = _treeMapView;
-        FSItem *primary = [doc selectedItem];
-        if ( primary == nil || [items indexOfObjectIdenticalTo: primary] == NSNotFound )
+        DIXNodeSnapshot *primary = [doc selectedItem];
+        if ( primary == nil || [items indexOfObject: primary] == NSNotFound )
             primary = [items objectAtIndex: 0];
-        if ( primary != [doc zoomedItem] )
-            cellRect = [_treeMapView itemRectByPathToItem: [primary fsItemPathFromAncestor: [doc zoomedItem]]];
+        if ( !DIXSnapshotsEqual(primary, [doc zoomedItem]) )
+        {
+            NSArray *path = [self treeMapPathForSnapshot: primary];
+            if ( [path count] > 0 )
+                cellRect = [_treeMapView itemRectByPathToItem: path];
+        }
 	}
 	
 	_trashOperationInProgress = YES;
@@ -1303,7 +1448,7 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
                     cancelled = YES;
                     break;
                 }
-                FSItem *item = [items objectAtIndex: i];
+                DIXNodeSnapshot *item = [items objectAtIndex: i];
                 id urlValue = [urls objectAtIndex: i];
                 NSURL *itemURL = (urlValue == [NSNull null]) ? nil : urlValue;
                 BOOL isLocal = [[localFlags objectAtIndex: i] boolValue];
@@ -1415,6 +1560,136 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
     }
 }
 
+- (NSArray *) treeMapPathForSnapshot: (DIXNodeSnapshot *) target
+{
+    if ( target == nil || _treeMapView == nil )
+        return nil;
+    id dataSource = [_treeMapView valueForKey: @"dataSource"];
+    DIXTreeMapSnapshot *snapshot = DIXCurrentTreeMapSnapshot(_treeMapView);
+    DIXTreeMapNode *node = snapshot != nil ? [snapshot nodeForNodeID: target.nodeID] : nil;
+    if ( node != nil && !DIXSnapshotsEqual([node snapshot], target) )
+        node = nil;
+    if ( node == nil )
+    {
+        id selected = [_treeMapView selectedItem];
+        if ( [selected isKindOfClass: [DIXTreeMapNode class]]
+             && DIXSnapshotsEqual([(DIXTreeMapNode *)selected snapshot], target) )
+            node = (DIXTreeMapNode *)selected;
+    }
+    if ( node == nil && dataSource != nil )
+        node = DIXFindTreeMapNodeForSnapshot(dataSource, _treeMapView, nil, target, 0);
+    if ( node == nil || [node isSynthetic] || [node isAggregate] || [node isPlaceholder] )
+        return nil;
+    NSArray *path = [node pathFromRoot];
+    return [path count] > 0 ? path : nil;
+}
+
+- (void) refreshPartialItems: (NSArray *) partialItems atIndex: (NSUInteger) index completion: (void (^)(void)) completion
+{
+    if ( index >= [partialItems count] )
+    {
+        if ( completion != nil )
+            completion();
+        return;
+    }
+    FileSystemDoc *doc = [self document];
+    if ( doc == nil )
+    {
+        [self refreshPartialItems: partialItems atIndex: index + 1 completion: completion];
+        return;
+    }
+    DIXNodeSnapshot *partialItem = [partialItems objectAtIndex: index];
+    [doc refreshItem: partialItem completion: ^(BOOL changed) {
+        (void)changed;
+        [self refreshPartialItems: partialItems atIndex: index + 1 completion: completion];
+    }];
+}
+
+- (void) presentBulkMoveToTrashAlertWithFailures: (NSArray *) failures
+                                successfulCount: (NSUInteger) successfulCount
+                           locallyTrashedCount: (NSUInteger) locallyTrashedCount
+                       permanentlyDeletedCount: (NSUInteger) permanentlyDeletedCount
+                                    wasCancelled: (BOOL) wasCancelled
+                                  remainingTotal: (NSUInteger) remainingTotal
+                                       revealURL: (NSURL *) revealURL
+{
+    NSWindow *window = [self window];
+    if ( window == nil )
+    {
+        _trashOperationInProgress = NO;
+        return;
+    }
+
+    NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+    if ( [failures count] > 0 )
+    {
+        alert.messageText = [NSString stringWithFormat: NSLocalizedString(@"%lu item(s) could not be moved to the trash.", @""), (unsigned long)[failures count]];
+        NSMutableString *details = [NSMutableString string];
+        for ( DIXTrashOutcome *failure in failures )
+        {
+            NSString *reason = [failure.error localizedFailureReason];
+            if ( [reason length] == 0 )
+                reason = [failure.error localizedDescription];
+            if ( [reason length] == 0 )
+                reason = NSLocalizedString(@"Unknown error", @"");
+            if ( failure.partialDeletion )
+                [details appendFormat: NSLocalizedString(@"%@ — %lu item(s) deleted before stopping (%@)\n", @""), [failure.item displayName], failure.deletedCount, reason];
+            else
+                [details appendFormat: NSLocalizedString(@"%@ — %@\n", @""), [failure.item displayName], reason];
+        }
+        if ( successfulCount > 0 )
+            [details appendFormat: NSLocalizedString(@"%lu item(s) succeeded.", @""), (unsigned long)successfulCount];
+        if ( wasCancelled )
+        {
+            if ( [details length] > 0 && ![details hasSuffix: @"\n"] )
+                [details appendString: @"\n"];
+            [details appendFormat: NSLocalizedString(@"%lu moved to the Trash, %lu permanently deleted, %lu remaining.", @""),
+             (unsigned long)locallyTrashedCount, (unsigned long)permanentlyDeletedCount, (unsigned long)remainingTotal];
+        }
+        alert.informativeText = details;
+        alert.alertStyle = NSAlertStyleWarning;
+    }
+    else if ( wasCancelled )
+    {
+        alert.messageText = NSLocalizedString(@"Move to Trash cancelled.", @"");
+        alert.informativeText = [NSString stringWithFormat: NSLocalizedString(@"%lu moved to the Trash, %lu permanently deleted, %lu remaining.", @""),
+                                 (unsigned long)locallyTrashedCount,
+                                 (unsigned long)permanentlyDeletedCount,
+                                 (unsigned long)remainingTotal];
+    }
+    else if ( locallyTrashedCount > 0 && permanentlyDeletedCount > 0 )
+    {
+        alert.messageText = [NSString stringWithFormat: NSLocalizedString(@"%lu item(s) moved to the Trash, %lu permanently deleted.", @""),
+                             (unsigned long)locallyTrashedCount, (unsigned long)permanentlyDeletedCount];
+        alert.informativeText = NSLocalizedString(@"You can restore the Trash items. Items on network volumes are deleted immediately.", @"");
+    }
+    else if ( locallyTrashedCount > 0 )
+    {
+        alert.messageText = [NSString stringWithFormat: NSLocalizedString(@"Moved %lu item(s) to the Trash.", @""), (unsigned long)locallyTrashedCount];
+        alert.informativeText = NSLocalizedString(@"You can restore the items from the Trash.", @"");
+    }
+    else if ( permanentlyDeletedCount > 0 )
+    {
+        alert.messageText = [NSString stringWithFormat: NSLocalizedString(@"Deleted %lu item(s).", @""), (unsigned long)permanentlyDeletedCount];
+        alert.informativeText = NSLocalizedString(@"Items on network volumes are deleted immediately.", @"");
+    }
+    else
+    {
+        _trashOperationInProgress = NO;
+        return;
+    }
+    [alert addButtonWithTitle: NSLocalizedString(@"OK", @"")];
+    BOOL canReveal = (locallyTrashedCount > 0 && revealURL != nil);
+    if ( canReveal )
+        [alert addButtonWithTitle: NSLocalizedString(@"Reveal in Trash", @"")];
+
+    [alert beginSheetModalForWindow: window completionHandler: ^(NSModalResponse response) {
+        _trashOperationInProgress = NO;
+        if ( canReveal && response == NSAlertSecondButtonReturn )
+            [self revealInTrashURL: revealURL];
+    }];
+}
+
 - (void) finishBulkMoveToTrashWithOutcomes: (NSArray *) outcomes remainingCount: (NSUInteger) remainingCount cancelled: (BOOL) cancelled inView: (NSView *) view rect: (NSRect) cellRect
 {
     [_trashProgressTimer invalidate];
@@ -1426,7 +1701,6 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
     [_trashProgressController close];
     [_trashProgressController release];
     _trashProgressController = nil;
-    _trashOperationInProgress = NO;
 
     FileSystemDoc *doc = [self document];
     NSMutableArray *successfulItems = [NSMutableArray array];
@@ -1466,86 +1740,46 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
         }
     }
 
-    if ( [successfulItems count] > 0 )
-    {
-        [doc itemsMovedToTrash: successfulItems resultingURLs: resultingURLs];
-        if ( view != nil && [successfulItems count] == 1 )
-            [[self class] poofEffectInView: view inRect: cellRect];
-        [self synchronizeWindowTitleWithDocumentName];
-    }
-    for ( FSItem *partialItem in partialItems )
-        [doc refreshItem: partialItem];
-
-    NSWindow *window = [self window];
-    if ( window == nil )
-        return;
-
+    NSUInteger successfulCount = [successfulItems count];
+    NSUInteger locallyTrashedCount = [locallyTrashed count];
+    NSUInteger permanentlyDeletedCount = [permanentlyDeleted count];
     NSUInteger remainingTotal = remainingCount + [cancelledOutcomes count];
     BOOL wasCancelled = cancelled || [cancelledOutcomes count] > 0 || remainingCount > 0;
-    NSAlert *alert = [[[NSAlert alloc] init] autorelease];
-    if ( [failures count] > 0 )
-    {
-        alert.messageText = [NSString stringWithFormat: NSLocalizedString(@"%lu item(s) could not be moved to the trash.", @""), (unsigned long)[failures count]];
-        NSMutableString *details = [NSMutableString string];
-        for ( DIXTrashOutcome *failure in failures )
+
+    void (^presentAlert)(void) = ^{
+        [self presentBulkMoveToTrashAlertWithFailures: failures
+                                     successfulCount: successfulCount
+                                locallyTrashedCount: locallyTrashedCount
+                            permanentlyDeletedCount: permanentlyDeletedCount
+                                         wasCancelled: wasCancelled
+                                       remainingTotal: remainingTotal
+                                            revealURL: revealURL];
+    };
+
+    void (^afterSuccessfulMoves)(void) = ^{
+        if ( successfulCount > 0 )
         {
-            NSString *reason = [failure.error localizedFailureReason];
-            if ( [reason length] == 0 )
-                reason = [failure.error localizedDescription];
-            if ( [reason length] == 0 )
-                reason = NSLocalizedString(@"Unknown error", @"");
-            if ( failure.partialDeletion )
-                [details appendFormat: NSLocalizedString(@"%@ — %lu item(s) deleted before stopping (%@)\n", @""), [failure.item displayName], failure.deletedCount, reason];
-            else
-                [details appendFormat: NSLocalizedString(@"%@ — %@\n", @""), [failure.item displayName], reason];
+            if ( view != nil && successfulCount == 1 )
+                [[self class] poofEffectInView: view inRect: cellRect];
+            [self synchronizeWindowTitleWithDocumentName];
         }
-        if ( [successfulItems count] > 0 )
-            [details appendFormat: NSLocalizedString(@"%lu item(s) succeeded.", @""), (unsigned long)[successfulItems count]];
-        if ( wasCancelled )
-        {
-            if ( [details length] > 0 && ![details hasSuffix: @"\n"] )
-                [details appendString: @"\n"];
-            [details appendFormat: NSLocalizedString(@"%lu moved to the Trash, %lu permanently deleted, %lu remaining.", @""),
-             (unsigned long)[locallyTrashed count], (unsigned long)[permanentlyDeleted count], (unsigned long)remainingTotal];
-        }
-        alert.informativeText = details;
-        alert.alertStyle = NSAlertStyleWarning;
-    }
-    else if ( wasCancelled )
+        [self refreshPartialItems: partialItems atIndex: 0 completion: ^{
+            if ( successfulCount > 0 )
+                [self synchronizeWindowTitleWithDocumentName];
+            presentAlert();
+        }];
+    };
+
+    if ( successfulCount > 0 && doc != nil )
     {
-        alert.messageText = NSLocalizedString(@"Move to Trash cancelled.", @"");
-        alert.informativeText = [NSString stringWithFormat: NSLocalizedString(@"%lu moved to the Trash, %lu permanently deleted, %lu remaining.", @""),
-                                 (unsigned long)[locallyTrashed count],
-                                 (unsigned long)[permanentlyDeleted count],
-                                 (unsigned long)remainingTotal];
-    }
-    else if ( [locallyTrashed count] > 0 && [permanentlyDeleted count] > 0 )
-    {
-        alert.messageText = [NSString stringWithFormat: NSLocalizedString(@"%lu item(s) moved to the Trash, %lu permanently deleted.", @""),
-                             (unsigned long)[locallyTrashed count], (unsigned long)[permanentlyDeleted count]];
-        alert.informativeText = NSLocalizedString(@"You can restore the Trash items. Items on network volumes are deleted immediately.", @"");
-    }
-    else if ( [locallyTrashed count] > 0 )
-    {
-        alert.messageText = [NSString stringWithFormat: NSLocalizedString(@"Moved %lu item(s) to the Trash.", @""), (unsigned long)[locallyTrashed count]];
-        alert.informativeText = NSLocalizedString(@"You can restore the items from the Trash.", @"");
-    }
-    else if ( [permanentlyDeleted count] > 0 )
-    {
-        alert.messageText = [NSString stringWithFormat: NSLocalizedString(@"Deleted %lu item(s).", @""), (unsigned long)[permanentlyDeleted count]];
-        alert.informativeText = NSLocalizedString(@"Items on network volumes are deleted immediately.", @"");
+        [doc itemsMovedToTrash: successfulItems resultingURLs: resultingURLs completion: ^{
+            afterSuccessfulMoves();
+        }];
     }
     else
-        return;
-    [alert addButtonWithTitle: NSLocalizedString(@"OK", @"")];
-    BOOL canReveal = ([locallyTrashed count] > 0 && revealURL != nil);
-    if ( canReveal )
-        [alert addButtonWithTitle: NSLocalizedString(@"Reveal in Trash", @"")];
-
-    [alert beginSheetModalForWindow: window completionHandler: ^(NSModalResponse response) {
-        if ( canReveal && response == NSAlertSecondButtonReturn )
-            [self revealInTrashURL: revealURL];
-    }];
+    {
+        afterSuccessfulMoves();
+    }
 }
 
 @end

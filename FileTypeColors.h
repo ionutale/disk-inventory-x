@@ -15,7 +15,8 @@
 //
 
 #import <Foundation/Foundation.h>
-#import "FSItem.h"
+
+@class DIXNodeSnapshot;
 
 @interface FileTypeColors : NSObject {
     NSMutableDictionary *_colors;
@@ -24,7 +25,7 @@
 
 + (FileTypeColors*) instance;
 
-- (NSColor *) colorForItem: (FSItem*) item;
+- (NSColor *) colorForNode: (DIXNodeSnapshot*) node;
 - (NSColor *) colorForKind: (NSString*) kind;
 
 - (void) reset;
