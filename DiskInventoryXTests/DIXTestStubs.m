@@ -45,7 +45,6 @@ BOOL g_testCancelLoadingPanel = NO;
     return shared;
 }
 - (NSColor *) colorForNode: (DIXNodeSnapshot *) node { return [self colorForKind: [node kindName]]; }
-- (NSColor *) colorForItem: (DIXNodeSnapshot *) item { return [self colorForKind: [item kindName]]; }
 - (NSColor *) colorForKind: (NSString *) kind { return [NSColor blackColor]; }
 - (void) reset {}
 @end

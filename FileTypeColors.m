@@ -83,11 +83,6 @@
     return [self colorForKind: [node kindName]];
 }
 
-- (NSColor *) colorForItem: (DIXNodeSnapshot*) item
-{
-    return [self colorForKind: [item kindName]];
-}
-
 - (NSColor *) colorForKind: (NSString*) kind
 {
     NSColor *color = [_colors objectForKey: kind];

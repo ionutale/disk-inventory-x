@@ -585,10 +585,15 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
     FileSystemDoc *doc = [self document];
     if ( doc == nil )
         return;
+    NSUInteger generation = [doc generation];
     [doc fetchScanErrorsWithCompletion: ^(NSArray<DIXScanErrorEntry *> *errors, NSError *error) {
         (void)error;
+        if ( generation != [doc generation] )
+            return;
         [doc fetchSkippedPathsWithCompletion: ^(NSArray<NSString *> *skipped, NSError *skipError) {
             (void)skipError;
+            if ( generation != [doc generation] )
+                return;
             [self presentScanIssuesWithErrors: errors ?: @[] skipped: skipped ?: @[]];
         }];
     }];
@@ -832,6 +837,8 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 
 - (IBAction) moveToTrash:(id)sender
 {
+    if ( _trashOperationInProgress )
+        return;
 	FileSystemDoc *doc = [self document];
     NSArray *items = [self selectedTrashableItemsInDocument: doc];
 	if ( [items count] == 0 )
@@ -1022,6 +1029,8 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
         if ( generation != [doc generation] || [token isCancelled] )
             return;
         if ( error != nil || snapshot == nil )
+            return;
+        if ( !DIXSnapshotsEqual([doc selectedItem], selectedItem) )
             return;
         if ( DIXSnapshotsEqual(snapshot, [doc zoomedItem]) )
             return;
@@ -1606,7 +1615,10 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
 {
     NSWindow *window = [self window];
     if ( window == nil )
+    {
+        _trashOperationInProgress = NO;
         return;
+    }
 
     NSAlert *alert = [[[NSAlert alloc] init] autorelease];
     if ( [failures count] > 0 )
@@ -1662,13 +1674,17 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
         alert.informativeText = NSLocalizedString(@"Items on network volumes are deleted immediately.", @"");
     }
     else
+    {
+        _trashOperationInProgress = NO;
         return;
+    }
     [alert addButtonWithTitle: NSLocalizedString(@"OK", @"")];
     BOOL canReveal = (locallyTrashedCount > 0 && revealURL != nil);
     if ( canReveal )
         [alert addButtonWithTitle: NSLocalizedString(@"Reveal in Trash", @"")];
 
     [alert beginSheetModalForWindow: window completionHandler: ^(NSModalResponse response) {
+        _trashOperationInProgress = NO;
         if ( canReveal && response == NSAlertSecondButtonReturn )
             [self revealInTrashURL: revealURL];
     }];
@@ -1685,7 +1701,6 @@ static NSViewController *DIXMakePaneViewController(NSView *content, BOOL sidebar
     [_trashProgressController close];
     [_trashProgressController release];
     _trashProgressController = nil;
-    _trashOperationInProgress = NO;
 
     FileSystemDoc *doc = [self document];
     NSMutableArray *successfulItems = [NSMutableArray array];

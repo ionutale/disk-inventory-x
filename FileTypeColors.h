@@ -26,9 +26,6 @@
 + (FileTypeColors*) instance;
 
 - (NSColor *) colorForNode: (DIXNodeSnapshot*) node;
-// Temporary snapshot-typed alias kept for callers migrated in parallel;
-// remove once all controllers use colorForNode:.
-- (NSColor *) colorForItem: (DIXNodeSnapshot*) item;
 - (NSColor *) colorForKind: (NSString*) kind;
 
 - (void) reset;
