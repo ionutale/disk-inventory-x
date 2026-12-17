@@ -19,9 +19,16 @@
 
 static const NSUInteger DIXSelectionListPageSize = 256;
 static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
+static const NSUInteger DIXSelectionListMaxCancelledQueryRetries = 3;
 
 @interface SelectionListController()
+{
+    NSUInteger _cancelledRetryCount;
+}
 
+- (void) ensureQueryStateInitialized;
+- (void) commonInit;
+- (void) restartQuery;
 - (void) windowWillClose: (NSNotification*) notification;
 - (void) scheduleQueryAfterDelay: (NSTimeInterval) delay;
 - (void) cancelPendingSearchTimer;
@@ -48,23 +55,44 @@ static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
 
 @implementation SelectionListController
 
+- (void) ensureQueryStateInitialized
+{
+    if ( _rows == nil )
+        _rows = [[NSMutableArray alloc] init];
+    if ( _scopes == 0 )
+        _scopes = DIXSearchScopeAll;
+}
+
+- (void) commonInit
+{
+    [self ensureQueryStateInitialized];
+    _scopes = DIXSearchScopeAll;
+    _nextOffset = 0;
+    _hasMore = NO;
+    _loading = NO;
+    _didAwake = NO;
+    _cancelledRetryCount = 0;
+}
+
 - (id) init
 {
     self = [super init];
     if ( self != nil )
-    {
-        _scopes = DIXSearchScopeAll;
-        _rows = [[NSMutableArray alloc] init];
-        _nextOffset = 0;
-        _hasMore = NO;
-        _loading = NO;
-        _didAwake = NO;
-    }
+        [self commonInit];
+    return self;
+}
+
+- (id) initWithCoder: (NSCoder *) coder
+{
+    self = [super initWithCoder: coder];
+    if ( self != nil )
+        [self commonInit];
     return self;
 }
 
 - (void) awakeFromNib
 {
+    [self ensureQueryStateInitialized];
     NSNotificationCenter *notificationCenter = [NSNotificationCenter defaultCenter];
 
     [_kindsPopupController addObserver: self forKeyPath: @"arrangedObjects" options: 0 context: nil];
@@ -91,10 +119,6 @@ static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
                                  object: doc];
     }
 
-    _searchString = nil;
-    _queryToken = nil;
-    _searchTimer = nil;
-	
 	//we have to set the template menu propgrammatically so our "validateMenuItem:" method is called
 	//(this is a known bug - see http://www.cocoabuilder.com/archive/message/cocoa/2004/4/21/104991)
 	[[_searchField cell] setSearchMenuTemplate:[[_searchField cell] searchMenuTemplate]];
@@ -103,7 +127,7 @@ static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
     [_progressIndicator setAccessibilityLabel: NSLocalizedString(@"Searching files", @"")];
 
     _didAwake = YES;
-    [self beginNewQuery];
+    [self restartQuery];
 }
 
 - (void) dealloc
@@ -142,7 +166,7 @@ static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
 {
     if ( !_didAwake )
         return;
-    [self beginNewQuery];
+    [self restartQuery];
 }
 
 - (void) notifyArrangedObjectsChanged
@@ -299,7 +323,7 @@ static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
     }
     else if ( changed )
     {
-        [self beginNewQuery];
+        [self restartQuery];
     }
 }
 
@@ -329,28 +353,28 @@ static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
 {
 	_scopes = DIXSearchScopeAll;
     if ( ![NSString isEmptyString: [self searchString]] )
-        [self beginNewQuery];
+        [self restartQuery];
 }
 
 - (IBAction) searchInNames: (id) sender
 {
 	_scopes = DIXSearchScopeName;
     if ( ![NSString isEmptyString: [self searchString]] )
-        [self beginNewQuery];
+        [self restartQuery];
 }
 
 - (IBAction) searchInKindNames: (id) sender
 {
 	_scopes = DIXSearchScopeKind;
     if ( ![NSString isEmptyString: [self searchString]] )
-        [self beginNewQuery];
+        [self restartQuery];
 }
 
 - (IBAction) searchInPaths: (id) sender
 {
 	_scopes = DIXSearchScopePath;
     if ( ![NSString isEmptyString: [self searchString]] )
-        [self beginNewQuery];
+        [self restartQuery];
 }
 
 #pragma mark --------NSMenuValidation-----------------
@@ -395,7 +419,7 @@ static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
     [self cancelPendingSearchTimer];
     if ( delay <= 0.0 )
     {
-        [self beginNewQuery];
+        [self restartQuery];
         return;
     }
     _searchTimer = [[NSTimer scheduledTimerWithTimeInterval: delay
@@ -415,7 +439,7 @@ static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
 - (void) searchTimerFired: (NSTimer *) timer
 {
     [self cancelPendingSearchTimer];
-    [self beginNewQuery];
+    [self restartQuery];
 }
 
 - (void) cancelActiveQuery
@@ -432,6 +456,7 @@ static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
 
 - (void) clearRowsAndSelection
 {
+    _cancelledRetryCount = 0;
     BOOL changed = NO;
     if ( [_rows count] > 0 )
     {
@@ -469,6 +494,12 @@ static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
 {
     if ( !_didAwake )
         return;
+    [self restartQuery];
+}
+
+- (void) restartQuery
+{
+    _cancelledRetryCount = 0;
     [self beginNewQuery];
 }
 
@@ -476,6 +507,7 @@ static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
 {
     if ( !_didAwake )
         return;
+    [self ensureQueryStateInitialized];
     [NSObject cancelPreviousPerformRequestsWithTarget: self selector: @selector(deferredBeginNewQuery) object: nil];
     [self cancelPendingSearchTimer];
     [self cancelActiveQuery];
@@ -491,6 +523,7 @@ static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
 {
     if ( !_didAwake || _loading )
         return;
+    [self ensureQueryStateInitialized];
 
     FileSystemDoc *doc = [self document];
     if ( doc == nil )
@@ -548,8 +581,23 @@ static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
         if ( cancelled )
         {
             // The current operation was invalidated (for example by a generation
-            // bump that posts no items-changed notification). Clear only the
-            // loading state/placeholder and keep rows loaded by earlier pages.
+            // bump that posts no items-changed notification). A replacing query
+            // can retry immediately while still current and active (bounded to
+            // avoid retry loops); otherwise clear the loading state/placeholder
+            // and keep any rows loaded by earlier pages.
+            BOOL generationChanged = (generation != [doc generation]);
+            BOOL canRetryReplacingQuery = replacingRows &&
+                                          _didAwake &&
+                                          generationChanged &&
+                                          _cancelledRetryCount < DIXSelectionListMaxCancelledQueryRetries &&
+                                          [doc scanStore] != nil;
+            if ( canRetryReplacingQuery )
+            {
+                _cancelledRetryCount++;
+                [self beginNewQuery];
+                return;
+            }
+            _cancelledRetryCount = 0;
             [self cancelActiveQuery];
             _hasMore = NO;
             [self removePlaceholderRow];
@@ -557,6 +605,7 @@ static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
             return;
         }
 
+        _cancelledRetryCount = 0;
         [_queryToken release];
         _queryToken = nil;
         _loading = NO;
@@ -593,26 +642,27 @@ static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
 {
     if ( !_didAwake )
         return;
-    [self beginNewQuery];
+    [self restartQuery];
 }
 
 - (void) zoomedItemChanged: (NSNotification *) notification
 {
     if ( !_didAwake )
         return;
-    [self beginNewQuery];
+    [self restartQuery];
 }
 
 - (void) viewOptionChanged: (NSNotification *) notification
 {
     if ( !_didAwake )
         return;
-    [self beginNewQuery];
+    [self restartQuery];
 }
 
 - (void) windowWillClose: (NSNotification*) notification
 {
     _didAwake = NO;
+    _cancelledRetryCount = 0;
     [NSObject cancelPreviousPerformRequestsWithTarget: self selector: @selector(deferredBeginNewQuery) object: nil];
     [self cancelPendingSearchTimer];
     [self cancelActiveQuery];

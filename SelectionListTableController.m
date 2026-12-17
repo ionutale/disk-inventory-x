@@ -18,6 +18,10 @@
 #import "ImageAndTextCell.h"
 #import "DIXTableCellViews.h"
 
+static NSString * const DIXSelectionListPlaceholderNameCellID = @"SelectionListPlaceholderName";
+static NSString * const DIXSelectionListPlaceholderSizeCellID = @"SelectionListPlaceholderSize";
+static NSString * const DIXSelectionListPlaceholderPathCellID = @"SelectionListPlaceholderPath";
+
 static NSUInteger DIXSelectionTableIndexOfItemInArray(id item, NSArray *items)
 {
     if ( item == nil || items == nil )
@@ -198,21 +202,32 @@ static BOOL DIXSelectionTableSnapshotsEqual(DIXNodeSnapshot *first, DIXNodeSnaps
 
     if ( isPlaceholder )
     {
+        NSString *placeholderCellID = nil;
+        if ( [columnID isEqualToString: @"displayName"] )
+            placeholderCellID = DIXSelectionListPlaceholderNameCellID;
+        else if ( [columnID isEqualToString: @"size"] )
+            placeholderCellID = DIXSelectionListPlaceholderSizeCellID;
+        else if ( [columnID isEqualToString: @"displayPath"] )
+            placeholderCellID = DIXSelectionListPlaceholderPathCellID;
+        else
+            return nil;
+
+        NSTableCellView *cell = DIXDequeueTextCellView( tableView, placeholderCellID, NSTextAlignmentLeft, font );
         if ( [columnID isEqualToString: @"displayName"] )
         {
-            NSTableCellView *cell = DIXDequeueTextCellView( tableView, columnID, NSTextAlignmentLeft, font );
             NSString *loading = [item displayName];
             if ( [loading length] == 0 )
                 loading = NSLocalizedString(@"Loading…", @"");
             [[cell textField] setStringValue: loading];
-            [[cell textField] setTextColor: [NSColor secondaryLabelColor]];
             [[cell textField] setToolTip: nil];
-            [[cell textField] setAccessibilityLabel: header];
             [[cell textField] setAccessibilityHelp: loading];
-            return cell;
         }
-        NSTableCellView *cell = DIXDequeueTextCellView( tableView, columnID, NSTextAlignmentLeft, font );
-        [[cell textField] setStringValue: @""];
+        else
+        {
+            [[cell textField] setStringValue: @""];
+            [[cell textField] setToolTip: nil];
+            [[cell textField] setAccessibilityHelp: nil];
+        }
         [[cell textField] setTextColor: [NSColor secondaryLabelColor]];
         [[cell textField] setAccessibilityLabel: header];
         return cell;
