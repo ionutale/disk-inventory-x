@@ -12,9 +12,7 @@ extern NSString * const DIXTreeMapHighlightKindKey;
     IBOutlet id _fileSizeTextField;
     IBOutlet id _treeMapView;
     IBOutlet FileSystemDoc *_document;
-	
-	FSItem *_otherSpaceItem;
-	FSItem *_freeSpaceItem;
+
     NSString *_highlightedKind;
     NSView *_legendStackView;
     NSVisualEffectView *_legendBackdrop;
@@ -22,6 +20,8 @@ extern NSString * const DIXTreeMapHighlightKindKey;
 
 - (FileSystemDoc*) document;
 
-- (FSItem*) rootItem;
+- (DIXNodeSnapshot*) rootItem;
+
+- (DIXTreeMapSnapshot*) currentSnapshot;
 
 @end
