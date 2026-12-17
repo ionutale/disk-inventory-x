@@ -993,6 +993,59 @@ static BOOL DIXStoreLoadMutableNodeRowByPath(sqlite3 *db, NSString *path, DIXSto
     return YES;
 }
 
+// Snapshot lookup used inside a store transaction before COMMIT; intentionally
+// ignores query token / close-request cancellation so the merge result can be
+// resolved while still holding the ability to roll back.
+static DIXNodeSnapshot *DIXStoreSnapshotByIDUnchecked(sqlite3 *db, DIXNodeID nodeID,
+                                                      DIXViewOptions options, DIXNodeID zoomedID,
+                                                      NSString *rootPath, NSError **error)
+{
+    NSString *sql = [DIXStoreSelectNodeSQL stringByAppendingString: @"WHERE n.id = ?1 LIMIT 1;"];
+    sqlite3_stmt *stmt = NULL;
+    if ( !DIXStorePrepareSQL(db, sql, &stmt, error) )
+        return nil;
+    if ( sqlite3_bind_int64(stmt, 1, nodeID) != SQLITE_OK )
+    {
+        if ( error != NULL )
+            *error = DIXStoreMutationError(db, @"Binding merge snapshot node ID");
+        sqlite3_finalize(stmt);
+        return nil;
+    }
+    DIXNodeSnapshot *snapshot = nil;
+    int rc = sqlite3_step(stmt);
+    if ( rc == SQLITE_ROW )
+        snapshot = DIXStoreSnapshotFromRow(stmt, options, zoomedID, rootPath);
+    else if ( rc != SQLITE_DONE && error != NULL )
+        *error = DIXStoreMutationError(db, @"Reading merge snapshot node");
+    sqlite3_finalize(stmt);
+    return snapshot;
+}
+
+static DIXNodeSnapshot *DIXStoreSnapshotByPathUnchecked(sqlite3 *db, NSString *path,
+                                                        DIXViewOptions options, DIXNodeID zoomedID,
+                                                        NSString *rootPath, NSError **error)
+{
+    NSString *sql = [DIXStoreSelectNodeSQL stringByAppendingString: @"WHERE n.path = ?1 LIMIT 1;"];
+    sqlite3_stmt *stmt = NULL;
+    if ( !DIXStorePrepareSQL(db, sql, &stmt, error) )
+        return nil;
+    if ( !DIXStoreBindString(stmt, 1, path) )
+    {
+        if ( error != NULL )
+            *error = DIXStoreMutationError(db, @"Binding merge snapshot path");
+        sqlite3_finalize(stmt);
+        return nil;
+    }
+    DIXNodeSnapshot *snapshot = nil;
+    int rc = sqlite3_step(stmt);
+    if ( rc == SQLITE_ROW )
+        snapshot = DIXStoreSnapshotFromRow(stmt, options, zoomedID, rootPath);
+    else if ( rc != SQLITE_DONE && error != NULL )
+        *error = DIXStoreMutationError(db, @"Reading merge snapshot by path");
+    sqlite3_finalize(stmt);
+    return snapshot;
+}
+
 @interface DIXScanStore () {
     NSURL *_databaseURL;
     dispatch_queue_t _queue;
@@ -1047,9 +1100,18 @@ static BOOL DIXStoreLoadMutableNodeRowByPath(sqlite3 *db, NSString *path, DIXSto
                         parentID:(DIXNodeID)parentID
                           isRoot:(BOOL)isRoot
                          options:(DIXViewOptions)options
+                      zoomedNodeID:(DIXNodeID)zoomedID
                            token:(DIXQueryToken *)token
-                 outNewTargetID:(DIXNodeID *)outNewTargetID
-                 outNewParentID:(DIXNodeID *)outNewParentID
+                 remapZoomPaths:(NSArray *)remapZoomPaths
+                    selectedPath:(NSString *)selectedPath
+                 outTargetSnapshot:(DIXNodeSnapshot **)outTargetSnapshot
+                 outParentSnapshot:(DIXNodeSnapshot **)outParentSnapshot
+                   outRootSnapshot:(DIXNodeSnapshot **)outRootSnapshot
+                    outZoomStack:(NSArray **)outZoomStack
+                     outSelection:(DIXNodeSnapshot **)outSelection
+                    outNewTargetID:(DIXNodeID *)outNewTargetID
+                    outNewParentID:(DIXNodeID *)outNewParentID
+                      outCommitted:(BOOL *)outCommitted
                            error:(NSError **)error;
 - (BOOL)performTrashOperationsWithItems:(NSArray *)items
                          resultingURLs:(NSArray *)newFileURLs
@@ -2645,11 +2707,27 @@ static int DIXStoreProgressCallback(void *context)
                          parentID: (DIXNodeID) parentID
                            isRoot: (BOOL) isRoot
                           options: (DIXViewOptions) options
+                      zoomedNodeID: (DIXNodeID) zoomedID
                             token: (DIXQueryToken *) token
-                  outNewTargetID: (DIXNodeID *) outNewTargetID
-                  outNewParentID: (DIXNodeID *) outNewParentID
+                  remapZoomPaths: (NSArray *) remapZoomPaths
+                     selectedPath: (NSString *) selectedPath
+                  outTargetSnapshot: (DIXNodeSnapshot **) outTargetSnapshot
+                  outParentSnapshot: (DIXNodeSnapshot **) outParentSnapshot
+                  outRootSnapshot: (DIXNodeSnapshot **) outRootSnapshot
+                     outZoomStack: (NSArray **) outZoomStack
+                      outSelection: (DIXNodeSnapshot **) outSelection
+                   outNewTargetID: (DIXNodeID *) outNewTargetID
+                   outNewParentID: (DIXNodeID *) outNewParentID
+                     outCommitted: (BOOL *) outCommitted
                             error: (NSError **) error
 {
+    if ( outCommitted != NULL )
+        *outCommitted = NO;
+    if ( outTargetSnapshot != NULL ) *outTargetSnapshot = nil;
+    if ( outParentSnapshot != NULL ) *outParentSnapshot = nil;
+    if ( outRootSnapshot != NULL ) *outRootSnapshot = nil;
+    if ( outZoomStack != NULL ) *outZoomStack = nil;
+    if ( outSelection != NULL ) *outSelection = nil;
     if ( _closed )
     {
         if ( error != NULL )
@@ -3319,22 +3397,139 @@ static int DIXStoreProgressCallback(void *context)
         }
     }
 
-    if ( [self isTokenOrCloseCancelled: token] )
+    // Resolve all snapshots needed to apply the refresh on main while still
+    // inside the transaction: any failure/cancellation rolls the live rows
+    // back instead of committing a merge without a matching document state.
+    DIXNodeSnapshot *mergedTargetSnapshot = nil;
+    DIXNodeSnapshot *mergedParentSnapshot = nil;
+    DIXNodeSnapshot *mergedRootSnapshot = nil;
+    NSMutableArray *mergedZoomStack = [NSMutableArray array];
+    DIXNodeSnapshot *mergedSelectionSnapshot = nil;
+    if ( ok )
+    {
+        DIXNodeID oldLiveTargetID = isRoot ? DIXRootNodeID : targetID;
+        DIXNodeID effectiveZoomedID = (zoomedID == oldLiveTargetID) ? newTargetID : zoomedID;
+        mergedTargetSnapshot = DIXStoreSnapshotByIDUnchecked(_db, newTargetID, options, effectiveZoomedID, _rootPath, &localError);
+        if ( mergedTargetSnapshot == nil )
+        {
+            if ( localError == nil )
+                localError = DIXStoreMakeError(DIXScanStoreErrorNotFound, @"Refreshed target snapshot is unavailable");
+            ok = NO;
+            goto cleanup;
+        }
+        if ( !isRoot && newParentIDOut > 0 )
+        {
+            mergedParentSnapshot = DIXStoreSnapshotByIDUnchecked(_db, newParentIDOut, options, effectiveZoomedID, _rootPath, &localError);
+            if ( mergedParentSnapshot == nil )
+            {
+                if ( localError == nil )
+                    localError = DIXStoreMakeError(DIXScanStoreErrorNotFound, @"Refreshed parent snapshot is unavailable");
+                ok = NO;
+                goto cleanup;
+            }
+        }
+        if ( newTargetID == DIXRootNodeID )
+            mergedRootSnapshot = mergedTargetSnapshot;
+        else
+            mergedRootSnapshot = DIXStoreSnapshotByIDUnchecked(_db, DIXRootNodeID, options, effectiveZoomedID, _rootPath, &localError);
+        if ( mergedRootSnapshot == nil )
+        {
+            if ( localError == nil )
+                localError = DIXStoreMakeError(DIXScanStoreErrorNotFound, @"Refreshed root snapshot is unavailable");
+            ok = NO;
+            goto cleanup;
+        }
+
+        for ( NSString *zoomPath in remapZoomPaths )
+        {
+            if ( [zoomPath length] == 0 )
+                break;
+            DIXNodeSnapshot *zoomSnapshot = DIXStoreSnapshotByPathUnchecked(_db, zoomPath, options, DIXRootNodeID, _rootPath, &localError);
+            if ( localError != nil )
+            {
+                ok = NO;
+                goto cleanup;
+            }
+            if ( zoomSnapshot == nil || zoomSnapshot.nodeID == DIXRootNodeID )
+                break;
+            [mergedZoomStack addObject: zoomSnapshot];
+        }
+        if ( [mergedZoomStack count] > 0 )
+        {
+            NSUInteger lastIndex = [mergedZoomStack count] - 1;
+            if ( lastIndex < [remapZoomPaths count] )
+            {
+                NSString *lastPath = [remapZoomPaths objectAtIndex: lastIndex];
+                DIXNodeSnapshot *lastSnapshot = [mergedZoomStack objectAtIndex: lastIndex];
+                DIXNodeSnapshot *finalSnapshot = DIXStoreSnapshotByPathUnchecked(_db, lastPath, options, lastSnapshot.nodeID, _rootPath, &localError);
+                if ( localError != nil )
+                {
+                    ok = NO;
+                    goto cleanup;
+                }
+                if ( finalSnapshot != nil && finalSnapshot.nodeID != DIXRootNodeID )
+                    [mergedZoomStack replaceObjectAtIndex: lastIndex withObject: finalSnapshot];
+            }
+        }
+
+        DIXNodeSnapshot *effectiveZoomedSnapshot = [mergedZoomStack count] > 0 ? [mergedZoomStack lastObject] : mergedRootSnapshot;
+        DIXNodeID effectiveZoomedSnapshotID = effectiveZoomedSnapshot != nil ? effectiveZoomedSnapshot.nodeID : DIXRootNodeID;
+        if ( [selectedPath length] > 0 )
+        {
+            NSString *candidate = [[selectedPath copy] autorelease];
+            while ( [candidate length] > 0 )
+            {
+                DIXNodeSnapshot *candidateSnapshot = DIXStoreSnapshotByPathUnchecked(_db, candidate, options, effectiveZoomedSnapshotID, _rootPath, &localError);
+                if ( localError != nil )
+                {
+                    ok = NO;
+                    goto cleanup;
+                }
+                if ( candidateSnapshot != nil )
+                {
+                    mergedSelectionSnapshot = candidateSnapshot;
+                    break;
+                }
+                if ( [candidate isEqualToString: @"/"] )
+                    break;
+                NSString *parentPath = [candidate stringByDeletingLastPathComponent];
+                if ( [parentPath length] == 0 || [parentPath isEqualToString: candidate] )
+                    break;
+                candidate = parentPath;
+            }
+        }
+    }
+
+    if ( ok && [self isTokenOrCloseCancelled: token] )
     {
         localError = [self cancelledError];
         ok = NO;
-        goto cleanup;
     }
-    if ( !DIXStoreExecSQL(_db, @"COMMIT;", &localError) )
+    if ( ok )
     {
-        ok = NO;
-        goto cleanup;
+        if ( !DIXStoreExecSQL(_db, @"COMMIT;", &localError) )
+            ok = NO;
     }
-    inTransaction = NO;
-    if ( outNewTargetID != NULL )
-        *outNewTargetID = newTargetID;
-    if ( outNewParentID != NULL )
-        *outNewParentID = newParentIDOut;
+    if ( ok )
+    {
+        inTransaction = NO;
+        if ( outCommitted != NULL )
+            *outCommitted = YES;
+        if ( outNewTargetID != NULL )
+            *outNewTargetID = newTargetID;
+        if ( outNewParentID != NULL )
+            *outNewParentID = newParentIDOut;
+        if ( outTargetSnapshot != NULL )
+            *outTargetSnapshot = mergedTargetSnapshot;
+        if ( outParentSnapshot != NULL )
+            *outParentSnapshot = mergedParentSnapshot;
+        if ( outRootSnapshot != NULL )
+            *outRootSnapshot = mergedRootSnapshot;
+        if ( outZoomStack != NULL )
+            *outZoomStack = [NSArray arrayWithArray: mergedZoomStack];
+        if ( outSelection != NULL )
+            *outSelection = mergedSelectionSnapshot;
+    }
 
 cleanup:
     if ( !ok && inTransaction )
@@ -3767,6 +3962,39 @@ cleanup:
                             token: (DIXQueryToken *) token
                        completion: (DIXStagingMergeCompletion) completion
 {
+    [self mergeStagingDatabaseAtURL: stagingURL
+                      replacingPath: oldPath
+                           targetID: targetID
+                           parentID: parentID
+                             isRoot: isRoot
+                            options: options
+                       zoomedNodeID: zoomedID
+                   remapZoomPaths: @[]
+                       selectedPath: nil
+                              token: token
+                         completion: ^(DIXNodeSnapshot *nt, DIXNodeSnapshot *np, DIXNodeSnapshot *nr,
+                                       NSArray *zoom, DIXNodeSnapshot *sel, DIXNodeID oldID, DIXNodeID newID,
+                                       BOOL committed, NSError *error) {
+        (void)zoom;
+        (void)sel;
+        (void)committed;
+        if ( completion != nil )
+            completion(nt, np, nr, oldID, newID, error);
+    }];
+}
+
+- (void) mergeStagingDatabaseAtURL: (NSURL *) stagingURL
+                    replacingPath: (NSString *) oldPath
+                         targetID: (DIXNodeID) targetID
+                         parentID: (DIXNodeID) parentID
+                           isRoot: (BOOL) isRoot
+                          options: (DIXViewOptions) options
+                     zoomedNodeID: (DIXNodeID) zoomedID
+                 remapZoomPaths: (NSArray<NSString *> *) remapZoomPaths
+                     selectedPath: (NSString *) selectedPath
+                            token: (DIXQueryToken *) token
+                       completion: (DIXStagingMergeDetailedCompletion) completion
+{
     [self registerActiveToken: token];
     dispatch_async(_queue, ^{
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
@@ -3776,6 +4004,9 @@ cleanup:
         DIXNodeSnapshot *newTargetSnapshot = nil;
         DIXNodeSnapshot *newParentSnapshot = nil;
         DIXNodeSnapshot *newRootSnapshot = nil;
+        NSArray *remappedZoomStack = nil;
+        DIXNodeSnapshot *selectionSnapshot = nil;
+        BOOL committed = NO;
         if ( _closed )
             error = [self closedError];
         else if ( [self isTokenOrCloseCancelled: token] )
@@ -3788,52 +4019,40 @@ cleanup:
                                                 parentID: parentID
                                                   isRoot: isRoot
                                                  options: options
+                                            zoomedNodeID: zoomedID
                                                    token: token
-                                         outNewTargetID: &newTargetID
-                                         outNewParentID: &newParentID
+                                         remapZoomPaths: remapZoomPaths
+                                            selectedPath: selectedPath
+                                        outTargetSnapshot: &newTargetSnapshot
+                                        outParentSnapshot: &newParentSnapshot
+                                          outRootSnapshot: &newRootSnapshot
+                                             outZoomStack: &remappedZoomStack
+                                              outSelection: &selectionSnapshot
+                                           outNewTargetID: &newTargetID
+                                           outNewParentID: &newParentID
+                                             outCommitted: &committed
                                                    error: &error];
-            if ( merged && !_closed && ![self isTokenOrCloseCancelled: token] )
-            {
-                DIXNodeID effectiveZoomedID = (zoomedID == (isRoot ? DIXRootNodeID : targetID)) ? newTargetID : zoomedID;
-                newTargetSnapshot = [self snapshotForNodeID: newTargetID
-                                                    options: options
-                                                   zoomedID: effectiveZoomedID
-                                                      token: token
-                                                      error: &error];
-                if ( newTargetSnapshot == nil )
-                {
-                    // Keep the committed refresh result available even if a
-                    // snapshot fetch failed; error remains set for the caller.
-                }
-                if ( !isRoot && newParentID > 0 )
-                    newParentSnapshot = [self snapshotForNodeID: newParentID
-                                                        options: options
-                                                       zoomedID: effectiveZoomedID
-                                                          token: token
-                                                          error: NULL];
-                if ( newTargetID == DIXRootNodeID )
-                    newRootSnapshot = newTargetSnapshot;
-                else
-                    newRootSnapshot = [self snapshotForNodeID: DIXRootNodeID
-                                                      options: options
-                                                     zoomedID: effectiveZoomedID
-                                                        token: token
-                                                        error: NULL];
-            }
+            if ( !merged )
+                committed = NO;
         }
         if ( stagingURL != nil )
             DIXRemoveScanDatabaseFilesInTempRoot(stagingURL);
-        if ( ![self isClosedError: error] && [self isTokenOrCloseCancelled: token] )
+        // Never rewrite a committed result into cancelled/nil after COMMIT.
+        if ( !committed && ![self isClosedError: error] && [self isTokenOrCloseCancelled: token] )
         {
             newTargetSnapshot = nil;
             newParentSnapshot = nil;
             newRootSnapshot = nil;
+            remappedZoomStack = nil;
+            selectionSnapshot = nil;
             error = [self cancelledError];
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             if ( completion != nil )
                 completion(newTargetSnapshot, newParentSnapshot, newRootSnapshot,
-                           isRoot ? DIXRootNodeID : targetID, newTargetID, error);
+                           remappedZoomStack, selectionSnapshot,
+                           isRoot ? DIXRootNodeID : targetID, newTargetID,
+                           committed, error);
             [self unregisterActiveToken: token];
         });
         [pool drain];

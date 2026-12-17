@@ -3111,4 +3111,64 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     [token release];
 }
 
+- (void) testStoreStagingMergeDetailedCancellationRollsBackBeforeCommit
+{
+    NSURL *liveDatabaseURL = [self newDatabaseURL];
+    DIXScanStore *store = [self scannedStoreWithDatabaseURL: liveDatabaseURL usePhysicalSize: NO showPackageContents: NO];
+    NSString *dbPath = [liveDatabaseURL path];
+    long long nodeCountBefore = DIXTestCount(dbPath, @"SELECT COUNT(*) FROM nodes;", nil);
+    NSString *subPath = [_fixtureRoot stringByAppendingPathComponent: @"sub"];
+    NSDictionary *subRow = DIXTestFindRow(DIXTestFetchRows(dbPath, @"SELECT id, path FROM nodes;", nil), @"path", subPath);
+    XCTAssertNotNil(subRow);
+    DIXNodeID oldSubID = (DIXNodeID)[[subRow objectForKey: @"id"] longLongValue];
+
+    NSURL *stagingURL = [self newDatabaseURL];
+    NSURL *stagingDirectoryURL = [stagingURL URLByDeletingLastPathComponent];
+    DIXSQLiteScanner *contentScanner = [[[DIXSQLiteScanner alloc] initWithRootURL: [NSURL fileURLWithPath: subPath]
+                                                                  usePhysicalSize: NO
+                                                               showPackageContents: NO
+                                                                      databaseURL: stagingURL] autorelease];
+    DIXScanResult *scanResult = [contentScanner scanWithProgressHandler: nil];
+    XCTAssertNotNil(scanResult.rootSnapshot);
+    XCTAssertFalse(scanResult.failed);
+
+    // The detailed merge checks the token before starting, at perform start and
+    // immediately before COMMIT (3 checks). Cancelling on the third check must
+    // roll back the whole transaction and report committed == NO.
+    DIXTestCancelAfterToken *cancelToken = [[[DIXTestCancelAfterToken alloc] initWithCancelAfterChecks: 3] autorelease];
+    __block BOOL committedResult = YES;
+    DIXNodeSnapshot *newTarget = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [store mergeStagingDatabaseAtURL: stagingURL
+                           replacingPath: subPath
+                                targetID: oldSubID
+                                parentID: DIXRootNodeID
+                                  isRoot: NO
+                                 options: DIXViewOptionsMake(NO, NO)
+                            zoomedNodeID: DIXRootNodeID
+                        remapZoomPaths: @[ subPath ]
+                          selectedPath: [subPath stringByAppendingPathComponent: @"a.txt"]
+                                 token: cancelToken
+                            completion: ^(DIXNodeSnapshot *nt, DIXNodeSnapshot *np, DIXNodeSnapshot *nr,
+                                          NSArray *zoom, DIXNodeSnapshot *sel, DIXNodeID oldID, DIXNodeID newID,
+                                          BOOL committed, NSError *e) {
+            committedResult = committed;
+            callback(nt, e);
+        }];
+    }];
+    XCTAssertTrue(_lastAsyncOnMain);
+    XCTAssertNil(newTarget);
+    XCTAssertNotNil(_lastAsyncError);
+    XCTAssertEqual(_lastAsyncError.code, DIXScanStoreErrorCancelled);
+    XCTAssertFalse(committedResult);
+    XCTAssertTrue([cancelToken isCancelled]);
+    XCTAssertGreaterThanOrEqual([cancelToken checkCount], 3);
+    XCTAssertEqual(DIXTestCount(dbPath, @"SELECT COUNT(*) FROM nodes;", nil), nodeCountBefore);
+    NSDictionary *subRowAfter = DIXTestFindRow(DIXTestFetchRows(dbPath, @"SELECT id, path FROM nodes;", nil), @"path", subPath);
+    XCTAssertNotNil(subRowAfter);
+    XCTAssertEqual([[subRowAfter objectForKey: @"id"] longLongValue], oldSubID);
+    XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath: [stagingDirectoryURL path]]);
+
+    [self closeStore: store deleteDatabase: YES];
+}
+
 @end

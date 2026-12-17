@@ -80,17 +80,16 @@
 - (NSString *) dix_missingRefreshTargetAlertInformativeText;
 - (void) dix_startRefreshItem: (DIXNodeSnapshot *) item
                    completion: (void (^)(BOOL changed)) completion;
-- (void) dix_completeRefreshWithOldTarget: (DIXNodeSnapshot *) oldTarget
-                             oldZoomPaths: (NSArray *) oldZoomPaths
-                          oldSelectedPath: (NSString *) oldSelectedPath
-                               oldZoomed: (DIXNodeSnapshot *) oldZoomed
-                                newTarget: (DIXNodeSnapshot *) newTarget
-                                newParent: (DIXNodeSnapshot *) newParent
-                                  newRoot: (DIXNodeSnapshot *) newRoot
-                               generation: (NSUInteger) generation
-                                    token: (DIXQueryToken *) token
-                          originalZoomedID: (DIXNodeID) originalZoomedID
-                               completion: (void (^)(BOOL ok)) completion;
+- (void) dix_applyCommittedRefreshWithOldTarget: (DIXNodeSnapshot *) oldTarget
+                                 oldSelectedPath: (NSString *) oldSelectedPath
+                                      oldZoomed: (DIXNodeSnapshot *) oldZoomed
+                                       newTarget: (DIXNodeSnapshot *) newTarget
+                                       newParent: (DIXNodeSnapshot *) newParent
+                                         newRoot: (DIXNodeSnapshot *) newRoot
+                              remappedZoomStack: (NSArray *) remappedZoomStack
+                               selectionSnapshot: (DIXNodeSnapshot *) selectionSnapshot
+                                           store: (DIXScanStore *) store
+                                      completion: (void (^)(BOOL ok)) completion;
 - (void) dix_startItemsMovedToTrash: (NSArray *) items
                        resultingURLs: (NSArray *) newFileURLs
                           completion: (void (^)(void)) completion;
@@ -114,6 +113,9 @@ NSString *OldItem = @"OldItem";
 NSString *ScanErrorsChangedNotification = @"ScanErrorsChangedNotification";
 
 static BOOL g_cancelledOpenFlag = NO;
+// Test-only hook: invalidate document generation/token at the exact committed
+// merge boundary before the document adopts the complete committed result.
+static BOOL g_dixTestInvalidateGenerationAfterRefreshCommit = NO;
 
 BOOL DIXConsumeCancelledOpenFlag(void)
 {
@@ -219,6 +221,16 @@ void DIXClearCancelledOpenFlag(void)
 - (NSUInteger) generation
 {
     return _generation;
+}
+
+- (void) dix_testSetInvalidateGenerationAfterRefreshCommit: (BOOL) invalidate
+{
+    g_dixTestInvalidateGenerationAfterRefreshCommit = invalidate;
+}
+
++ (void) dix_testResetRefreshCommitHooks
+{
+    g_dixTestInvalidateGenerationAfterRefreshCommit = NO;
 }
 
 - (void) bumpGeneration
@@ -1605,153 +1617,135 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
                                   isRoot: isRoot
                                  options: options
                             zoomedNodeID: zoomedID
-                                   token: token
-                              completion: ^(DIXNodeSnapshot *newTarget,
-                                            DIXNodeSnapshot *newParent,
-                                            DIXNodeSnapshot *newRoot,
-                                            DIXNodeID oldTargetID,
-                                            DIXNodeID newTargetID,
-                                            NSError *mergeError) {
+                        remapZoomPaths: oldZoomPaths
+                          selectedPath: oldSelectedPath
+                                 token: token
+                            completion: ^(DIXNodeSnapshot *newTarget,
+                                          DIXNodeSnapshot *newParent,
+                                          DIXNodeSnapshot *newRoot,
+                                          NSArray<DIXNodeSnapshot *> *remappedZoomStack,
+                                          DIXNodeSnapshot *selectionSnapshot,
+                                          DIXNodeID oldTargetID,
+                                          DIXNodeID newTargetID,
+                                          BOOL committed,
+                                          NSError *mergeError) {
+            (void)oldTargetID;
+            (void)newTargetID;
             DIXRemoveTempScanDirectory(stagingDirectoryURL);
-            if ( generation != _generation || [token isCancelled] || mergeError != nil || newTarget == nil )
+            if ( committed )
             {
-                if ( mergeError != nil && generation == _generation && ![token isCancelled] )
-                    [self dix_showRefreshAlertWithMessage: NSLocalizedString(@"The folder's content could not be loaded.", @"")
-                                              informative: [mergeError localizedDescription]];
-                if ( completion != nil ) completion(NO);
-                [self dix_finishMutation];
+                if ( g_dixTestInvalidateGenerationAfterRefreshCommit )
+                {
+                    g_dixTestInvalidateGenerationAfterRefreshCommit = NO;
+                    [self setShowFreeSpace: YES];
+                }
+                // Store already committed refreshed rows: adopt the complete
+                // committed result even if generation/token was invalidated in
+                // the merge window, unless this document was closed/replaced.
+                [self dix_applyCommittedRefreshWithOldTarget: oldTarget
+                                             oldSelectedPath: oldSelectedPath
+                                                  oldZoomed: oldZoomed
+                                                   newTarget: newTarget
+                                                   newParent: newParent
+                                                     newRoot: newRoot
+                                          remappedZoomStack: remappedZoomStack
+                                           selectionSnapshot: selectionSnapshot
+                                                       store: store
+                                                 completion: ^(BOOL ok) {
+                    if ( completion != nil ) completion(ok);
+                    [self dix_finishMutation];
+                }];
                 return;
             }
-            [self dix_completeRefreshWithOldTarget: oldTarget
-                                       oldZoomPaths: oldZoomPaths
-                                    oldSelectedPath: oldSelectedPath
-                                         oldZoomed: oldZoomed
-                                          newTarget: newTarget
-                                          newParent: newParent
-                                            newRoot: newRoot
-                                         generation: generation
-                                              token: token
-                                    originalZoomedID: zoomedID
-                                         completion: ^(BOOL ok) {
-                if ( completion != nil ) completion(ok);
-                [self dix_finishMutation];
-            }];
+            if ( mergeError != nil && generation == _generation && ![token isCancelled] )
+                [self dix_showRefreshAlertWithMessage: NSLocalizedString(@"The folder's content could not be loaded.", @"")
+                                          informative: [mergeError localizedDescription]];
+            if ( completion != nil ) completion(NO);
+            [self dix_finishMutation];
         }];
     }];
 }
 
-- (void) dix_completeRefreshWithOldTarget: (DIXNodeSnapshot *) oldTarget
-                             oldZoomPaths: (NSArray *) oldZoomPaths
-                          oldSelectedPath: (NSString *) oldSelectedPath
-                               oldZoomed: (DIXNodeSnapshot *) oldZoomed
-                                newTarget: (DIXNodeSnapshot *) newTarget
-                                newParent: (DIXNodeSnapshot *) newParent
-                                  newRoot: (DIXNodeSnapshot *) newRoot
-                               generation: (NSUInteger) generation
-                                    token: (DIXQueryToken *) token
-                          originalZoomedID: (DIXNodeID) originalZoomedID
-                               completion: (void (^)(BOOL ok)) completion
+- (void) dix_applyCommittedRefreshWithOldTarget: (DIXNodeSnapshot *) oldTarget
+                                 oldSelectedPath: (NSString *) oldSelectedPath
+                                      oldZoomed: (DIXNodeSnapshot *) oldZoomed
+                                       newTarget: (DIXNodeSnapshot *) newTarget
+                                       newParent: (DIXNodeSnapshot *) newParent
+                                         newRoot: (DIXNodeSnapshot *) newRoot
+                              remappedZoomStack: (NSArray *) remappedZoomStack
+                               selectionSnapshot: (DIXNodeSnapshot *) selectionSnapshot
+                                           store: (DIXScanStore *) store
+                                      completion: (void (^)(BOOL ok)) completion
 {
-    if ( generation != _generation || [token isCancelled] )
+    if ( store != _scanStore )
     {
+        if ( _closed && _scanStore == nil )
+        {
+            [_rootItem release];
+            _rootItem = nil;
+            [_zoomStack removeAllObjects];
+            [_selectedItem release];
+            _selectedItem = nil;
+        }
         if ( completion != nil ) completion(NO);
         return;
     }
-    (void)originalZoomedID;
-    DIXViewOptions options = [self dix_viewOptions];
+    if ( _closed )
+    {
+        [_rootItem release];
+        _rootItem = nil;
+        [_zoomStack removeAllObjects];
+        [_selectedItem release];
+        _selectedItem = nil;
+        if ( completion != nil ) completion(NO);
+        return;
+    }
+
     DIXNodeSnapshot *effectiveRoot = newRoot != nil ? newRoot : newTarget;
-    NSMutableArray *resolvedZoom = [NSMutableArray array];
+    if ( effectiveRoot != nil )
+    {
+        [_rootItem release];
+        _rootItem = [effectiveRoot retain];
+    }
+    [_zoomStack removeAllObjects];
+    if ( remappedZoomStack != nil )
+        [_zoomStack addObjectsFromArray: remappedZoomStack];
 
-    [self dix_resolveZoomPaths: oldZoomPaths
-                       options: options
-                  zoomedNodeID: newTarget.nodeID
-                         token: token
-                    generation: generation
-                         index: 0
-                       results: resolvedZoom
-                    completion: ^(NSArray *resolved) {
-        if ( generation != _generation || [token isCancelled] || resolved == nil )
-        {
-            if ( completion != nil ) completion(NO);
-            return;
-        }
-        DIXNodeSnapshot *newZoomed = [resolved count] > 0 ? [resolved lastObject] : effectiveRoot;
-        // Resolve the selection before mutating any document state so a
-        // failed/cancelled remap leaves root, zoom stack and selection as one
-        // consistent snapshot.
-        void (^commitState)(DIXNodeSnapshot *) = ^(DIXNodeSnapshot *newSelection) {
-            if ( generation != _generation || [token isCancelled] || _closed )
-            {
-                if ( completion != nil ) completion(NO);
-                return;
-            }
-            if ( effectiveRoot != nil )
-            {
-                [_rootItem release];
-                _rootItem = [effectiveRoot retain];
-            }
-            [_zoomStack removeAllObjects];
-            [_zoomStack addObjectsFromArray: resolved];
-            DIXNodeSnapshot *actualNewZoomed = [self zoomedItem];
-            BOOL zoomedChanged = oldZoomed == nil || actualNewZoomed == nil ||
-                                 oldZoomed.nodeID != actualNewZoomed.nodeID ||
-                                 ![oldZoomed.path isEqualToString: actualNewZoomed.path];
-            if ( zoomedChanged )
-                [self postNotificationName: ZoomedItemChangedNotification oldItem: oldZoomed newItem: actualNewZoomed];
+    DIXNodeSnapshot *actualNewZoomed = [self zoomedItem];
+    BOOL zoomedChanged = oldZoomed == nil || actualNewZoomed == nil ||
+                         oldZoomed.nodeID != actualNewZoomed.nodeID ||
+                         ![oldZoomed.path isEqualToString: actualNewZoomed.path];
+    if ( zoomedChanged )
+        [self postNotificationName: ZoomedItemChangedNotification oldItem: oldZoomed newItem: actualNewZoomed];
 
-            DIXModelChange *change = [DIXModelChange replaceChangeForOldItem: oldTarget
-                                                                      newItem: newTarget
-                                                                       parent: newParent
-                                                                        index: 0];
-            [[NSNotificationCenter defaultCenter] postNotificationName: FSItemsChangedNotification
-                                                                object: self
-                                                              userInfo: [NSDictionary dictionaryWithObject: change forKey: DIXModelChangeKey]];
+    DIXModelChange *change = [DIXModelChange replaceChangeForOldItem: oldTarget
+                                                              newItem: newTarget
+                                                               parent: newParent
+                                                                index: 0];
+    [[NSNotificationCenter defaultCenter] postNotificationName: FSItemsChangedNotification
+                                                        object: self
+                                                      userInfo: [NSDictionary dictionaryWithObject: change forKey: DIXModelChangeKey]];
 
-            if ( oldSelectedPath != nil )
-                [self dix_applySelectedItemSnapshot: newSelection forceNotify: YES];
-            else if ( _selectedItem != nil )
-                [self dix_applySelectedItemSnapshot: nil forceNotify: YES];
+    if ( oldSelectedPath != nil )
+    {
+        DIXNodeSnapshot *newSelection = selectionSnapshot;
+        if ( newSelection != nil && actualNewZoomed != nil && [newSelection isEqual: actualNewZoomed] )
+            newSelection = nil;
+        [self dix_applySelectedItemSnapshot: newSelection forceNotify: YES];
+    }
+    else if ( _selectedItem != nil )
+        [self dix_applySelectedItemSnapshot: nil forceNotify: YES];
 
-            [self fetchScanErrorsWithCompletion: nil];
-            [self fetchSkippedPathsWithCompletion: nil];
+    [self fetchScanErrorsWithCompletion: nil];
+    [self fetchSkippedPathsWithCompletion: nil];
 
-            [self dix_loadKindStatisticsWithToken: token
-                                       generation: generation
-                                       completion: ^(BOOL updated) {
-                (void)updated;
-                if ( completion != nil )
-                    completion(generation == _generation && ![token isCancelled]);
-            }];
-        };
-
-        if ( oldSelectedPath == nil )
-        {
-            commitState(nil);
-            return;
-        }
-        DIXScanStore *store = _scanStore;
-        if ( store == nil )
-        {
-            if ( completion != nil ) completion(NO);
-            return;
-        }
-        DIXNodeID newZoomedID = newZoomed != nil ? newZoomed.nodeID : DIXRootNodeID;
-        [store fetchPathNodeIDForPath: oldSelectedPath
-                       nearestAncestor: YES
-                               options: options
-                          zoomedNodeID: newZoomedID
-                                 token: token
-                            completion: ^(DIXNodeSnapshot *snapshot, NSError *error) {
-            if ( generation != _generation || [token isCancelled] || error != nil )
-            {
-                if ( completion != nil ) completion(NO);
-                return;
-            }
-            DIXNodeSnapshot *newSelection = nil;
-            if ( snapshot != nil && (newZoomed == nil || ![snapshot isEqual: newZoomed]) )
-                newSelection = snapshot;
-            commitState(newSelection);
-        }];
+    NSUInteger statsGeneration = _generation;
+    DIXQueryToken *statsToken = [[self newQueryToken] autorelease];
+    [self dix_loadKindStatisticsWithToken: statsToken
+                               generation: statsGeneration
+                               completion: ^(BOOL updated) {
+        (void)updated;
+        if ( completion != nil ) completion(YES);
     }];
 }
 

@@ -90,6 +90,22 @@ typedef void (^DIXStagingMergeCompletion)(DIXNodeSnapshot *newTargetSnapshot,
                                           DIXNodeID newTargetID,
                                           NSError *error);
 
+// Detailed merge completion: delivers all snapshots required to atomically
+// apply the committed refresh result (target/parent/root, remapped zoom stack
+// with effective final zoomed package context, and remapped/nearest-ancestor
+// selection). `committed` is YES only after the live transaction COMMIT
+// succeeds; post-commit token/close cancellation never rewrites this result
+// into a cancelled/nil result.
+typedef void (^DIXStagingMergeDetailedCompletion)(DIXNodeSnapshot *newTargetSnapshot,
+                                                  DIXNodeSnapshot *newParentSnapshot,
+                                                  DIXNodeSnapshot *newRootSnapshot,
+                                                  NSArray<DIXNodeSnapshot *> *remappedZoomStack,
+                                                  DIXNodeSnapshot *selectionSnapshot,
+                                                  DIXNodeID oldTargetID,
+                                                  DIXNodeID newTargetID,
+                                                  BOOL committed,
+                                                  NSError *error);
+
 typedef void (^DIXTrashMutationCompletion)(NSArray<DIXModelChange *> *changes,
                                            DIXNodeSnapshot *newRootSnapshot,
                                            NSError *error);
@@ -239,6 +255,22 @@ NSString *DIXTempScanRootPath(void);
                      zoomedNodeID: (DIXNodeID) zoomedID
                             token: (DIXQueryToken *) token
                        completion: (DIXStagingMergeCompletion) completion;
+
+// Detailed variant used by FileSystemDoc: resolves the post-merge target,
+// parent, root, remapped zoom stack and selection snapshots inside the same
+// store transaction before COMMIT (so cancellation/failure rolls back the
+// live rows) and delivers the complete committed result atomically on main.
+- (void)mergeStagingDatabaseAtURL: (NSURL *) stagingURL
+                    replacingPath: (NSString *) oldPath
+                         targetID: (DIXNodeID) targetID
+                         parentID: (DIXNodeID) parentID
+                           isRoot: (BOOL) isRoot
+                          options: (DIXViewOptions) options
+                     zoomedNodeID: (DIXNodeID) zoomedID
+                 remapZoomPaths: (NSArray<NSString *> *) remapZoomPaths
+                     selectedPath: (NSString *) selectedPath
+                            token: (DIXQueryToken *) token
+                       completion: (DIXStagingMergeDetailedCompletion) completion;
 
 // Atomically applies successful trash/delete operations as a batch. Each item
 // either moves when the resulting URL's destination parent directory exists
