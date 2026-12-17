@@ -16,6 +16,6 @@
 
 - (FileSystemDoc*) document;
 
-- (FSItem*) rootItem;
+- (DIXNodeSnapshot*) rootItem;
 
 @end

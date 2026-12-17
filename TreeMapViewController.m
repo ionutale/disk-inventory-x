@@ -1,5 +1,5 @@
 //
-//  FSItem.m
+//  TreeMapViewController.m
 //  Disk Inventory X
 //
 //  Created by Tjark Derlien on Mon Sep 29 2003.
@@ -18,21 +18,51 @@
 #import <TreeMapView/TreeMapView.h>
 #import "MainWindowController.h"
 #import "FileSizeFormatter.h"
-#import "FSItem-Utilities.h"
-#import "FSItemChange.h"
+#import "DIXTreeMapSnapshot.h"
+#import "DIXNodeSnapshot.h"
 
-@interface TreeMapViewController(Private)
+static const NSTimeInterval DIXTreeMapResizeReloadDelay = 0.15;
+static const NSTimeInterval DIXTreeMapDeferredApplyDelay = 0.15;
+
+@interface TreeMapViewController()
+{
+    DIXTreeMapSnapshot *_currentSnapshot;
+    DIXQueryToken *_snapshotToken; // owned retained (+1) query token
+    NSTimer *_reloadTimer;
+    NSTimer *_deferredTimer;
+    DIXTreeMapSnapshot *_deferredSnapshot;
+    NSUInteger _requestSerial;
+
+    DIXNodeSnapshot *_zoomOldSnapshot;
+    DIXNodeSnapshot *_zoomNewSnapshot;
+    BOOL _pendingZoomAnimation;
+    BOOL _updatingSelection;
+}
 
 - (void)observeValueForKeyPath:(NSString*)keyPath ofObject:(id)object change:(NSDictionary*)change context:(void*)context;
 - (void) onDocumentSelectionChanged;
 - (void) reloadData;
-- (BOOL) changeAffectsZoomedItem: (FSItemChange *) change;
+- (BOOL) changeAffectsZoomedItem: (DIXModelChange *) change;
 - (void) setupLegendView;
 - (void) rebuildLegend;
 - (void) repositionLegend;
 - (void) legendButtonClicked: (NSButton *) sender;
 - (void) highlightKindChanged: (NSNotification *) notification;
 - (void) treeMapFrameChanged: (NSNotification *) notification;
+
+- (DIXTreeMapNode *) nodeForItem: (id) item;
+- (DIXTreeMapNode *) nodeForSnapshot: (DIXNodeSnapshot *) snapshot;
+- (BOOL) isSelectableNode: (DIXTreeMapNode *) node;
+- (void) scheduleSnapshotReloadAfterDelay: (NSTimeInterval) delay;
+- (void) cancelPendingSnapshotRequest;
+- (void) cancelDeferredSnapshot;
+- (void) startSnapshotRequest;
+- (void) reloadTimerFired: (NSTimer *) timer;
+- (void) deferredTimerFired: (NSTimer *) timer;
+- (void) applySnapshot: (DIXTreeMapSnapshot *) snapshot;
+- (void) clearPendingZoomAnimation;
+- (NSArray *) nodePathInSnapshot: (DIXTreeMapSnapshot *) snapshot toNodeID: (DIXNodeID) nodeID;
+- (BOOL) isZoomingInProgress;
 
 @end
 
@@ -48,6 +78,14 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
         return [match isEqualToString: NSAppearanceNameDarkAqua];
     }
     return NO;
+}
+
+static DIXNodeSnapshot *DIXTreeMapSnapshotFromUserInfo(NSDictionary *userInfo, NSString *key)
+{
+    id value = [userInfo objectForKey: key];
+    if ( [value isKindOfClass: [DIXNodeSnapshot class]] )
+        return (DIXNodeSnapshot *)value;
+    return nil;
 }
 
 @implementation TreeMapViewController
@@ -104,21 +142,21 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
     [_treeMapView setAccessibilityRole: NSAccessibilityGroupRole];
     [_fileNameTextField setAccessibilityLabel: NSLocalizedString(@"Selected item", @"")];
     [_fileSizeTextField setAccessibilityLabel: NSLocalizedString(@"Selected item size", @"")];
-	
-	//create "free space" and "other space" items
-	//(don't use [self rootItem] as we want the root, not the zoomed item)
-	FSItem *rootItem =  [[self document] rootItem];
-	
-	_otherSpaceItem = [[FSItem alloc] initAsOtherSpaceItemForParent: rootItem];
-	_freeSpaceItem = [[FSItem alloc] initAsFreeSpaceItemForParent: rootItem];
-	
-	[self reloadData];
+
+    [self scheduleSnapshotReloadAfterDelay: 0.0];
 }
 
 - (void) dealloc
 {
-	[_otherSpaceItem release];
-	[_freeSpaceItem release];
+    [self cancelPendingSnapshotRequest];
+    [self cancelDeferredSnapshot];
+    [_reloadTimer invalidate];
+    [_reloadTimer release];
+    [_deferredTimer invalidate];
+    [_deferredTimer release];
+    [_currentSnapshot release];
+    [_zoomOldSnapshot release];
+    [_zoomNewSnapshot release];
     [_highlightedKind release];
     [_legendStackView release];
     [_legendBackdrop release];
@@ -134,106 +172,119 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
     return _document;
 }
 
-- (FSItem*) rootItem
+- (DIXNodeSnapshot*) rootItem
 {
     return [[self document] zoomedItem];
+}
+
+- (DIXTreeMapSnapshot*) currentSnapshot
+{
+    return _currentSnapshot;
 }
 
 #pragma mark --------TreeMapView data source-----------------
 
 - (id) treeMapView: (TreeMapView*) view child: (NSUInteger) index ofItem: (id) item
 {
-    FSItem *fsItem = ( item == nil ? [self rootItem] : item );
-	
-	if ( fsItem == [self rootItem]
-		 && index >= [fsItem childCount] )
-	{
-		if ( ( index - [fsItem childCount] ) == 0 )
-			return [[self document] showOtherSpace] ? _otherSpaceItem : _freeSpaceItem;
-		else
-			return _freeSpaceItem;
-	}
-	else
-		return [fsItem childAtIndex: index];
+    DIXTreeMapNode *node = [self nodeForItem: item];
+    if ( node == nil )
+        return nil;
+    NSArray<DIXTreeMapNode *> *children = [node children];
+    if ( index >= [children count] )
+        return nil;
+    return [children objectAtIndex: index];
 }
 
 - (BOOL) treeMapView: (TreeMapView*) view isNode: (id) item
 {
-    FSItem *fsItem = ( item == nil ? [self rootItem] : item );
-
-    return ![fsItem isSpecialItem] && [[self document] itemIsNode: fsItem];
+    DIXTreeMapNode *node = [self nodeForItem: item];
+    if ( node == nil || node.isSynthetic || node.isPlaceholder || node.isAggregate )
+        return NO;
+    DIXNodeSnapshot *snapshot = [node snapshot];
+    if ( snapshot == nil || snapshot.type != DIXNodeTypeFile || snapshot.isSpecialItem )
+        return NO;
+    return [[self document] itemIsNode: snapshot];
 }
 
 - (unsigned) treeMapView: (TreeMapView*) view numberOfChildrenOfItem: (id) item
 {
-    FSItem *fsItem = ( item == nil ? [self rootItem] : item );
-
-    unsigned childCount = [fsItem childCount];
-	
-	//items representing other space and free space
-	if ( fsItem == [self rootItem] )
-	{
-		FileSystemDoc *doc = [self document];
-		if ( [doc showFreeSpace] )
-			childCount ++;
-		if ( [doc showOtherSpace] )
-			childCount ++;
-	}
-	
-	return childCount;
+    DIXTreeMapNode *node = [self nodeForItem: item];
+    if ( node == nil )
+        return 0;
+    return (unsigned)[[node children] count];
 }
 
 - (unsigned long long) treeMapView: (TreeMapView*) view weightByItem: (id) item
 {
-    FSItem *fsItem = ( item == nil ? [self rootItem] : item );
-
-	unsigned long long size = [fsItem sizeValue];
-	
-	//add sizes of items representing other space and free space
-	if ( fsItem == [self rootItem] )
-	{
-		FileSystemDoc *doc = [self document];
-		if ( [doc showFreeSpace] )
-			size += [_freeSpaceItem sizeValue];
-		if ( [doc showOtherSpace] )
-			size += [_otherSpaceItem sizeValue];
-	}
-	
-    return size;
+    DIXTreeMapNode *node = [self nodeForItem: item];
+    return node != nil ? [node weight] : 0;
 }
 
 #pragma mark --------TreeMapView delegates-----------------
 
 - (NSString*) treeMapView: (TreeMapView*) view getToolTipByItem: (id) item
 {
-    FSItem *fsItem = ( item == nil ? [self rootItem] : item );
-    if ( [fsItem isSpecialItem] )
-        return [fsItem displayName];
+    DIXTreeMapNode *node = [self nodeForItem: item];
+    if ( node == nil )
+        return nil;
+    DIXNodeSnapshot *snapshot = [node snapshot];
+    if ( snapshot == nil )
+        return nil;
+
     FileSizeFormatter *formatter = [[[FileSizeFormatter alloc] init] autorelease];
-    NSString *size = [formatter stringForObjectValue: [fsItem size]] ?: @"";
-    return [NSString stringWithFormat: @"%@\n%@", [fsItem path], size];
+    if ( snapshot.type == DIXNodeTypeAggregate )
+    {
+        NSString *size = [formatter stringForObjectValue: [NSNumber numberWithUnsignedLongLong: [node weight]]] ?: @"";
+        return [NSString stringWithFormat: NSLocalizedString(@"%lu smaller items (%@)", @""),
+                                          (unsigned long)snapshot.childCount, size];
+    }
+    if ( snapshot.isSpecialItem )
+        return [snapshot displayName];
+    NSString *size = [formatter stringForObjectValue: [snapshot size]] ?: @"";
+    return [NSString stringWithFormat: @"%@\n%@", [snapshot path], size];
 }
 
 - (NSString*) treeMapView: (TreeMapView*) view labelForItem: (id) item
 {
-    FSItem *fsItem = ( item == nil ? [self rootItem] : item );
-    if ( [fsItem isSpecialItem] )
+    DIXTreeMapNode *node = [self nodeForItem: item];
+    if ( node == nil )
         return nil;
-    return [fsItem displayName];
+    DIXNodeSnapshot *snapshot = [node snapshot];
+    if ( snapshot == nil )
+        return nil;
+    if ( snapshot.type == DIXNodeTypeAggregate )
+    {
+        return [NSString stringWithFormat: NSLocalizedString(@"%lu smaller items", @""),
+                                          (unsigned long)snapshot.childCount];
+    }
+    if ( snapshot.isSpecialItem )
+        return nil;
+    return [snapshot displayName];
+}
+
+- (BOOL) treeMapView: (TreeMapView*) view shouldSelectItem: (id) item
+{
+    if ( ![item isKindOfClass: [DIXTreeMapNode class]] )
+        return NO;
+    return [self isSelectableNode: (DIXTreeMapNode *)item];
 }
 
 - (void) treeMapView: (TreeMapView*) view activateItem: (id) item
 {
-    if ( ![item isKindOfClass: [FSItem class]] )
+    if ( ![item isKindOfClass: [DIXTreeMapNode class]] )
         return;
-    FSItem *fsItem = (FSItem *)item;
-    if ( [fsItem isSpecialItem] )
+    DIXTreeMapNode *node = (DIXTreeMapNode *)item;
+    if ( ![self isSelectableNode: node] )
         return;
+    DIXNodeSnapshot *snapshot = [node snapshot];
     FileSystemDoc *doc = [self document];
-    [doc setSelectedItem: fsItem];
-    if ( [fsItem isFolder] && fsItem != [doc zoomedItem] && ![_treeMapView zoomingInProgress] )
+    [doc setSelectedItem: snapshot];
+
+    DIXNodeSnapshot *zoomedItem = [doc zoomedItem];
+    BOOL isZoomed = (zoomedItem != nil && [zoomedItem isEqual: snapshot]);
+    if ( [snapshot isFolder] && !isZoomed && ![_treeMapView zoomingInProgress] )
     {
-        [doc zoomIntoItem: fsItem];
+        [doc zoomIntoItem: snapshot];
         for ( NSWindowController *controller in [doc windowControllers] )
             [controller synchronizeWindowTitleWithDocumentName];
     }
@@ -242,8 +293,10 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
 - (void) treeMapViewZoomOut: (TreeMapView*) view
 {
     FileSystemDoc *doc = [self document];
-    FSItem *currentZoomedItem = [doc zoomedItem];
-    if ( currentZoomedItem == [doc rootItem] || [_treeMapView zoomingInProgress] )
+    DIXNodeSnapshot *currentZoomedItem = [[[doc zoomedItem] retain] autorelease];
+    DIXNodeSnapshot *rootItem = [doc rootItem];
+    if ( currentZoomedItem == nil || rootItem == nil || [currentZoomedItem isEqual: rootItem]
+         || [_treeMapView zoomingInProgress] )
         return;
     [doc zoomOutOneStep];
     [doc setSelectedItem: currentZoomedItem];
@@ -253,47 +306,51 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
 
 - (void) treeMapView: (TreeMapView*) view willDisplayItem: (id) item withRenderer: (TMVItem*) renderer
 {
-    FSItem *fsItem = ( item == nil ? [self rootItem] : item );
-	
+    DIXTreeMapNode *node = [self nodeForItem: item];
+    DIXNodeSnapshot *snapshot = [node snapshot];
 	NSColor *color = nil;
     BOOL isDark = DIXTreeMapIsDarkAppearance( _treeMapView );
-	
-	switch ( [fsItem type] )
+    NSColor *neutralFreeColor = isDark
+        ? [NSColor colorWithSRGBRed: 0.24 green: 0.24 blue: 0.26 alpha: 1.0]
+        : [NSColor colorWithSRGBRed: 0.72 green: 0.72 blue: 0.74 alpha: 1.0];
+    NSColor *neutralOtherColor = isDark
+        ? [NSColor colorWithSRGBRed: 0.13 green: 0.13 blue: 0.14 alpha: 1.0]
+        : [NSColor colorWithSRGBRed: 0.22 green: 0.22 blue: 0.23 alpha: 1.0];
+
+    DIXNodeType type = snapshot != nil ? snapshot.type : DIXNodeTypePlaceholder;
+	switch ( type )
 	{
-		case FileFolderItem:
-			color = [[[self document] fileTypeColors] colorForItem: fsItem];
+		case DIXNodeTypeFile:
+			color = [[[self document] fileTypeColors] colorForKind: [snapshot kindName]];
 			break;
-		case FreeSpaceItem:
+		case DIXNodeTypeFreeSpace:
             // Free space is intentionally neutral; tone it down in dark appearance
             // so it does not glare against the window background.
-            color = isDark
-                ? [NSColor colorWithSRGBRed: 0.24 green: 0.24 blue: 0.26 alpha: 1.0]
-                : [NSColor colorWithSRGBRed: 0.72 green: 0.72 blue: 0.74 alpha: 1.0];
+            color = neutralFreeColor;
 			break;
-		case OtherSpaceItem:
-            color = isDark
-                ? [NSColor colorWithSRGBRed: 0.13 green: 0.13 blue: 0.14 alpha: 1.0]
-                : [NSColor colorWithSRGBRed: 0.22 green: 0.22 blue: 0.23 alpha: 1.0];
+		case DIXNodeTypeOtherSpace:
+		case DIXNodeTypeAggregate:
+		case DIXNodeTypePlaceholder:
+            color = neutralOtherColor;
 			break;
 	}
 	
-    if ( _highlightedKind != nil && [fsItem type] == FileFolderItem
-        && ![[fsItem kindName] isEqualToString: _highlightedKind] )
+    if ( _highlightedKind != nil && snapshot != nil && type == DIXNodeTypeFile
+         && ![snapshot isSpecialItem]
+         && ![[snapshot kindName] isEqualToString: _highlightedKind] )
     {
         color = isDark
             ? [NSColor colorWithSRGBRed: 0.16 green: 0.16 blue: 0.18 alpha: 1.0]
             : [NSColor colorWithSRGBRed: 0.76 green: 0.76 blue: 0.78 alpha: 1.0];
     }
     if ( color == nil )
-        color = isDark
-            ? [NSColor colorWithSRGBRed: 0.24 green: 0.24 blue: 0.26 alpha: 1.0]
-            : [NSColor colorWithSRGBRed: 0.72 green: 0.72 blue: 0.74 alpha: 1.0];
+        color = neutralFreeColor;
 	[renderer setCushionColor: color];
 }
 
 - (void) treeMapView: (TreeMapView*) view willShowMenuForEvent: (NSEvent*) event
 {
-    if ( [event type] == NSRightMouseDown )
+    if ( [event type] == NSEventTypeRightMouseDown )
     {
         //right mouse click -> context menu
         //select the item hit by the click,
@@ -301,17 +358,18 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
         NSPoint point = [event locationInWindow];
 
         TMVCellId cell = [_treeMapView cellIdByPoint: point inViewCoords: NO];
-        NSAssert1( cell != nil, @"No item at %@", NSStringFromPoint(point) );
-		
-		FSItem *fsItem = [_treeMapView itemByCellId: cell];
+        id item = cell != nil ? [_treeMapView itemByCellId: cell] : nil;
+        if ( [item isKindOfClass: [DIXTreeMapNode class]] )
+        {
+            DIXTreeMapNode *node = (DIXTreeMapNode *)item;
+            if ( [self isSelectableNode: node] )
+            {
+                FileSystemDoc *document = [self document];
+                [document setSelectedItem: [node snapshot]];
+            }
+        }
 
-		if ( ![fsItem isSpecialItem] )
-		{
-			FileSystemDoc *document = [self document];
-			[document setSelectedItem: fsItem];
-		}
-		
-		[self onDocumentSelectionChanged];
+        [self onDocumentSelectionChanged];
     }
 }
 
@@ -319,77 +377,101 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
 
 - (void)treeMapViewItemTouched: (NSNotification*) notification
 {
-    FSItem *fsItem = [[notification userInfo] objectForKey: TMVTouchedItem];
+    id item = [[notification userInfo] objectForKey: TMVTouchedItem];
+    DIXTreeMapNode *node = [item isKindOfClass: [DIXTreeMapNode class]] ? (DIXTreeMapNode *)item : nil;
+    DIXNodeSnapshot *snapshot = [node snapshot];
 
-    if ( fsItem == nil )
+    if ( snapshot == nil )
     {
         [_fileNameTextField setStringValue: @""];
         [_fileSizeTextField setStringValue: @""];
+        return;
+    }
+
+    NSString *displayName = [snapshot displayName];
+    FileSizeFormatter *sizeFormatter = [[[FileSizeFormatter alloc] init] autorelease];
+    NSString *size = [sizeFormatter stringForObjectValue: [snapshot size]] ?: @"";
+
+    if ( snapshot.type == DIXNodeTypeFile && !snapshot.isSpecialItem && !snapshot.isPlaceholder )
+    {
+        displayName = [displayName stringByAppendingFormat: @" (%@)", [snapshot displayFolderName]];
+        [_fileNameTextField setStringValue: displayName];
+        [_fileSizeTextField setStringValue: [NSString stringWithFormat: @"%@, %@", [snapshot kindName], size]];
     }
     else
     {
-        NSString *displayName = [fsItem displayName];
-		FileSizeFormatter *sizeFormatter = [[[FileSizeFormatter alloc] init] autorelease];
-		NSString *size = [sizeFormatter stringForObjectValue: [fsItem size]];
-		
-		if ( ![fsItem isSpecialItem] )
-		{
-			displayName = [displayName stringByAppendingFormat: @" (%@)", [fsItem displayFolderName]];        			
-			
-			[_fileSizeTextField setStringValue: [NSString stringWithFormat: @"%@, %@", [fsItem kindName], size]];
-		}
-		else
-		{
-			[_fileSizeTextField setStringValue: @""];
-			[_fileSizeTextField setStringValue: size];
-		}
-			
-        [_fileNameTextField setStringValue: displayName];
+        // Free/other space, synthetic aggregate and placeholder rows show a
+        // neutral name plus formatted size without folder/kind decoration.
+        [_fileNameTextField setStringValue: displayName ?: @""];
+        [_fileSizeTextField setStringValue: size];
     }
 }
 
 - (void) treeMapViewSelectionDidChange: (NSNotification*) notification
 {
-    FSItem *item = [(TreeMapView*)_treeMapView selectedItem];
+    if ( _updatingSelection )
+        return;
 
+    id item = [(TreeMapView*)_treeMapView selectedItem];
     FileSystemDoc *doc = [self document];
+    DIXNodeSnapshot *current = [doc selectedItem];
 
-    //if we are notified about the selection change after we've set the selection by ourself
-    //(e.g. in 'onDocumentSelectionChanged') we don't want to post any notification
-    if ( [doc selectedItem] != item
-		 && ![item isSpecialItem] )
+    if ( item == nil )
     {
-        [doc setSelectedItem: item];
+        if ( current != nil )
+            [doc setSelectedItem: nil];
+        return;
     }
+    if ( ![item isKindOfClass: [DIXTreeMapNode class]] )
+        return;
+    DIXTreeMapNode *node = (DIXTreeMapNode *)item;
+    if ( ![self isSelectableNode: node] )
+        return;
+    DIXNodeSnapshot *snapshot = [node snapshot];
+    if ( current != nil && [current isEqual: snapshot] )
+        return;
+    [doc setSelectedItem: snapshot];
 }
 
 #pragma mark --------document notifications-----------------
 
-- (BOOL) changeAffectsZoomedItem: (FSItemChange *) change
+- (BOOL) changeAffectsZoomedItem: (DIXModelChange *) change
 {
-    if ( change == nil || change.type == FSItemChangeReload )
+    if ( change == nil || change.type == DIXModelChangeReload )
         return YES;
-    if ( change.type == FSItemChangeBatch )
+    if ( change.type == DIXModelChangeBatch )
     {
-        for ( FSItemChange *subChange in change.changes )
+        for ( DIXModelChange *subChange in change.changes )
         {
             if ( [self changeAffectsZoomedItem: subChange] )
                 return YES;
         }
         return NO;
     }
-    FSItem *zoomedItem = [self rootItem];
+
+    DIXNodeSnapshot *zoomedItem = [self rootItem];
     if ( zoomedItem == nil )
         return YES;
-    if ( change.parent == nil && change.oldItem != nil )
+
+    if ( change.parent == nil && (change.oldItem != nil || change.newItem != nil) )
         return YES;
-    FSItem *candidates[7] = { change.parent, change.oldParent, change.newParent, change.item, change.oldItem, change.newItem, change.parent };
+
+    DIXNodeSnapshot *candidates[6] = { change.parent, change.oldParent, change.newParent,
+                                       change.item, change.oldItem, change.newItem };
     for ( int i = 0; i < 6; i++ )
     {
-        FSItem *candidate = candidates[i];
+        DIXNodeSnapshot *candidate = candidates[i];
         if ( candidate == nil )
             continue;
-        if ( candidate == zoomedItem || [candidate isDescendantOf: zoomedItem] )
+        if ( [candidate isEqual: zoomedItem] || [candidate isDescendantOfSnapshot: zoomedItem] )
+            return YES;
+    }
+
+    DIXNodeID candidateIDs[6] = { change.parentID, change.oldParentID, change.newParentID,
+                                  change.itemID, change.oldItemID, change.newItemID };
+    for ( int i = 0; i < 6; i++ )
+    {
+        if ( candidateIDs[i] != DIXInvalidNodeID && candidateIDs[i] == zoomedItem.nodeID )
             return YES;
     }
     return NO;
@@ -397,50 +479,35 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
 
 - (void) itemsChanged: (NSNotification*) notification
 {
-    FSItemChange *change = [[notification userInfo] objectForKey: FSItemChangeKey];
+    DIXModelChange *change = [[notification userInfo] objectForKey: DIXModelChangeKey];
     if ( [self changeAffectsZoomedItem: change] == NO )
         return;
 
-	//create new "free space" and "other space" items
-	//(don't use [self rootItem] as we want the root, not the zoomed item)
-	FSItem *rootItem =  [[self document] rootItem];
-	
-	[_otherSpaceItem release];
-	_otherSpaceItem = [[FSItem alloc] initAsOtherSpaceItemForParent: rootItem];
-	[_freeSpaceItem release];
-	_freeSpaceItem = [[FSItem alloc] initAsFreeSpaceItemForParent: rootItem];
-	
-    [self reloadData];
+    [self clearPendingZoomAnimation];
+    [self scheduleSnapshotReloadAfterDelay: 0.05];
 }
 
 - (void) zoomedItemChanged: (NSNotification*) notification
 {
     [self rebuildLegend];
-	//just do a reload if animated zooming is turned off
-	if ( ![[NSUserDefaults standardUserDefaults] boolForKey: AnimatedZooming] )
-	{
-		[self reloadData];
-	}
-	else
-	{
-		FSItem *oldZoomedItem = [[notification userInfo] objectForKey: OldItem];
-		FSItem *newZoomedItem = [[notification userInfo] objectForKey: NewItem];
-		NSAssert( newZoomedItem == [self rootItem], @"invalid new zoomed item" );
-		
-		//did we zoom in or out?
-		BOOL didZoomIn = [newZoomedItem isDescendantOf: oldZoomedItem];
-		
-		if ( didZoomIn )
-		{
-			NSArray *itemPath = [newZoomedItem fsItemPathFromAncestor: oldZoomedItem];
-			[_treeMapView reloadAndPerformZoomIntoItem: itemPath];
-		}
-		else
-		{
-			NSArray *itemPath = [oldZoomedItem fsItemPathFromAncestor: newZoomedItem];
-			[_treeMapView reloadAndPerformZoomOutofItem: itemPath];
-		}
-	}
+
+    DIXNodeSnapshot *oldZoomedItem = DIXTreeMapSnapshotFromUserInfo([notification userInfo], OldItem);
+    DIXNodeSnapshot *newZoomedItem = DIXTreeMapSnapshotFromUserInfo([notification userInfo], NewItem);
+    if ( newZoomedItem == nil )
+        newZoomedItem = [[self document] zoomedItem];
+
+    [self clearPendingZoomAnimation];
+    if ( oldZoomedItem != nil && newZoomedItem != nil
+         && [[NSUserDefaults standardUserDefaults] boolForKey: AnimatedZooming]
+         && ([newZoomedItem isDescendantOfSnapshot: oldZoomedItem]
+             || [oldZoomedItem isDescendantOfSnapshot: newZoomedItem]) )
+    {
+        _zoomOldSnapshot = [oldZoomedItem retain];
+        _zoomNewSnapshot = [newZoomedItem retain];
+        _pendingZoomAnimation = YES;
+    }
+
+    [self scheduleSnapshotReloadAfterDelay: 0.0];
 }
 
 - (void) viewOptionChanged: (NSNotification*) notification
@@ -453,10 +520,8 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
 		 || [theOption isEqualToString: ShowOtherSpace]
 		 || [theOption isEqualToString: ShowFreeSpace] )
 	{
-		[self reloadData];
-		
-		//restore selection
-		[self onDocumentSelectionChanged];
+        [self clearPendingZoomAnimation];
+        [self scheduleSnapshotReloadAfterDelay: 0.0];
 	}
 }
 
@@ -464,6 +529,15 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
 
 - (void) windowWillClose: (NSNotification*) notification
 {
+    [self cancelPendingSnapshotRequest];
+    [self cancelDeferredSnapshot];
+    [_reloadTimer invalidate];
+    [_reloadTimer release];
+    _reloadTimer = nil;
+    [_deferredTimer invalidate];
+    [_deferredTimer release];
+    _deferredTimer = nil;
+
 	[[self document] removeObserver: self forKeyPath: DocKeySelectedItem];
     @try { [[self document] removeObserver: self forKeyPath: @"kindStatistics"]; } @catch (NSException *e) {}
 	
@@ -471,9 +545,7 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
 	[[NSUserDefaultsController sharedUserDefaultsController] removeObserver: self forKeyPath: [@"values." stringByAppendingString: ShareKindColors]];
 }
 
-@end
-
-@implementation TreeMapViewController(Private)
+#pragma mark --------private helpers-----------------
 
 - (void)observeValueForKeyPath:(NSString*)keyPath ofObject:(id)object change:(NSDictionary*)change context:(void*)context
 {
@@ -491,27 +563,284 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
 	}
 }
 
-- (void) onDocumentSelectionChanged
+- (DIXTreeMapNode *) nodeForItem: (id) item
 {
-	FSItem *item = [[self document] selectedItem];
-    if ( item != nil )
-        [_treeMapView setAccessibilityValue: [NSString stringWithFormat: NSLocalizedString(@"Selected: %@", @""), [item displayPath] ?: [item displayName] ?: @""]];
-    else
-        [_treeMapView setAccessibilityValue: @""];
-	
-	if ( item == (FSItem*) [_treeMapView selectedItem] )
-		return;
-
-	if ( item == nil )
-		[_treeMapView selectItemByCellId: nil];
-	else
-		[_treeMapView selectItemByPathToItem: [item fsItemPathFromAncestor: [self rootItem]]];
+    if ( item == nil )
+        return [_currentSnapshot rootNode];
+    if ( [item isKindOfClass: [DIXTreeMapNode class]] )
+        return (DIXTreeMapNode *)item;
+    return nil;
 }
 
-- (void) reloadData;
+- (DIXTreeMapNode *) nodeForSnapshot: (DIXNodeSnapshot *) snapshot
 {
-	[_treeMapView reloadData];
-	[self onDocumentSelectionChanged];
+    if ( snapshot == nil || _currentSnapshot == nil )
+        return nil;
+    return [_currentSnapshot nodeForNodeID: snapshot.nodeID];
+}
+
+- (BOOL) isSelectableNode: (DIXTreeMapNode *) node
+{
+    if ( node == nil || node.isSynthetic || node.isAggregate || node.isPlaceholder )
+        return NO;
+    DIXNodeSnapshot *snapshot = [node snapshot];
+    if ( snapshot == nil || snapshot.type != DIXNodeTypeFile || snapshot.isSpecialItem )
+        return NO;
+    return YES;
+}
+
+- (BOOL) isZoomingInProgress
+{
+    return [_treeMapView respondsToSelector: @selector(zoomingInProgress)] && [_treeMapView zoomingInProgress];
+}
+
+- (void) cancelPendingSnapshotRequest
+{
+    _requestSerial += 1;
+    if ( _snapshotToken != nil )
+    {
+        [_snapshotToken cancel];
+        [_snapshotToken release];
+        _snapshotToken = nil;
+    }
+}
+
+- (void) cancelDeferredSnapshot
+{
+    [_deferredTimer invalidate];
+    [_deferredTimer release];
+    _deferredTimer = nil;
+    [_deferredSnapshot release];
+    _deferredSnapshot = nil;
+}
+
+- (void) scheduleSnapshotReloadAfterDelay: (NSTimeInterval) delay
+{
+    [self cancelPendingSnapshotRequest];
+    [self cancelDeferredSnapshot];
+    [_reloadTimer invalidate];
+    [_reloadTimer release];
+    _reloadTimer = [[NSTimer timerWithTimeInterval: delay
+                                            target: self
+                                          selector: @selector(reloadTimerFired:)
+                                          userInfo: nil
+                                           repeats: NO] retain];
+    [[NSRunLoop mainRunLoop] addTimer: _reloadTimer forMode: NSRunLoopCommonModes];
+}
+
+- (void) reloadTimerFired: (NSTimer *) timer
+{
+    (void)timer;
+    [self startSnapshotRequest];
+}
+
+- (void) deferredTimerFired: (NSTimer *) timer
+{
+    (void)timer;
+    if ( _deferredSnapshot == nil )
+        return;
+    if ( [self isZoomingInProgress] )
+    {
+        [_deferredTimer invalidate];
+        [_deferredTimer release];
+        _deferredTimer = [[NSTimer timerWithTimeInterval: DIXTreeMapDeferredApplyDelay
+                                                  target: self
+                                                selector: @selector(deferredTimerFired:)
+                                                userInfo: nil
+                                                 repeats: NO] retain];
+        [[NSRunLoop mainRunLoop] addTimer: _deferredTimer forMode: NSRunLoopCommonModes];
+        return;
+    }
+    DIXTreeMapSnapshot *snapshot = [[_deferredSnapshot retain] autorelease];
+    [self cancelDeferredSnapshot];
+    [self applySnapshot: snapshot];
+}
+
+- (void) startSnapshotRequest
+{
+    FileSystemDoc *doc = [self document];
+    if ( doc == nil || _treeMapView == nil )
+        return;
+
+    [self cancelPendingSnapshotRequest];
+    NSUInteger serial = _requestSerial;
+    NSUInteger generation = [doc generation];
+    NSSize boundsSize = [_treeMapView bounds].size;
+    DIXQueryToken *token = [doc newQueryToken]; // retained (+1)
+    _snapshotToken = token;
+
+    [doc fetchTreeMapSnapshotForBoundsSize: boundsSize
+                                    token: token
+                               completion: ^(DIXTreeMapSnapshot *snapshot, NSError *error) {
+        FileSystemDoc *currentDoc = [self document];
+        BOOL currentToken = (_snapshotToken == token);
+        BOOL cancelled = [token isCancelled];
+        BOOL stale = (serial != _requestSerial) || (currentDoc != doc) || (currentDoc == nil)
+            || ([currentDoc generation] != generation);
+        if ( currentToken )
+        {
+            _snapshotToken = nil;
+            [token release];
+        }
+        if ( !currentToken || cancelled || stale )
+            return;
+        if ( error != nil || snapshot == nil )
+            return;
+
+        if ( [self isZoomingInProgress] )
+        {
+            [_deferredSnapshot release];
+            _deferredSnapshot = [snapshot retain];
+            [_deferredTimer invalidate];
+            [_deferredTimer release];
+            _deferredTimer = [[NSTimer timerWithTimeInterval: DIXTreeMapDeferredApplyDelay
+                                                      target: self
+                                                    selector: @selector(deferredTimerFired:)
+                                                    userInfo: nil
+                                                     repeats: NO] retain];
+            [[NSRunLoop mainRunLoop] addTimer: _deferredTimer forMode: NSRunLoopCommonModes];
+            return;
+        }
+
+        [self applySnapshot: snapshot];
+    }];
+}
+
+- (void) clearPendingZoomAnimation
+{
+    [_zoomOldSnapshot release];
+    _zoomOldSnapshot = nil;
+    [_zoomNewSnapshot release];
+    _zoomNewSnapshot = nil;
+    _pendingZoomAnimation = NO;
+}
+
+- (NSArray *) nodePathInSnapshot: (DIXTreeMapSnapshot *) snapshot toNodeID: (DIXNodeID) nodeID
+{
+    if ( snapshot == nil )
+        return nil;
+    DIXTreeMapNode *node = [snapshot nodeForNodeID: nodeID];
+    if ( node == nil )
+        return nil;
+    NSArray *path = [node pathFromRoot];
+    if ( [path count] == 0 || [path objectAtIndex: 0] != [snapshot rootNode] )
+        return nil;
+    return path;
+}
+
+- (void) applySnapshot: (DIXTreeMapSnapshot *) snapshot
+{
+    if ( snapshot == nil )
+        return;
+
+    // Take ownership of the previous snapshot reference so it stays alive while
+    // the view/renderer tree may still reference its DIXTreeMapNode pointers
+    // (especially during zoom animation).
+    DIXTreeMapSnapshot *oldSnapshot = _currentSnapshot;
+    _currentSnapshot = [snapshot retain];
+
+    BOOL didAnimate = NO;
+    if ( _pendingZoomAnimation && _zoomOldSnapshot != nil && _zoomNewSnapshot != nil
+         && oldSnapshot != nil && [oldSnapshot rootID] == [_zoomOldSnapshot nodeID] )
+    {
+        if ( [_zoomNewSnapshot isDescendantOfSnapshot: _zoomOldSnapshot] )
+        {
+            NSArray *path = [self nodePathInSnapshot: oldSnapshot toNodeID: [_zoomNewSnapshot nodeID]];
+            if ( path != nil && [path count] > 0 )
+            {
+                [_treeMapView reloadAndPerformZoomIntoItem: path];
+                didAnimate = YES;
+            }
+        }
+        else if ( [_zoomOldSnapshot isDescendantOfSnapshot: _zoomNewSnapshot] )
+        {
+            NSArray *path = [self nodePathInSnapshot: snapshot toNodeID: [_zoomOldSnapshot nodeID]];
+            if ( path != nil && [path count] > 0 )
+            {
+                [_treeMapView reloadAndPerformZoomOutofItem: path];
+                didAnimate = YES;
+            }
+        }
+    }
+
+    if ( !didAnimate )
+        [_treeMapView reloadData];
+
+    [self clearPendingZoomAnimation];
+    [self onDocumentSelectionChanged];
+    [oldSnapshot release];
+}
+
+- (void) onDocumentSelectionChanged
+{
+    FileSystemDoc *doc = [self document];
+    DIXNodeSnapshot *item = [doc selectedItem];
+    if ( item != nil )
+        [_treeMapView setAccessibilityValue: [NSString stringWithFormat: NSLocalizedString(@"Selected: %@", @""),
+                                               [item displayPath] ?: [item displayName] ?: @""]];
+    else
+        [_treeMapView setAccessibilityValue: @""];
+
+    if ( _treeMapView == nil )
+        return;
+
+    if ( item == nil || item.isPlaceholder || item.isSpecialItem || _currentSnapshot == nil )
+    {
+        id selected = [_treeMapView selectedItem];
+        if ( selected != nil )
+        {
+            _updatingSelection = YES;
+            [_treeMapView selectItemByCellId: nil];
+            _updatingSelection = NO;
+        }
+        return;
+    }
+
+    id selectedItem = [_treeMapView selectedItem];
+    if ( [selectedItem isKindOfClass: [DIXTreeMapNode class]] )
+    {
+        DIXNodeSnapshot *selectedSnapshot = [(DIXTreeMapNode *)selectedItem snapshot];
+        if ( selectedSnapshot != nil && selectedSnapshot.type == item.type
+             && selectedSnapshot.nodeID == item.nodeID )
+            return;
+    }
+
+    DIXTreeMapNode *node = [_currentSnapshot nodeForNodeID: item.nodeID];
+    if ( node == nil || node == [_currentSnapshot rootNode]
+         || node.snapshot.type != item.type || ![self isSelectableNode: node] )
+    {
+        id selected = [_treeMapView selectedItem];
+        if ( selected != nil )
+        {
+            _updatingSelection = YES;
+            [_treeMapView selectItemByCellId: nil];
+            _updatingSelection = NO;
+        }
+        return;
+    }
+
+    NSArray *path = [node pathFromRoot];
+    if ( [path count] == 0 || [path objectAtIndex: 0] != [_currentSnapshot rootNode] )
+    {
+        id selected = [_treeMapView selectedItem];
+        if ( selected != nil )
+        {
+            _updatingSelection = YES;
+            [_treeMapView selectItemByCellId: nil];
+            _updatingSelection = NO;
+        }
+        return;
+    }
+
+    _updatingSelection = YES;
+    [_treeMapView selectItemByPathToItem: path];
+    _updatingSelection = NO;
+}
+
+- (void) reloadData
+{
+    [_treeMapView reloadData];
+    [self onDocumentSelectionChanged];
 }
 
 - (void) setupLegendView
@@ -541,7 +870,9 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
     FileSystemDoc *doc = [self document];
     if ( doc == nil )
         return;
-    NSArray *stats = [[[[doc kindStatistics] allValues] sortedArrayUsingSelector: @selector(compareSizeDescendingly:)] retain];
+    NSDictionary *statistics = [doc kindStatistics];
+    NSArray *allStats = statistics != nil ? [statistics allValues] : [NSArray array];
+    NSArray *stats = [[allStats sortedArrayUsingSelector: @selector(compareSizeDescendingly:)] retain];
     NSUInteger count = 0;
     CGFloat maxWidth = 120.0;
     FileTypeColors *colors = [doc fileTypeColors];
@@ -551,6 +882,8 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
     NSMutableArray *buttons = [NSMutableArray array];
     for ( FileKindStatistic *stat in stats )
     {
+        if ( ![stat isKindOfClass: [FileKindStatistic class]] )
+            continue;
         if ( count >= 10 )
             break;
         NSString *kind = [stat kindName];
@@ -572,12 +905,12 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
 
         NSButton *button = [[NSButton alloc] initWithFrame: NSMakeRect(0, 0, maxWidth, 18.0)];
         [button setBordered: NO];
-        [button setAlignment: NSLeftTextAlignment];
+        [button setAlignment: NSTextAlignmentLeft];
         [button setAttributedTitle: title];
         [button setTarget: self];
         [button setAction: @selector(legendButtonClicked:)];
-        [button setRepresentedObject: kind];
-        [button setState: (_highlightedKind != nil && [_highlightedKind isEqualToString: kind]) ? NSOnState : NSOffState];
+        [[button cell] setRepresentedObject: kind];
+        [button setState: (_highlightedKind != nil && [_highlightedKind isEqualToString: kind]) ? NSControlStateValueOn : NSControlStateValueOff];
         [button setAccessibilityLabel: [NSString stringWithFormat: NSLocalizedString(@"Highlight %@ blocks", @""), kind]];
         [button setAccessibilityHelp: NSLocalizedString(@"Activate to highlight blocks of this kind.", @"")];
         [_legendStackView addSubview: button];
@@ -617,11 +950,15 @@ static BOOL DIXTreeMapIsDarkAppearance(NSView *view)
 - (void) treeMapFrameChanged: (NSNotification *) notification
 {
     [self repositionLegend];
+    if ( _pendingZoomAnimation )
+        return;
+    [self scheduleSnapshotReloadAfterDelay: DIXTreeMapResizeReloadDelay];
 }
 
 - (void) legendButtonClicked: (NSButton *) sender
 {
-    NSString *kind = [sender representedObject];
+    id represented = [[sender cell] representedObject];
+    NSString *kind = [represented isKindOfClass: [NSString class]] ? (NSString *)represented : nil;
     NSString *newKind = nil;
     if ( _highlightedKind == nil || ![kind isEqualToString: _highlightedKind] )
         newKind = kind;
