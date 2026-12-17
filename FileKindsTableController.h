@@ -15,6 +15,7 @@
     NSMutableDictionary *_cushionImages;
     FileSizeFormatter *_sizeFormatter;
     BOOL _syncingTableSelection;
+    NSString *_selectedKindName;
 }
 
 - (FileSystemDoc*) document;

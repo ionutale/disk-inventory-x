@@ -68,12 +68,22 @@
 
 - (NSArray *)arrangeObjects:(NSArray *)objects
 {
-	NSMutableArray *arrangedObjects = [[objects mutableCopy] autorelease];
-		
-	[arrangedObjects sortUsingDescriptors: [self sortDescriptors]];
+	NSMutableArray *arrangedObjects = [NSMutableArray array];
+	if ( objects != nil )
+	{
+		for ( id object in objects )
+		{
+			if ( [object isKindOfClass: [FileKindStatistic class]] )
+				[arrangedObjects addObject: object];
+		}
+	}
+
+	NSArray *sortDescriptors = [self sortDescriptors];
+	if ( [sortDescriptors count] > 0 )
+		[arrangedObjects sortUsingDescriptors: sortDescriptors];
 
 	unsigned totalFileCount = 0;
-	unsigned i = [arrangedObjects count];
+	unsigned i = (unsigned)[arrangedObjects count];
 	while ( i-- )
 		totalFileCount += [(FileKindStatistic*) [arrangedObjects objectAtIndex: i] fileCount];
 			
@@ -88,19 +98,51 @@
 - (void) rearrangeObjects
 {
 	NSUInteger oldSelectionIndex = [self selectionIndex];
+	id oldSelection = [self selection];
+	NSString *oldKindName = nil;
+	if ( oldSelectionIndex != NSNotFound && oldSelection != nil && !NSIsControllerMarker( oldSelection ) &&
+         [oldSelection isKindOfClass: [FileKindStatistic class]] )
+	{
+		oldKindName = [[[(FileKindStatistic *)oldSelection kindName] copy] autorelease];
+	}
 	
 	[super rearrangeObjects];
 	
 	NSArray *kindStatistics = [self arrangedObjects];
 	
-	if ( NSIsControllerMarker( kindStatistics ) )
+	if ( ![kindStatistics isKindOfClass: [NSArray class]] )
 		return;
 	
-	//we always want a valid selection
+	// Preserve the selected kind by name across asynchronous statistics rebuilds.
+	NSUInteger desiredIndex = NSNotFound;
 	if ( oldSelectionIndex == 0 )
-		[self setSelectionIndex: 0];
-	else if ( [self selectionIndex] == NSNotFound )
+	{
+		desiredIndex = 0;
+	}
+	else if ( oldKindName != nil )
+	{
+		NSUInteger index;
+		for ( index = 0; index < [kindStatistics count]; index++ )
+		{
+			id object = [kindStatistics objectAtIndex: index];
+			if ( [object isKindOfClass: [FileKindStatistic class]] &&
+                 [[(FileKindStatistic *)object kindName] isEqualToString: oldKindName] )
+			{
+				desiredIndex = index;
+				break;
+			}
+		}
+	}
+
+	if ( desiredIndex != NSNotFound )
+	{
+		[self setSelectionIndex: desiredIndex];
+	}
+	else if ( oldSelectionIndex != 0 && [self selectionIndex] == NSNotFound )
+	{
+		//we always want a valid selection
 		[self setSelectionIndex: ([kindStatistics count] == 0 ? 0 : 1)];
+	}
 	
 	[self setFileKindsImages];
 }
@@ -152,6 +194,16 @@
 	//It's really a pity that NSPopUpButton doesn't support to set an image via bindings (or I didn't get it).
 	//So we have to do it manually here.
 	
+	FileSystemDoc *doc = [self document];
+	if ( doc == nil || _kindsPopUpButton == nil )
+		return;
+	NSArray *kindStatistics = [self arrangedObjects];
+	if ( ![kindStatistics isKindOfClass: [NSArray class]] )
+		return;
+	FileTypeColors *kindColors = [doc fileTypeColors];
+	if ( kindColors == nil )
+		return;
+
 	int imageHeight = [[[_kindsPopUpButton cell] font] pointSize];
 	int imageWidth = (float)imageHeight * 1.5 ;
 		
@@ -161,8 +213,6 @@
 	
 	[cushionRenderer addRidgeByHeightFactor: 0.6];
 	
-	FileTypeColors *kindColors = [[self document] fileTypeColors];
-	NSArray *kindStatistics = [self arrangedObjects];
 	NSArray *popupItems = [_kindsPopUpButton itemArray];
 	
 	unsigned i;
@@ -171,16 +221,25 @@
 		NSMenuItem* menuItem = [popupItems objectAtIndex: i];
 		//the menu item's represented object is a NSNumber giving an array index of our arranged objects
 		NSNumber *index = [menuItem representedObject];
-		FileKindStatistic *stat = [kindStatistics objectAtIndex: [index unsignedIntValue]];
+		if ( ![index isKindOfClass: [NSNumber class]] )
+			continue;
+		NSUInteger statIndex = [index unsignedIntegerValue];
+		if ( statIndex >= [kindStatistics count] )
+			continue;
+		id stat = [kindStatistics objectAtIndex: statIndex];
 		
-		if ( ![stat isAllFileKindsItem] )
+		if ( [stat isKindOfClass: [FileKindStatistic class]] )
 		{
+			FileKindStatistic *kindStat = (FileKindStatistic *)stat;
+			NSString *kindName = [kindStat kindName];
+			if ( kindName == nil )
+				kindName = @"";
 			//create a Bitmap with 24 bit color depth and no alpha component							 
 			NSBitmapImageRep* bitmap = [[NSBitmapImageRep alloc]
 										initRGBBitmapWithWidth: imageWidth height: imageHeight];
 			
 			//..and draw a cushion in that bitmap
-			[cushionRenderer setColor: [kindColors colorForKind: [stat kindName]]];
+			[cushionRenderer setColor: [kindColors colorForKind: kindName]];
 			[cushionRenderer renderCushionInBitmap: bitmap];
 			
 			//create an an image with this bitmap
@@ -190,7 +249,7 @@
 			//set image in menu item
 			[menuItem setImage: image];
 			
-			NSString *title = [[stat kindName] stringByAppendingFormat: @"  (%u)", [stat fileCount]];
+			NSString *title = [kindName stringByAppendingFormat: @"  (%u)", [kindStat fileCount]];
 			[menuItem setTitle: title];
 		}
 	}

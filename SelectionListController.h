@@ -21,7 +21,6 @@
 #import <Cocoa/Cocoa.h>
 #import "GenericArrayController.h"
 #import "FileSystemDoc.h"
-#import "FSItemIndex.h"
 
 @interface SelectionListController : GenericArrayController
 {
@@ -29,20 +28,16 @@
 	IBOutlet NSWindowController *_windowController;
 	IBOutlet GenericArrayController *_kindsPopupController;
 	IBOutlet NSSearchField *_searchField;
-    NSString *_serachString;
-	NSMutableDictionary *_indexes;
-	FSItemIndexType _indexToSearch;
-    NSOperationQueue *_searchQueue;
+    NSString *_searchString;
+    NSMutableArray *_rows;
+    DIXQueryToken *_queryToken;
+    NSUInteger _nextOffset;
+    BOOL _hasMore;
+    BOOL _loading;
+    DIXSearchScope _scopes;
+    NSArray *_sortDescriptors;
     NSTimer *_searchTimer;
-    int64_t _searchToken;
-    NSArray *_searchResults;
-    BOOL _searchActive;
-    BOOL _searchPending;
-    NSArray *_lastSearchSourceItems;
-    id _lastCollectionModel;
-    NSUInteger _searchSourceVersion;
-    FSItemIndex *_backgroundIndex;
-    NSUInteger _backgroundIndexVersion;
+    BOOL _didAwake;
 }
 
 - (FileSystemDoc*) document;
@@ -55,5 +50,7 @@
 - (IBAction) searchInNames: (id) sender;
 - (IBAction) searchInKindNames: (id) sender;
 - (IBAction) searchInPaths: (id) sender;
+
+- (void) loadMoreRows;
 
 @end
