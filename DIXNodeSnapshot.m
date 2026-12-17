@@ -25,6 +25,32 @@ static BOOL DIXSnapshotPathIsWithinRootPath(NSString *path, NSString *rootPath)
     return [path hasPrefix: prefix];
 }
 
+static NSString *DIXSnapshotNormalizedPath(NSString *path)
+{
+    if ( [path length] == 0 )
+        return nil;
+    NSUInteger length = [path length];
+    while ( length > 1 && [path characterAtIndex: length - 1] == '/' )
+        length--;
+    if ( length == [path length] )
+        return path;
+    return [path substringToIndex: length];
+}
+
+static BOOL DIXSnapshotPathIsStrictDescendant(NSString *path, NSString *ancestorPath)
+{
+    NSString *normalizedPath = DIXSnapshotNormalizedPath(path);
+    NSString *normalizedAncestor = DIXSnapshotNormalizedPath(ancestorPath);
+    if ( [normalizedPath length] == 0 || [normalizedAncestor length] == 0 )
+        return NO;
+    if ( [normalizedPath isEqualToString: normalizedAncestor] )
+        return NO;
+    if ( [normalizedAncestor isEqualToString: @"/"] )
+        return [normalizedPath hasPrefix: @"/"] && [normalizedPath length] > 1;
+    NSString *prefix = [normalizedAncestor stringByAppendingString: @"/"];
+    return [normalizedPath hasPrefix: prefix];
+}
+
 @implementation DIXNodeSnapshot
 
 + (void) initialize
@@ -214,15 +240,11 @@ static BOOL DIXSnapshotPathIsWithinRootPath(NSString *path, NSString *rootPath)
     DIXNodeSnapshot *other = (DIXNodeSnapshot *)object;
     if ( _type != other->_type )
         return NO;
-    if ( _type != DIXNodeTypeFile )
-        return YES; // special/placeholder/aggregate identity is by type
     return _nodeID == other->_nodeID;
 }
 
 - (NSUInteger) hash
 {
-    if ( _type != DIXNodeTypeFile )
-        return (NSUInteger)(_type * 1000003);
     return (NSUInteger)((uint64_t)_nodeID * 31u + (uint64_t)_type);
 }
 
@@ -260,6 +282,18 @@ static BOOL DIXSnapshotPathIsWithinRootPath(NSString *path, NSString *rootPath)
 - (BOOL) isPlaceholder
 {
     return _type == DIXNodeTypePlaceholder;
+}
+
+- (BOOL) isDescendantOfSnapshot: (DIXNodeSnapshot *) ancestor
+{
+    if ( ancestor == nil )
+        return NO;
+    return [self isDescendantOfPath: ancestor.path];
+}
+
+- (BOOL) isDescendantOfPath: (NSString *) ancestorPath
+{
+    return DIXSnapshotPathIsStrictDescendant(_path, ancestorPath);
 }
 
 - (NSString *) displayName

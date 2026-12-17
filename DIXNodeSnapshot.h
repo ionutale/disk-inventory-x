@@ -115,6 +115,11 @@ extern NSString * const DIXNodeSnapshotIconCacheDidUpdateNotification;
 - (BOOL)isInaccessible;
 - (BOOL)isPlaceholder;
 
+// Strict path-based ancestry (legacy FSItem isDescendantOf: semantics).
+// Returns NO for a nil ancestor, the same snapshot, or equal paths.
+- (BOOL)isDescendantOfSnapshot: (DIXNodeSnapshot *) ancestor;
+- (BOOL)isDescendantOfPath: (NSString *) ancestorPath;
+
 - (NSString *)displayName;
 - (NSString *)displayPath;
 - (NSString *)displayFolderName;

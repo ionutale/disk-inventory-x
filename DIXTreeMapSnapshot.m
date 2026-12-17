@@ -69,6 +69,21 @@ const double DIXTreeMapMinimumNodeArea = 1.0;
     _parent = parent;
 }
 
+- (NSArray<DIXTreeMapNode *> *) pathFromRoot
+{
+    NSMutableArray<DIXTreeMapNode *> *reversePath = [NSMutableArray array];
+    DIXTreeMapNode *node = self;
+    while ( node != nil )
+    {
+        [reversePath addObject: node];
+        node = node->_parent;
+    }
+    NSMutableArray<DIXTreeMapNode *> *path = [NSMutableArray arrayWithCapacity: [reversePath count]];
+    for ( NSInteger i = (NSInteger)[reversePath count] - 1; i >= 0; i-- )
+        [path addObject: [reversePath objectAtIndex: (NSUInteger)i]];
+    return path;
+}
+
 @end
 
 @implementation DIXTreeMapSnapshot

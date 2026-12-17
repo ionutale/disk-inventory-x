@@ -43,6 +43,10 @@ extern const double DIXTreeMapMinimumNodeArea;      // 1.0 pt^2
                         children: (NSArray<DIXTreeMapNode *> *) children
                           rootID: (DIXNodeID) rootID;
 
+// Autoreleased array of nodes ordered root..self by walking the non-retained
+// parent chain; stops at the top if the chain is broken.
+- (NSArray<DIXTreeMapNode *> *) pathFromRoot;
+
 @end
 
 @interface DIXTreeMapSnapshot : NSObject

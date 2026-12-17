@@ -1334,28 +1334,91 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertEqualObjects(copy, original);
     XCTAssertEqual([copy hash], [original hash]);
 
-    // Special/placeholder/aggregate identity is by type, not node ID/name/size.
+    // Special free/other-space identity uses fixed node IDs, so it remains
+    // equal regardless of parent/size. Placeholder/aggregate rows use unique
+    // negative node IDs and are equal only for the same type + node ID.
     DIXNodeSnapshot *free1 = [DIXNodeSnapshot freeSpaceItemForParentID: 1 size: 100];
     DIXNodeSnapshot *free2 = [DIXNodeSnapshot specialItemWithType: DIXNodeTypeFreeSpace parentID: 9 size: 999];
-    DIXNodeSnapshot *other = [DIXNodeSnapshot otherSpaceItemForParentID: 1 size: 100];
+    DIXNodeSnapshot *other1 = [DIXNodeSnapshot otherSpaceItemForParentID: 1 size: 100];
+    DIXNodeSnapshot *other2 = [DIXNodeSnapshot specialItemWithType: DIXNodeTypeOtherSpace parentID: 9 size: 999];
     XCTAssertEqualObjects(free1, free2);
     XCTAssertEqual([free1 hash], [free2 hash]);
-    XCTAssertNotEqualObjects(free1, other);
+    XCTAssertEqualObjects(other1, other2);
+    XCTAssertEqual([other1 hash], [other2 hash]);
+    XCTAssertNotEqualObjects(free1, other1);
     XCTAssertNotEqualObjects(free1, original);
 
     DIXNodeSnapshot *placeholder1 = [DIXNodeSnapshot placeholderWithNodeID: -1001 parentID: 1 name: @"Loading 1..."];
+    DIXNodeSnapshot *placeholder1SameID = [DIXNodeSnapshot placeholderWithNodeID: -1001 parentID: 2 name: @"Loading 2..."];
     DIXNodeSnapshot *placeholder2 = [DIXNodeSnapshot placeholderWithNodeID: -1002 parentID: 2 name: @"Loading 2..."];
-    XCTAssertEqualObjects(placeholder1, placeholder2);
-    XCTAssertEqual([placeholder1 hash], [placeholder2 hash]);
+    XCTAssertEqualObjects(placeholder1, placeholder1SameID);
+    XCTAssertEqual([placeholder1 hash], [placeholder1SameID hash]);
+    XCTAssertNotEqualObjects(placeholder1, placeholder2);
     XCTAssertNotEqualObjects(placeholder1, free1);
     XCTAssertNotEqualObjects(placeholder1, original);
 
     DIXNodeSnapshot *aggregate1 = [DIXNodeSnapshot aggregateWithNodeID: -2001 parentID: 1 name: @"10 smaller items" size: 500 childCount: 10];
+    DIXNodeSnapshot *aggregate1SameID = [DIXNodeSnapshot aggregateWithNodeID: -2001 parentID: 2 name: @"5 smaller items" size: 50 childCount: 5];
     DIXNodeSnapshot *aggregate2 = [DIXNodeSnapshot aggregateWithNodeID: -2002 parentID: 2 name: @"5 smaller items" size: 50 childCount: 5];
-    XCTAssertEqualObjects(aggregate1, aggregate2);
-    XCTAssertEqual([aggregate1 hash], [aggregate2 hash]);
+    XCTAssertEqualObjects(aggregate1, aggregate1SameID);
+    XCTAssertEqual([aggregate1 hash], [aggregate1SameID hash]);
+    XCTAssertNotEqualObjects(aggregate1, aggregate2);
     XCTAssertNotEqualObjects(aggregate1, placeholder1);
     XCTAssertNotEqualObjects(aggregate1, free1);
+
+    // Same node ID but different type is not equal.
+    DIXNodeSnapshot *sameIDPlaceholder = [DIXNodeSnapshot placeholderWithNodeID: -2001 parentID: 1 name: @"placeholder"];
+    XCTAssertNotEqualObjects(sameIDPlaceholder, aggregate1);
+}
+
+- (void) testNodeSnapshotPathAncestryHelpers
+{
+    DIXNodeSnapshot *root = DIXTestFileSnapshot(1, DIXInvalidNodeID, @"/", @"/", @"Folder", DIXNodeFlagDirectory,
+                                                 0, 0, 0, 1, DIXInvalidNodeID, NO, nil);
+    DIXNodeSnapshot *foo = DIXTestFileSnapshot(2, 1, @"foo", @"/tmp/foo", @"Folder", DIXNodeFlagDirectory,
+                                               0, 0, 0, 2, DIXInvalidNodeID, NO, nil);
+    DIXNodeSnapshot *bar = DIXTestFileSnapshot(3, 2, @"bar", @"/tmp/foo/bar", @"Folder", DIXNodeFlagDirectory,
+                                               0, 0, 0, 1, DIXInvalidNodeID, NO, nil);
+    DIXNodeSnapshot *baz = DIXTestFileSnapshot(4, 3, @"baz", @"/tmp/foo/bar/baz", @"Data", 0,
+                                               0, 0, 0, 0, DIXInvalidNodeID, NO, nil);
+    DIXNodeSnapshot *prefixSibling = DIXTestFileSnapshot(5, 1, @"foobar", @"/tmp/foobar", @"Folder", DIXNodeFlagDirectory,
+                                                         0, 0, 0, 0, DIXInvalidNodeID, NO, nil);
+    DIXNodeSnapshot *fooSamePath = DIXTestFileSnapshot(6, 1, @"foo", @"/tmp/foo", @"Folder", DIXNodeFlagDirectory,
+                                                       0, 0, 0, 0, DIXInvalidNodeID, NO, nil);
+    DIXNodeSnapshot *emptyPath = DIXTestFileSnapshot(7, 1, @"", @"", @"Folder", DIXNodeFlagDirectory,
+                                                     0, 0, 0, 0, DIXInvalidNodeID, NO, nil);
+    DIXNodeSnapshot *trailingBar = DIXTestFileSnapshot(8, 2, @"bar", @"/tmp/foo/bar/", @"Folder", DIXNodeFlagDirectory,
+                                                       0, 0, 0, 0, DIXInvalidNodeID, NO, nil);
+
+    XCTAssertFalse([foo isDescendantOfSnapshot: nil]);
+    XCTAssertFalse([foo isDescendantOfSnapshot: foo]);
+    XCTAssertFalse([foo isDescendantOfSnapshot: fooSamePath]);
+    XCTAssertTrue([bar isDescendantOfSnapshot: foo]);
+    XCTAssertTrue([baz isDescendantOfSnapshot: foo]);
+    XCTAssertTrue([baz isDescendantOfSnapshot: bar]);
+    XCTAssertFalse([foo isDescendantOfSnapshot: bar]);
+    XCTAssertFalse([prefixSibling isDescendantOfSnapshot: foo]);
+    XCTAssertFalse([foo isDescendantOfSnapshot: prefixSibling]);
+    XCTAssertTrue([foo isDescendantOfSnapshot: root]);
+    XCTAssertTrue([baz isDescendantOfSnapshot: root]);
+    XCTAssertFalse([root isDescendantOfSnapshot: root]);
+    XCTAssertFalse([emptyPath isDescendantOfSnapshot: root]);
+    XCTAssertTrue([trailingBar isDescendantOfSnapshot: foo]);
+
+    XCTAssertFalse([foo isDescendantOfPath: nil]);
+    XCTAssertFalse([foo isDescendantOfPath: @""]);
+    XCTAssertFalse([foo isDescendantOfPath: @"/tmp/foo"]);
+    XCTAssertFalse([foo isDescendantOfPath: @"/tmp/foo/"]);
+    XCTAssertTrue([bar isDescendantOfPath: @"/tmp/foo"]);
+    XCTAssertTrue([bar isDescendantOfPath: @"/tmp/foo/"]);
+    XCTAssertTrue([baz isDescendantOfPath: @"/tmp/foo"]);
+    XCTAssertTrue([baz isDescendantOfPath: @"/tmp/foo/bar"]);
+    XCTAssertFalse([prefixSibling isDescendantOfPath: @"/tmp/foo"]);
+    XCTAssertTrue([foo isDescendantOfPath: @"/"]);
+    XCTAssertTrue([baz isDescendantOfPath: @"/"]);
+    XCTAssertFalse([root isDescendantOfPath: @"/"]);
+    XCTAssertTrue([foo isDescendantOfPath: @"///"]);
+    XCTAssertFalse([emptyPath isDescendantOfPath: @"/"]);
 }
 
 - (void) testNodeSnapshotSpecialPlaceholderAndAggregateFactories
@@ -2262,12 +2325,19 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertEqual(snapshot.rootNode.weight, snapshot.rootNode.snapshot.sizeValue);
     XCTAssertFalse(snapshot.rootNode.isAggregate);
     XCTAssertFalse(snapshot.rootNode.isSynthetic);
+    NSArray<DIXTreeMapNode *> *rootPath = [snapshot.rootNode pathFromRoot];
+    XCTAssertEqual([rootPath count], 1u);
+    XCTAssertTrue([rootPath objectAtIndex: 0] == snapshot.rootNode);
 
     DIXTreeMapNode *flatNode = [snapshot nodeForNodeID: flatID];
     XCTAssertNotNil(flatNode);
     XCTAssertTrue(flatNode.parent == snapshot.rootNode);
     XCTAssertEqual(flatNode.rootID, DIXRootNodeID);
     XCTAssertEqual(flatNode.weight, 40961ULL);
+    NSArray<DIXTreeMapNode *> *flatPath = [flatNode pathFromRoot];
+    XCTAssertEqual([flatPath count], 2u);
+    XCTAssertTrue([flatPath objectAtIndex: 0] == snapshot.rootNode);
+    XCTAssertTrue([flatPath objectAtIndex: 1] == flatNode);
     XCTAssertEqual([flatNode.children count], 4097u);
     for ( NSUInteger i = 0; i < 4096; i++ )
     {
@@ -2276,6 +2346,14 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
         XCTAssertEqual(child.weight, 10ULL);
         XCTAssertEqual(child.snapshot.sizeValue, 10ULL);
         XCTAssertTrue(child.parent == flatNode);
+        if ( i == 0 )
+        {
+            NSArray<DIXTreeMapNode *> *childPath = [child pathFromRoot];
+            XCTAssertEqual([childPath count], 3u);
+            XCTAssertTrue([childPath objectAtIndex: 0] == snapshot.rootNode);
+            XCTAssertTrue([childPath objectAtIndex: 1] == flatNode);
+            XCTAssertTrue([childPath objectAtIndex: 2] == child);
+        }
         NSString *expectedName = [NSString stringWithFormat: @"f%05lu.dat", (unsigned long)i];
         XCTAssertEqualObjects(child.snapshot.name, expectedName);
     }
@@ -2289,6 +2367,11 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertEqual(aggregate.snapshot.sizeValue, 1ULL);
     XCTAssertEqual([aggregate.children count], 0u);
     XCTAssertTrue(aggregate.parent == flatNode);
+    NSArray<DIXTreeMapNode *> *aggregatePath = [aggregate pathFromRoot];
+    XCTAssertEqual([aggregatePath count], 3u);
+    XCTAssertTrue([aggregatePath objectAtIndex: 0] == snapshot.rootNode);
+    XCTAssertTrue([aggregatePath objectAtIndex: 1] == flatNode);
+    XCTAssertTrue([aggregatePath objectAtIndex: 2] == aggregate);
     XCTAssertNil([snapshot nodeForNodeID: aggregate.snapshot.nodeID]);
     for ( DIXTreeMapNode *node in [snapshot.nodesByID allValues] )
         XCTAssertNotEqual(node.snapshot.type, DIXNodeTypeAggregate);
