@@ -85,6 +85,9 @@
 - (DIXNodeSnapshot *) selectedItem;
 - (void) setSelectedItem: (DIXNodeSnapshot *) item; //will post a "GlobalSelectionChangedNotification"
 
+// Query completions are delivered on the main thread. When a query is
+// invalidated by a generation bump or token cancellation, the completion is
+// still delivered with DIXScanStoreErrorCancelled and an empty/nil result.
 - (void)fetchNodeWithID: (DIXNodeID) nodeID
                   token: (DIXQueryToken *) token
              completion: (void (^)(DIXNodeSnapshot *snapshot, NSError *error)) completion;

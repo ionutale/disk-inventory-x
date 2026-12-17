@@ -212,6 +212,8 @@ static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
 
 - (BOOL) setSelectionIndexes: (NSIndexSet*) indexes
 {
+    if ( indexes == nil )
+        indexes = [NSIndexSet indexSet];
     NSMutableIndexSet *validIndexes = [NSMutableIndexSet indexSet];
     NSUInteger index = [indexes firstIndex];
     while ( index != NSNotFound )
@@ -538,11 +540,19 @@ static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
                             completion: ^(DIXNodePage *page, NSError *error) {
         if ( _queryToken != token )
             return;
-        if ( generation != [doc generation] || [token isCancelled] )
+
+        BOOL cancelled = (generation != [doc generation]) ||
+                         [token isCancelled] ||
+                         (error != nil && [[error domain] isEqualToString: DIXScanStoreErrorDomain] &&
+                          [error code] == DIXScanStoreErrorCancelled);
+        if ( cancelled )
         {
+            // The current operation was invalidated (for example by a generation
+            // bump that posts no items-changed notification). Clear only the
+            // loading state/placeholder and keep rows loaded by earlier pages.
             [self cancelActiveQuery];
-            [self removePlaceholderRow];
             _hasMore = NO;
+            [self removePlaceholderRow];
             [self notifyArrangedObjectsChanged];
             return;
         }

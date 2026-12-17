@@ -963,6 +963,50 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 
 #pragma mark ----------------- async queries -------------------
 
+static NSError *DIXDocumentCancelledQueryError(void)
+{
+    return [NSError errorWithDomain: DIXScanStoreErrorDomain
+                               code: DIXScanStoreErrorCancelled
+                           userInfo: nil];
+}
+
+static void DIXDocumentDeliverSnapshotCompletion(void (^completion)(DIXNodeSnapshot *, NSError *),
+                                                 DIXNodeSnapshot *snapshot,
+                                                 NSError *error)
+{
+    if ( completion == nil )
+        return;
+    if ( [NSThread isMainThread] )
+        completion(snapshot, error);
+    else
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(snapshot, error); });
+}
+
+static void DIXDocumentDeliverPageCompletion(void (^completion)(DIXNodePage *, NSError *),
+                                             DIXNodePage *page,
+                                             NSError *error)
+{
+    if ( completion == nil )
+        return;
+    if ( [NSThread isMainThread] )
+        completion(page, error);
+    else
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(page, error); });
+}
+
+static void DIXDocumentDeliverTreeMapCompletion(void (^completion)(DIXTreeMapSnapshot *, NSError *),
+                                                DIXTreeMapSnapshot *snapshot,
+                                                NSError *error)
+{
+    if ( completion == nil )
+        return;
+    if ( [NSThread isMainThread] )
+        completion(snapshot, error);
+    else
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(snapshot, error); });
+}
+
+
 - (void)fetchNodeWithID: (DIXNodeID) nodeID
                   token: (DIXQueryToken *) token
              completion: (void (^)(DIXNodeSnapshot *snapshot, NSError *error)) completion
@@ -989,8 +1033,10 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
     [store fetchNodeWithID: nodeID options: options zoomedNodeID: zoomedID token: effectiveToken
                completion: ^(DIXNodeSnapshot *snapshot, NSError *error) {
         BOOL stale = (generation != _generation) || [effectiveToken isCancelled];
-        if ( !stale && completion != nil )
-            completion(error != nil ? nil : snapshot, error);
+        if ( stale )
+            DIXDocumentDeliverSnapshotCompletion(completion, nil, DIXDocumentCancelledQueryError());
+        else
+            DIXDocumentDeliverSnapshotCompletion(completion, error != nil ? nil : snapshot, error);
         if ( ownsToken )
         {
             [_registeredTokens removeObject: effectiveToken];
@@ -1029,8 +1075,14 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
                          options: options token: effectiveToken
                       completion: ^(DIXNodePage *page, NSError *error) {
         BOOL stale = (generation != _generation) || [effectiveToken isCancelled];
-        if ( !stale && completion != nil )
-            completion(page, error);
+        if ( stale )
+        {
+            DIXDocumentDeliverPageCompletion(completion,
+                                             [DIXNodePage pageWithRows: nil offset: offset hasMore: NO],
+                                             DIXDocumentCancelledQueryError());
+        }
+        else
+            DIXDocumentDeliverPageCompletion(completion, page, error);
         if ( ownsToken )
         {
             [_registeredTokens removeObject: effectiveToken];
@@ -1079,8 +1131,14 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
                                    token: effectiveToken
                               completion: ^(DIXNodePage *page, NSError *error) {
         BOOL stale = (generation != _generation) || [effectiveToken isCancelled];
-        if ( !stale && completion != nil )
-            completion(page, error);
+        if ( stale )
+        {
+            DIXDocumentDeliverPageCompletion(completion,
+                                             [DIXNodePage pageWithRows: nil offset: offset hasMore: NO],
+                                             DIXDocumentCancelledQueryError());
+        }
+        else
+            DIXDocumentDeliverPageCompletion(completion, page, error);
         if ( ownsToken )
         {
             [_registeredTokens removeObject: effectiveToken];
@@ -1115,8 +1173,10 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
     [store buildTreeMapSnapshotForRootID: zoomedID boundsSize: size options: options token: effectiveToken
                               completion: ^(DIXTreeMapSnapshot *snapshot, NSError *error) {
         BOOL stale = (generation != _generation) || [effectiveToken isCancelled];
-        if ( !stale && completion != nil )
-            completion(snapshot, error);
+        if ( stale )
+            DIXDocumentDeliverTreeMapCompletion(completion, nil, DIXDocumentCancelledQueryError());
+        else
+            DIXDocumentDeliverTreeMapCompletion(completion, snapshot, error);
         if ( ownsToken )
         {
             [_registeredTokens removeObject: effectiveToken];
