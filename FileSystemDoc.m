@@ -351,7 +351,17 @@ void DIXClearCancelledOpenFlag(void)
 
 - (void) close
 {
-    [self closeDocumentStoreWithCompletion: nil];
+    [self bumpGeneration];
+    _closed = YES;
+    _mutationInProgress = NO;
+    DIXScanStore *store = _scanStore;
+    _scanStore = nil;
+    [self dix_drainPendingMutationBlocks];
+    if ( store != nil )
+    {
+        [store closeAndDeleteDatabaseSynchronously];
+        [store release];
+    }
     [super close];
 }
 

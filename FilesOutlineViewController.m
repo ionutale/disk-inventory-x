@@ -78,6 +78,7 @@ static NSInteger DIXOutlineComparePathLength(id left, id right, void *context)
     DIXNodeSnapshot *_effectiveRootSnapshot;
 }
 
+- (void) ensureStateInitialized;
 - (void) onDocumentSelectionChanged;
 - (void) reloadDataPreservingState;
 - (void) reloadData;
@@ -126,8 +127,26 @@ static NSInteger DIXOutlineComparePathLength(id left, id right, void *context)
 
 @implementation FilesOutlineViewController
 
+- (void) ensureStateInitialized
+{
+    if ( _pagesByParentID != nil )
+        return;
+    if ( _sizeFormatter == nil )
+        _sizeFormatter = [[FileSizeFormatter alloc] init];
+    _pagesByParentID = [[NSMutableDictionary alloc] init];
+    _pageLRUKeys = [[NSMutableArray alloc] init];
+    _pageTokens = [[NSMutableDictionary alloc] init];
+    _placeholders = [[NSMutableDictionary alloc] init];
+    _snapshotsByID = [[NSMutableDictionary alloc] init];
+    _expandedNodeIDs = [[NSMutableSet alloc] init];
+    _expandedSnapshotsByID = [[NSMutableDictionary alloc] init];
+    _nextPlaceholderNodeID = DIXOutlineFirstPlaceholderNodeID;
+    _revealTargetNodeID = DIXInvalidNodeID;
+}
+
 - (void) awakeFromNib
 {
+    [self ensureStateInitialized];
 	FileSystemDoc *doc = [self document];
 	
 	NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
@@ -164,16 +183,6 @@ static NSInteger DIXOutlineComparePathLength(id left, id right, void *context)
 	[_sizeFormatter release];
 	_sizeFormatter = [[FileSizeFormatter alloc] init];
 
-    _pagesByParentID = [[NSMutableDictionary alloc] init];
-    _pageLRUKeys = [[NSMutableArray alloc] init];
-    _pageTokens = [[NSMutableDictionary alloc] init];
-    _placeholders = [[NSMutableDictionary alloc] init];
-    _snapshotsByID = [[NSMutableDictionary alloc] init];
-    _expandedNodeIDs = [[NSMutableSet alloc] init];
-    _expandedSnapshotsByID = [[NSMutableDictionary alloc] init];
-    _nextPlaceholderNodeID = DIXOutlineFirstPlaceholderNodeID;
-    _revealTargetNodeID = DIXInvalidNodeID;
-        
 	[[NSUserDefaultsController sharedUserDefaultsController] addObserver: self
 															  forKeyPath: [@"values." stringByAppendingString: UseSmallFontInFilesView]
 																 options: 0
@@ -231,6 +240,7 @@ static NSInteger DIXOutlineComparePathLength(id left, id right, void *context)
 
 - (id) outlineView: (NSOutlineView *) outlineView child: (NSInteger) index ofItem: (id) item
 {
+    [self ensureStateInitialized];
     DIXNodeSnapshot *parent = [self parentSnapshotForItem: item];
     if ( parent == nil )
         return nil;
@@ -284,6 +294,7 @@ static NSInteger DIXOutlineComparePathLength(id left, id right, void *context)
   viewForTableColumn: (NSTableColumn *) tableColumn
               item: (id) item
 {
+    [self ensureStateInitialized];
     NSString *columnID = [tableColumn identifier];
     DIXNodeSnapshot *snapshot = [item isKindOfClass: [DIXNodeSnapshot class]] ? (DIXNodeSnapshot *)item : nil;
     NSFont *font = [outlineView font] ?: [NSFont systemFontOfSize: [NSFont systemFontSize]];
@@ -392,6 +403,7 @@ static NSInteger DIXOutlineComparePathLength(id left, id right, void *context)
 
 - (void) outlineViewItemDidExpand: (NSNotification *) notification
 {
+    [self ensureStateInitialized];
     id item = [[notification userInfo] objectForKey: @"NSObject"];
     if ( ![item isKindOfClass: [DIXNodeSnapshot class]] )
         return;
@@ -405,6 +417,7 @@ static NSInteger DIXOutlineComparePathLength(id left, id right, void *context)
 
 - (void) outlineViewItemDidCollapse: (NSNotification *) notification
 {
+    [self ensureStateInitialized];
     id item = [[notification userInfo] objectForKey: @"NSObject"];
     if ( ![item isKindOfClass: [DIXNodeSnapshot class]] )
         return;
@@ -815,6 +828,7 @@ static NSInteger DIXOutlineComparePathLength(id left, id right, void *context)
 
 - (void) requestPageForParentSnapshot: (DIXNodeSnapshot *) parentSnapshot pageIndex: (NSUInteger) pageIndex
 {
+    [self ensureStateInitialized];
     if ( parentSnapshot == nil )
         return;
     FileSystemDoc *doc = [self document];

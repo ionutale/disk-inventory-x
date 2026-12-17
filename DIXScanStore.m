@@ -4213,6 +4213,31 @@ cleanup:
     [self closeAndDelete: YES completion: completion];
 }
 
+- (void) closeAndDeleteDatabaseSynchronously
+{
+    [self requestCloseForPendingOperations];
+    NSURL *databaseURL = [_databaseURL retain];
+    dispatch_sync(_queue, ^{
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        if ( !_closed )
+        {
+            if ( _db != NULL )
+                sqlite3_progress_handler(_db, 0, NULL, NULL);
+            [self finalizeCachedStatements];
+            if ( _db != NULL )
+            {
+                sqlite3_close_v2(_db);
+                _db = NULL;
+            }
+            _closed = YES;
+        }
+        if ( databaseURL != nil )
+            DIXRemoveScanDatabaseFilesInTempRoot(databaseURL);
+        [databaseURL release];
+        [pool drain];
+    });
+}
+
 - (void) closeAndDelete: (BOOL) deleteDatabase completion: (void (^)(void)) completion
 {
     [self requestCloseForPendingOperations];

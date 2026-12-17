@@ -238,6 +238,11 @@ NSString *DIXTempScanRootPath(void);
 - (void)fetchScanErrorsWithCompletion: (void (^)(NSArray<DIXScanErrorEntry *> *errors, NSError *error)) completion;
 - (void)fetchSkippedPathsWithCompletion: (void (^)(NSArray<NSString *> *paths, NSError *error)) completion;
 
+// Synchronously cancels pending operations, closes the connection on the
+// store queue, and deletes the temp database files/directory. Used by document
+// close so cleanup completes before app termination exits the process.
+- (void)closeAndDeleteDatabaseSynchronously;
+
 // Atomically merges a staging scan database (fresh scan of a refreshed
 // target) into the live database. Subfolder replacement deletes the old
 // subtree and inserts staging rows under newly allocated live node IDs under
