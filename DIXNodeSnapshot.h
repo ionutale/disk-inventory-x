@@ -24,6 +24,11 @@ typedef NS_ENUM(NSInteger, DIXNodeType)
 
 extern NSString * const DIXNodeSnapshotIconCacheDidUpdateNotification;
 
+@interface NSString (DIXFilesystemNameComparison)
+// Filename comparison used for kind popup sorting (numeric, case-insensitive).
+- (NSComparisonResult) compareAsFilesystemName: (NSString *) other;
+@end
+
 @interface DIXNodeSnapshot : NSObject <NSCopying>
 {
     DIXNodeID _nodeID;
@@ -115,7 +120,7 @@ extern NSString * const DIXNodeSnapshotIconCacheDidUpdateNotification;
 - (BOOL)isInaccessible;
 - (BOOL)isPlaceholder;
 
-// Strict path-based ancestry (legacy FSItem isDescendantOf: semantics).
+// Strict path-based ancestry.
 // Returns NO for a nil ancestor, the same snapshot, or equal paths.
 - (BOOL)isDescendantOfSnapshot: (DIXNodeSnapshot *) ancestor;
 - (BOOL)isDescendantOfPath: (NSString *) ancestorPath;

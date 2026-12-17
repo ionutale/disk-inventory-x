@@ -11,6 +11,13 @@
 
 NSString * const DIXNodeSnapshotIconCacheDidUpdateNotification = @"DIXNodeSnapshotIconCacheDidUpdate";
 
+@implementation NSString (DIXFilesystemNameComparison)
+- (NSComparisonResult) compareAsFilesystemName: (NSString *) other
+{
+    return [self compare: other options: (NSNumericSearch | NSCaseInsensitiveSearch)];
+}
+@end
+
 static NSCache *g_DIXSharedIconCache = nil;
 
 static BOOL DIXSnapshotPathIsWithinRootPath(NSString *path, NSString *rootPath)

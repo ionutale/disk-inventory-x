@@ -2,10 +2,9 @@
 //  DIXModelChange.h
 //  Disk Inventory X
 //
-//  ID/snapshot based change descriptor replacing FSItemChange for the
-//  SQLite-backed document model. Notifications still use
-//  FSItemsChangedNotification; userInfo carries the change under
-//  DIXModelChangeKey.
+//  ID/snapshot based change descriptor for the SQLite-backed document model.
+//  Notifications still use FSItemsChangedNotification; userInfo carries the
+//  change under DIXModelChangeKey.
 //
 
 #import <Foundation/Foundation.h>

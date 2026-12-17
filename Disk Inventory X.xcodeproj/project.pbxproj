@@ -13,14 +13,10 @@
 		CD100000000000000000000C /* RecentLocations.m in Sources */ = {isa = PBXBuildFile; fileRef = CC100000000000000000000C /* RecentLocations.m */; };
 		CD1000000000000000000009 /* DirectoryDeleter.m in Sources */ = {isa = PBXBuildFile; fileRef = CC100000000000000000000A /* DirectoryDeleter.m */; };
 		CD100000000000000000000A /* DirectoryDeleter.m in Sources */ = {isa = PBXBuildFile; fileRef = CC100000000000000000000A /* DirectoryDeleter.m */; };
-		CD1000000000000000000007 /* FSItemChange.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000008 /* FSItemChange.m */; };
-		CD1000000000000000000008 /* FSItemChange.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000008 /* FSItemChange.m */; };
 		CD1000000000000000000005 /* ScanSettings.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000006 /* ScanSettings.m */; };
 		CD1000000000000000000006 /* ScanSettings.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000006 /* ScanSettings.m */; };
 		CD1000000000000000000001 /* FileKindStatistic.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000002 /* FileKindStatistic.m */; };
-		CD1000000000000000000002 /* DirectoryScanner.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000004 /* DirectoryScanner.m */; };
 		CD1000000000000000000003 /* FileKindStatistic.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000002 /* FileKindStatistic.m */; };
-		CD1000000000000000000004 /* DirectoryScanner.m in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000004 /* DirectoryScanner.m */; };
 		CD2000000000000000000001 /* DIXNodeSnapshot.m in Sources */ = {isa = PBXBuildFile; fileRef = CC2000000000000000000002 /* DIXNodeSnapshot.m */; };
 		CD2000000000000000000002 /* DIXScanStore.m in Sources */ = {isa = PBXBuildFile; fileRef = CC2000000000000000000004 /* DIXScanStore.m */; };
 		CD2000000000000000000003 /* DIXSQLiteScanner.m in Sources */ = {isa = PBXBuildFile; fileRef = CC2000000000000000000006 /* DIXSQLiteScanner.m */; };
@@ -34,10 +30,7 @@
 		BB2000000000000000000014 /* DIXSQLiteModelTests.m in Sources */ = {isa = PBXBuildFile; fileRef = AA1000000000000000000004 /* DIXSQLiteModelTests.m */; };
 		BB2000000000000000000001 /* DIXModelTests.m in Sources */ = {isa = PBXBuildFile; fileRef = AA1000000000000000000001 /* DIXModelTests.m */; };
 		BB2000000000000000000002 /* DIXTestStubs.m in Sources */ = {isa = PBXBuildFile; fileRef = AA1000000000000000000003 /* DIXTestStubs.m */; };
-		BB2000000000000000000003 /* FSItem.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB2FE097FA42B009EA2B6 /* FSItem.m */; };
-		BB2000000000000000000004 /* FSItem-Utilities.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB2F8097FA42B009EA2B6 /* FSItem-Utilities.m */; };
 		BB2000000000000000000005 /* NSURL-Extensions.m in Sources */ = {isa = PBXBuildFile; fileRef = FC33B459230C846F00133632 /* NSURL-Extensions.m */; };
-		BB2000000000000000000006 /* FSItemIndex.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB2F4097FA42B009EA2B6 /* FSItemIndex.m */; };
 		BB2000000000000000000007 /* FileSystemDoc.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB301097FA42B009EA2B6 /* FileSystemDoc.m */; };
 		BB2000000000000000000008 /* FileSizeFormatter.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB2D1097FA42B009EA2B6 /* FileSizeFormatter.m */; };
 		BB2000000000000000000009 /* Preferences.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB2C2097FA42B009EA2B6 /* Preferences.m */; };
@@ -87,12 +80,9 @@
 		FCCFB31D097FA42B009EA2B6 /* TreeMapViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB2E8097FA42B009EA2B6 /* TreeMapViewController.m */; };
 		FCCFB31E097FA42B009EA2B6 /* FileKindsTableController.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB2EB097FA42B009EA2B6 /* FileKindsTableController.m */; };
 		FCCFB31F097FA42B009EA2B6 /* FilesOutlineViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB2EF097FA42B009EA2B6 /* FilesOutlineViewController.m */; };
-		FCCFB321097FA42B009EA2B6 /* FSItemIndex.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB2F4097FA42B009EA2B6 /* FSItemIndex.m */; };
 		FCCFB322097FA42B009EA2B6 /* LoadingPanelController.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB2F6097FA42B009EA2B6 /* LoadingPanelController.m */; };
-		FCCFB323097FA42B009EA2B6 /* FSItem-Utilities.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB2F8097FA42B009EA2B6 /* FSItem-Utilities.m */; };
 		FCCFB324097FA42B009EA2B6 /* MyDocumentController.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB2F9097FA42B009EA2B6 /* MyDocumentController.m */; };
 		FCCFB325097FA42B009EA2B6 /* MainWindowController.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB2FB097FA42B009EA2B6 /* MainWindowController.m */; };
-		FCCFB326097FA42B009EA2B6 /* FSItem.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB2FE097FA42B009EA2B6 /* FSItem.m */; };
 		FCCFB327097FA42B009EA2B6 /* FileTypeColors.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB2FF097FA42B009EA2B6 /* FileTypeColors.m */; };
 		FCCFB328097FA42B009EA2B6 /* FileSystemDoc.m in Sources */ = {isa = PBXBuildFile; fileRef = FCCFB301097FA42B009EA2B6 /* FileSystemDoc.m */; };
 		FCCFB33C097FA44A009EA2B6 /* MainWindowToolbar.toolbar in Resources */ = {isa = PBXBuildFile; fileRef = FCCFB32A097FA44A009EA2B6 /* MainWindowToolbar.toolbar */; };
@@ -147,14 +137,10 @@
 		CC100000000000000000000C /* RecentLocations.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = RecentLocations.m; sourceTree = "<group>"; };
 		CC1000000000000000000009 /* DirectoryDeleter.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = DirectoryDeleter.h; sourceTree = "<group>"; };
 		CC100000000000000000000A /* DirectoryDeleter.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DirectoryDeleter.m; sourceTree = "<group>"; };
-		CC1000000000000000000007 /* FSItemChange.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FSItemChange.h; sourceTree = "<group>"; };
-		CC1000000000000000000008 /* FSItemChange.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FSItemChange.m; sourceTree = "<group>"; };
 		CC1000000000000000000005 /* ScanSettings.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = ScanSettings.h; sourceTree = "<group>"; };
 		CC1000000000000000000006 /* ScanSettings.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = ScanSettings.m; sourceTree = "<group>"; };
 		CC1000000000000000000001 /* FileKindStatistic.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FileKindStatistic.h; sourceTree = "<group>"; };
 		CC1000000000000000000002 /* FileKindStatistic.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FileKindStatistic.m; sourceTree = "<group>"; };
-		CC1000000000000000000003 /* DirectoryScanner.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = DirectoryScanner.h; sourceTree = "<group>"; };
-		CC1000000000000000000004 /* DirectoryScanner.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DirectoryScanner.m; sourceTree = "<group>"; };
 		AA1000000000000000000001 /* DIXModelTests.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DiskInventoryXTests/DIXModelTests.m; sourceTree = SOURCE_ROOT; };
 		AA1000000000000000000003 /* DIXTestStubs.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DiskInventoryXTests/DIXTestStubs.m; sourceTree = SOURCE_ROOT; };
 		AA1000000000000000000004 /* DIXSQLiteModelTests.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DiskInventoryXTests/DIXSQLiteModelTests.m; sourceTree = SOURCE_ROOT; };
@@ -304,18 +290,12 @@
 		FCCFB2EC097FA42B009EA2B6 /* FileKindsTableController.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FileKindsTableController.h; sourceTree = "<group>"; };
 		FCCFB2EE097FA42B009EA2B6 /* FilesOutlineViewController.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FilesOutlineViewController.h; sourceTree = "<group>"; };
 		FCCFB2EF097FA42B009EA2B6 /* FilesOutlineViewController.m */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.objc; path = FilesOutlineViewController.m; sourceTree = "<group>"; };
-		FCCFB2F3097FA42B009EA2B6 /* FSItemIndex.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FSItemIndex.h; sourceTree = "<group>"; };
-		FCCFB2F4097FA42B009EA2B6 /* FSItemIndex.m */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.objc; path = FSItemIndex.m; sourceTree = "<group>"; };
 		FCCFB2F5097FA42B009EA2B6 /* LoadingPanelController.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = LoadingPanelController.h; sourceTree = "<group>"; };
 		FCCFB2F6097FA42B009EA2B6 /* LoadingPanelController.m */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.objc; path = LoadingPanelController.m; sourceTree = "<group>"; };
-		FCCFB2F7097FA42B009EA2B6 /* FSItem-Utilities.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = "FSItem-Utilities.h"; sourceTree = "<group>"; };
-		FCCFB2F8097FA42B009EA2B6 /* FSItem-Utilities.m */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.objc; path = "FSItem-Utilities.m"; sourceTree = "<group>"; };
 		FCCFB2F9097FA42B009EA2B6 /* MyDocumentController.m */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.objc; path = MyDocumentController.m; sourceTree = "<group>"; };
 		FCCFB2FA097FA42B009EA2B6 /* MyDocumentController.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = MyDocumentController.h; sourceTree = "<group>"; };
 		FCCFB2FB097FA42B009EA2B6 /* MainWindowController.m */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.objc; path = MainWindowController.m; sourceTree = "<group>"; };
 		FCCFB2FC097FA42B009EA2B6 /* MainWindowController.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = MainWindowController.h; sourceTree = "<group>"; };
-		FCCFB2FD097FA42B009EA2B6 /* FSItem.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FSItem.h; sourceTree = "<group>"; };
-		FCCFB2FE097FA42B009EA2B6 /* FSItem.m */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.objc; path = FSItem.m; sourceTree = "<group>"; };
 		FCCFB2FF097FA42B009EA2B6 /* FileTypeColors.m */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.objc; path = FileTypeColors.m; sourceTree = "<group>"; };
 		FCCFB300097FA42B009EA2B6 /* FileTypeColors.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FileTypeColors.h; sourceTree = "<group>"; };
 		FCCFB301097FA42B009EA2B6 /* FileSystemDoc.m */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.objc; path = FileSystemDoc.m; sourceTree = "<group>"; };
@@ -424,14 +404,10 @@
 				CC100000000000000000000C /* RecentLocations.m */,
 				CC1000000000000000000009 /* DirectoryDeleter.h */,
 				CC100000000000000000000A /* DirectoryDeleter.m */,
-				CC1000000000000000000007 /* FSItemChange.h */,
-				CC1000000000000000000008 /* FSItemChange.m */,
 				CC1000000000000000000005 /* ScanSettings.h */,
 				CC1000000000000000000006 /* ScanSettings.m */,
 				CC1000000000000000000001 /* FileKindStatistic.h */,
 				CC1000000000000000000002 /* FileKindStatistic.m */,
-				CC1000000000000000000003 /* DirectoryScanner.h */,
-				CC1000000000000000000004 /* DirectoryScanner.m */,
 				AA7000000000000000000001 /* DiskInventoryXTests */,
 				FCB5709822CD2DE60014B794 /* BuildRelease.sh */,
 				FC2DB78221AF4E1100F24C1E /* Disk Inventory X.entitlements */,
@@ -661,12 +637,8 @@
 		FCCFB2F0097FA42B009EA2B6 /* Main Classes */ = {
 			isa = PBXGroup;
 			children = (
-				FCCFB2F3097FA42B009EA2B6 /* FSItemIndex.h */,
-				FCCFB2F4097FA42B009EA2B6 /* FSItemIndex.m */,
 				FCCFB2F5097FA42B009EA2B6 /* LoadingPanelController.h */,
 				FCCFB2F6097FA42B009EA2B6 /* LoadingPanelController.m */,
-				FCCFB2F7097FA42B009EA2B6 /* FSItem-Utilities.h */,
-				FCCFB2F8097FA42B009EA2B6 /* FSItem-Utilities.m */,
 				FC2A42882219C89900A484D7 /* AppController.h */,
 				FC2A42892219C89900A484D7 /* AppController.m */,
 				FCCFB2F9097FA42B009EA2B6 /* MyDocumentController.m */,
@@ -675,8 +647,6 @@
 				FCD5DAFC09CDD4260051C1CF /* MainWindow.m */,
 				FCCFB2FB097FA42B009EA2B6 /* MainWindowController.m */,
 				FCCFB2FC097FA42B009EA2B6 /* MainWindowController.h */,
-				FCCFB2FD097FA42B009EA2B6 /* FSItem.h */,
-				FCCFB2FE097FA42B009EA2B6 /* FSItem.m */,
 				FCCFB2FF097FA42B009EA2B6 /* FileTypeColors.m */,
 				FCCFB300097FA42B009EA2B6 /* FileTypeColors.h */,
 				FCCFB301097FA42B009EA2B6 /* FileSystemDoc.m */,
@@ -899,10 +869,7 @@
 				BB2000000000000000000013 /* DIXSQLiteScanner.m in Sources */,
 				BB2000000000000000000015 /* DIXTreeMapSnapshot.m in Sources */,
 				BB2000000000000000000016 /* DIXModelChange.m in Sources */,
-				BB2000000000000000000003 /* FSItem.m in Sources */,
-				BB2000000000000000000004 /* FSItem-Utilities.m in Sources */,
 				BB2000000000000000000005 /* NSURL-Extensions.m in Sources */,
-				BB2000000000000000000006 /* FSItemIndex.m in Sources */,
 				BB2000000000000000000007 /* FileSystemDoc.m in Sources */,
 				BB2000000000000000000008 /* FileSizeFormatter.m in Sources */,
 				BB2000000000000000000009 /* Preferences.m in Sources */,
@@ -910,9 +877,7 @@
 				BB200000000000000000000B /* NSFileManager-Extensions.m in Sources */,
 				BB200000000000000000000C /* Timing.c in Sources */,
 							CD1000000000000000000003 /* FileKindStatistic.m in Sources */,
-				CD1000000000000000000004 /* DirectoryScanner.m in Sources */,
 				CD1000000000000000000006 /* ScanSettings.m in Sources */,
-				CD1000000000000000000008 /* FSItemChange.m in Sources */,
 				CD100000000000000000000A /* DirectoryDeleter.m in Sources */,
 				CD100000000000000000000C /* RecentLocations.m in Sources */,
 				CD100000000000000000000D /* AppsForItem.m in Sources */,
@@ -950,12 +915,9 @@
 				FCCFB31D097FA42B009EA2B6 /* TreeMapViewController.m in Sources */,
 				FCCFB31E097FA42B009EA2B6 /* FileKindsTableController.m in Sources */,
 				FCCFB31F097FA42B009EA2B6 /* FilesOutlineViewController.m in Sources */,
-				FCCFB321097FA42B009EA2B6 /* FSItemIndex.m in Sources */,
 				FCCFB322097FA42B009EA2B6 /* LoadingPanelController.m in Sources */,
-				FCCFB323097FA42B009EA2B6 /* FSItem-Utilities.m in Sources */,
 				FCCFB324097FA42B009EA2B6 /* MyDocumentController.m in Sources */,
 				FCCFB325097FA42B009EA2B6 /* MainWindowController.m in Sources */,
-				FCCFB326097FA42B009EA2B6 /* FSItem.m in Sources */,
 				FCCFB327097FA42B009EA2B6 /* FileTypeColors.m in Sources */,
 				FCCFB328097FA42B009EA2B6 /* FileSystemDoc.m in Sources */,
 				FC00000100AA000000000003 /* OmniReplacements.m in Sources */,
@@ -967,9 +929,7 @@
 				FC7F77D81067C9500090E839 /* NTTitledInfoView.m in Sources */,
 				FC33B45A230C846F00133632 /* NSURL-Extensions.m in Sources */,
 							CD1000000000000000000001 /* FileKindStatistic.m in Sources */,
-				CD1000000000000000000002 /* DirectoryScanner.m in Sources */,
 				CD1000000000000000000005 /* ScanSettings.m in Sources */,
-				CD1000000000000000000007 /* FSItemChange.m in Sources */,
 				CD1000000000000000000009 /* DirectoryDeleter.m in Sources */,
 				CD100000000000000000000B /* RecentLocations.m in Sources */,
 				CD100000000000000000000E /* DIXTableCellViews.m in Sources */,

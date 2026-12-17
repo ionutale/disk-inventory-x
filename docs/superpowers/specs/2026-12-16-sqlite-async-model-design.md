@@ -1,7 +1,7 @@
 # Disk Inventory X — SQLite-backed asynchronous scan model
 
 - **Date:** 2026-12-16
-- **Status:** approved
+- **Status:** implemented (2026-12-17); legacy in-memory `FSItem` tree removed
 - **Scope:** replace the live in-memory `FSItem` tree with a temporary per-document SQLite database and asynchronous, paginated data sources for the outline, treemap, selection list, search, kind statistics, refresh, and delete/trash flows.
 - **Decision owner:** human partner selected **Full async SQLite data sources** (not lazy `FSItem` proxies).
 

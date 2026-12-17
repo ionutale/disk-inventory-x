@@ -4,21 +4,8 @@
 //
 
 #import "FileKindStatistic.h"
-#import "FSItem.h"
 
 @implementation FileKindStatistic
-
-- (id) initWithItem: (FSItem*) item
-{
-    self = [super init];
-    if ( self != nil )
-    {
-        _kindName = [[item kindName] retain];
-        _size = [item sizeValue];
-        _fileCount = 1;
-    }
-    return self;
-}
 
 - (instancetype) initWithKindName: (NSString *) kindName
                         fileCount: (NSUInteger) fileCount
@@ -38,23 +25,6 @@
 {
     [_kindName release];
     [super dealloc];
-}
-
-- (void) addItem: (FSItem* )item
-{
-    _fileCount++;
-    _size += [item sizeValue];
-}
-
-- (void) removeItem: (FSItem* )item
-{
-    unsigned long long itemSize = [item sizeValue];
-    if ( _fileCount > 0 )
-        _fileCount--;
-    if ( _size >= itemSize )
-        _size -= itemSize;
-    else
-        _size = 0;
 }
 
 - (NSString*) description

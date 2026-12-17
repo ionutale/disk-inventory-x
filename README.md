@@ -7,9 +7,10 @@ fixes.
 
 ## Highlights
 
-- **Much lower memory usage while scanning:** files and folders are stored in
-  a compact model instead of retaining an `NSURL` and its resource-value cache
-  for every item (roughly 5× less memory per scanned item).
+- **Bounded memory usage while scanning:** files and folders are streamed into
+  a temporary per-document SQLite database instead of keeping the whole tree
+  in RAM, so memory stays roughly bounded regardless of item count (at the cost
+  of temporary scratch disk space; see below).
 - **Non-blocking Move to Trash:** filesystem operations run on a background
   queue with a progress sheet, so the app stays responsive during slow or
   network-volume deletes.

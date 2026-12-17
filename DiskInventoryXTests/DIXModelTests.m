@@ -3,7 +3,7 @@
 //  Disk Inventory X
 //
 //  Document/model tests for the SQLite-backed async document facade plus
-//  retained non-FSItem fixture tests.
+//  retained fixture tests.
 //
 
 #import <XCTest/XCTest.h>
