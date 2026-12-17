@@ -1235,6 +1235,8 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
 
 - (void) testScannerMemoryBudget
 {
+    // Gated benchmark: run locally and in CI by setting DIX_RUN_MEMORY_BENCHMARK=1
+    // (optionally DIX_BENCHMARK_FILES to override the default 50,000 files).
     if ( getenv( "DIX_RUN_MEMORY_BENCHMARK" ) == NULL )
         return;
 
@@ -1307,8 +1309,13 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     NSLog(@"DIXSQLiteScannerMemory items=%lu live=%.1fMB (%.1f B/item) footprint_delta=%.1fMB (%.1f B/item) elapsed=%.3fs",
           (unsigned long)totalItems, mallocDelta / (1024.0 * 1024.0), bytesPerItem,
           footprintDelta / (1024.0 * 1024.0), (double)footprintDelta / (double)totalItems, elapsed);
-    // Starting budget from the brief (180 B/item); tighten only with measured baselines.
-    XCTAssertLessThan( bytesPerItem, 180.0, @"SQLite scanner live memory regressed" );
+    // Measured on APFS: ~1.2 B/item at 50k files and ~0.3 B/item at 100k files.
+    // The legacy FSItem tree retained ~121 B/item, so a 16 B/item bound leaves
+    // ample allocator/system headroom while catching a regression back to a
+    // per-item object graph that scales linearly with the scan.
+    XCTAssertLessThan( bytesPerItem, 16.0,
+                       @"SQLite scanner live memory regressed (%.1f B/item; budget 16 B/item)",
+                       bytesPerItem );
 
     [result release];
     [scanner release];
