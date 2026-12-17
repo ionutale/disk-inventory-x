@@ -44,7 +44,7 @@ jobs:
       - name: Build Release app (universal)
         run: |
           set -euo pipefail
-          VERSION="1.4.0"
+          VERSION="1.6.0"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           fi
@@ -130,7 +130,7 @@ jobs:
         run: |
           set -euo pipefail
           APP="build/DerivedData/Build/Products/Release/Disk Inventory X.app"
-          VERSION="1.4.0"
+          VERSION="1.6.0"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           fi
@@ -166,7 +166,7 @@ jobs:
             exit 0
           fi
 
-          VERSION="1.4.0"
+          VERSION="1.6.0"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           fi
@@ -194,7 +194,7 @@ jobs:
       - name: Generate checksums
         run: |
           set -euo pipefail
-          VERSION="1.4.0"
+          VERSION="1.6.0"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           fi

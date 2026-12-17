@@ -109,8 +109,8 @@ the app and DMG:
 To publish a release:
 
 ```sh
-git tag -a v1.5.1 -m "Disk Inventory X 1.5.1"
-git push origin v1.5.1
+git tag -a v1.6.0 -m "Disk Inventory X 1.6.0"
+git push origin v1.6.0
 ```
 
 ## Credits and License
