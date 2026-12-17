@@ -36,6 +36,8 @@ static const NSTimeInterval DIXTreeMapDeferredApplyDelay = 0.15;
     DIXNodeSnapshot *_zoomOldSnapshot;
     DIXNodeSnapshot *_zoomNewSnapshot;
     BOOL _pendingZoomAnimation;
+    BOOL _deferredFallbackReload;
+    BOOL _frameChangedDuringPendingZoom;
     BOOL _updatingSelection;
 }
 
@@ -51,11 +53,11 @@ static const NSTimeInterval DIXTreeMapDeferredApplyDelay = 0.15;
 - (void) treeMapFrameChanged: (NSNotification *) notification;
 
 - (DIXTreeMapNode *) nodeForItem: (id) item;
-- (DIXTreeMapNode *) nodeForSnapshot: (DIXNodeSnapshot *) snapshot;
 - (BOOL) isSelectableNode: (DIXTreeMapNode *) node;
 - (void) scheduleSnapshotReloadAfterDelay: (NSTimeInterval) delay;
 - (void) cancelPendingSnapshotRequest;
 - (void) cancelDeferredSnapshot;
+- (void) scheduleDeferredTimerAfterDelay: (NSTimeInterval) delay;
 - (void) startSnapshotRequest;
 - (void) reloadTimerFired: (NSTimer *) timer;
 - (void) deferredTimerFired: (NSTimer *) timer;
@@ -572,13 +574,6 @@ static DIXNodeSnapshot *DIXTreeMapSnapshotFromUserInfo(NSDictionary *userInfo, N
     return nil;
 }
 
-- (DIXTreeMapNode *) nodeForSnapshot: (DIXNodeSnapshot *) snapshot
-{
-    if ( snapshot == nil || _currentSnapshot == nil )
-        return nil;
-    return [_currentSnapshot nodeForNodeID: snapshot.nodeID];
-}
-
 - (BOOL) isSelectableNode: (DIXTreeMapNode *) node
 {
     if ( node == nil || node.isSynthetic || node.isAggregate || node.isPlaceholder )
@@ -612,6 +607,19 @@ static DIXNodeSnapshot *DIXTreeMapSnapshotFromUserInfo(NSDictionary *userInfo, N
     _deferredTimer = nil;
     [_deferredSnapshot release];
     _deferredSnapshot = nil;
+    _deferredFallbackReload = NO;
+}
+
+- (void) scheduleDeferredTimerAfterDelay: (NSTimeInterval) delay
+{
+    [_deferredTimer invalidate];
+    [_deferredTimer release];
+    _deferredTimer = [[NSTimer timerWithTimeInterval: delay
+                                              target: self
+                                            selector: @selector(deferredTimerFired:)
+                                            userInfo: nil
+                                             repeats: NO] retain];
+    [[NSRunLoop mainRunLoop] addTimer: _deferredTimer forMode: NSRunLoopCommonModes];
 }
 
 - (void) scheduleSnapshotReloadAfterDelay: (NSTimeInterval) delay
@@ -630,30 +638,44 @@ static DIXNodeSnapshot *DIXTreeMapSnapshotFromUserInfo(NSDictionary *userInfo, N
 
 - (void) reloadTimerFired: (NSTimer *) timer
 {
-    (void)timer;
+    if ( _reloadTimer == timer )
+    {
+        [_reloadTimer invalidate];
+        [_reloadTimer release];
+        _reloadTimer = nil;
+    }
     [self startSnapshotRequest];
 }
 
 - (void) deferredTimerFired: (NSTimer *) timer
 {
-    (void)timer;
-    if ( _deferredSnapshot == nil )
-        return;
-    if ( [self isZoomingInProgress] )
+    if ( _deferredTimer == timer )
     {
         [_deferredTimer invalidate];
         [_deferredTimer release];
-        _deferredTimer = [[NSTimer timerWithTimeInterval: DIXTreeMapDeferredApplyDelay
-                                                  target: self
-                                                selector: @selector(deferredTimerFired:)
-                                                userInfo: nil
-                                                 repeats: NO] retain];
-        [[NSRunLoop mainRunLoop] addTimer: _deferredTimer forMode: NSRunLoopCommonModes];
+        _deferredTimer = nil;
+    }
+    if ( _deferredSnapshot == nil && !_deferredFallbackReload )
+        return;
+    if ( [self isZoomingInProgress] )
+    {
+        [self scheduleDeferredTimerAfterDelay: DIXTreeMapDeferredApplyDelay];
         return;
     }
-    DIXTreeMapSnapshot *snapshot = [[_deferredSnapshot retain] autorelease];
-    [self cancelDeferredSnapshot];
-    [self applySnapshot: snapshot];
+    if ( _deferredSnapshot != nil )
+    {
+        DIXTreeMapSnapshot *snapshot = [[_deferredSnapshot retain] autorelease];
+        [_deferredSnapshot release];
+        _deferredSnapshot = nil;
+        _deferredFallbackReload = NO;
+        [self applySnapshot: snapshot];
+    }
+    else if ( _deferredFallbackReload )
+    {
+        _deferredFallbackReload = NO;
+        if ( _currentSnapshot != nil && _treeMapView != nil )
+            [self reloadData];
+    }
 }
 
 - (void) startSnapshotRequest
@@ -682,23 +704,38 @@ static DIXNodeSnapshot *DIXTreeMapSnapshotFromUserInfo(NSDictionary *userInfo, N
             _snapshotToken = nil;
             [token release];
         }
-        if ( !currentToken || cancelled || stale )
+        if ( !currentToken )
             return;
-        if ( error != nil || snapshot == nil )
+        if ( cancelled || stale || error != nil || snapshot == nil )
+        {
+            BOOL pendingFrameReload = _frameChangedDuringPendingZoom;
+            [self clearPendingZoomAnimation];
+            [self cancelDeferredSnapshot];
+            if ( pendingFrameReload && currentDoc == doc )
+            {
+                [self scheduleSnapshotReloadAfterDelay: DIXTreeMapResizeReloadDelay];
+            }
+            else if ( currentDoc == doc && _currentSnapshot != nil && _treeMapView != nil )
+            {
+                if ( [self isZoomingInProgress] )
+                {
+                    _deferredFallbackReload = YES;
+                    [self scheduleDeferredTimerAfterDelay: DIXTreeMapDeferredApplyDelay];
+                }
+                else
+                {
+                    [self reloadData];
+                }
+            }
             return;
+        }
 
         if ( [self isZoomingInProgress] )
         {
             [_deferredSnapshot release];
             _deferredSnapshot = [snapshot retain];
-            [_deferredTimer invalidate];
-            [_deferredTimer release];
-            _deferredTimer = [[NSTimer timerWithTimeInterval: DIXTreeMapDeferredApplyDelay
-                                                      target: self
-                                                    selector: @selector(deferredTimerFired:)
-                                                    userInfo: nil
-                                                     repeats: NO] retain];
-            [[NSRunLoop mainRunLoop] addTimer: _deferredTimer forMode: NSRunLoopCommonModes];
+            _deferredFallbackReload = NO;
+            [self scheduleDeferredTimerAfterDelay: DIXTreeMapDeferredApplyDelay];
             return;
         }
 
@@ -713,6 +750,7 @@ static DIXNodeSnapshot *DIXTreeMapSnapshotFromUserInfo(NSDictionary *userInfo, N
     [_zoomNewSnapshot release];
     _zoomNewSnapshot = nil;
     _pendingZoomAnimation = NO;
+    _frameChangedDuringPendingZoom = NO;
 }
 
 - (NSArray *) nodePathInSnapshot: (DIXTreeMapSnapshot *) snapshot toNodeID: (DIXNodeID) nodeID
@@ -766,9 +804,12 @@ static DIXNodeSnapshot *DIXTreeMapSnapshotFromUserInfo(NSDictionary *userInfo, N
     if ( !didAnimate )
         [_treeMapView reloadData];
 
+    BOOL pendingFrameReload = _frameChangedDuringPendingZoom;
     [self clearPendingZoomAnimation];
     [self onDocumentSelectionChanged];
     [oldSnapshot release];
+    if ( pendingFrameReload )
+        [self scheduleSnapshotReloadAfterDelay: DIXTreeMapResizeReloadDelay];
 }
 
 - (void) onDocumentSelectionChanged
@@ -951,7 +992,10 @@ static DIXNodeSnapshot *DIXTreeMapSnapshotFromUserInfo(NSDictionary *userInfo, N
 {
     [self repositionLegend];
     if ( _pendingZoomAnimation )
+    {
+        _frameChangedDuringPendingZoom = YES;
         return;
+    }
     [self scheduleSnapshotReloadAfterDelay: DIXTreeMapResizeReloadDelay];
 }
 
