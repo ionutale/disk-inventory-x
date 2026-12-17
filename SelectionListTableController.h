@@ -33,6 +33,7 @@
 	IBOutlet GenericArrayController *_selectionListArrayController;
 	IBOutlet FileKindsPopupController *_kindStatisticsArrayController;
     FileSizeFormatter *_sizeFormatter;
+    BOOL _syncingTableSelection;
 }
 
 - (FileSystemDoc*) document;

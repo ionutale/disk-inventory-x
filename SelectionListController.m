@@ -14,29 +14,54 @@
 
 #import "SelectionListController.h"
 #import "FileSystemDoc.h"
+#import "FileKindStatistic.h"
 #import "FileKindsPopupController.h"
-#import "Timing.h"
-#import <sys/stat.h>
 
-@interface SelectionListController(Privat)
+static const NSUInteger DIXSelectionListPageSize = 256;
+static const DIXNodeID DIXSelectionListPlaceholderNodeID = -900001;
+
+@interface SelectionListController()
 
 - (void) windowWillClose: (NSNotification*) notification;
-- (void) scheduleSearchAfterDelay: (NSTimeInterval) delay;
+- (void) scheduleQueryAfterDelay: (NSTimeInterval) delay;
 - (void) cancelPendingSearchTimer;
-- (void) performPendingSearch;
-- (void) cancelAndClearSearch;
 - (void) searchTimerFired: (NSTimer *) timer;
+- (void) beginNewQuery;
+- (void) deferredBeginNewQuery;
+- (void) cancelActiveQuery;
+- (void) fetchPageAtOffset: (NSUInteger) offset replacingRows: (BOOL) replacingRows;
+- (void) clearRowsAndSelection;
+- (void) notifyArrangedObjectsChanged;
+- (void) documentItemsChanged: (NSNotification *) notification;
+- (void) zoomedItemChanged: (NSNotification *) notification;
+- (void) viewOptionChanged: (NSNotification *) notification;
+- (NSString *) currentKindName;
+- (DIXNodeSnapshot *) placeholderRow;
+- (BOOL) hasPlaceholderRow;
+- (void) removePlaceholderRow;
 
 - (void) startProgressAnimation;
 - (void) stopProgressAnimation;
 - (BOOL) progressAnimationIsRunning;
-- (void) notifySearchResultsChanged;
-- (void) clearDisplayedSearchResults;
-- (void) documentItemsChanged: (NSNotification *) notification;
 
 @end
 
 @implementation SelectionListController
+
+- (id) init
+{
+    self = [super init];
+    if ( self != nil )
+    {
+        _scopes = DIXSearchScopeAll;
+        _rows = [[NSMutableArray alloc] init];
+        _nextOffset = 0;
+        _hasMore = NO;
+        _loading = NO;
+        _didAwake = NO;
+    }
+    return self;
+}
 
 - (void) awakeFromNib
 {
@@ -49,18 +74,26 @@
                            selector: @selector(windowWillClose:)
                                name: NSWindowWillCloseNotification
                              object: [_windowController window]];
-    [notificationCenter addObserver: self
-                           selector: @selector(documentItemsChanged:)
-                               name: FSItemsChangedNotification
-                             object: [self document]];
+    FileSystemDoc *doc = [self document];
+    if ( doc != nil )
+    {
+        [notificationCenter addObserver: self
+                               selector: @selector(documentItemsChanged:)
+                                   name: FSItemsChangedNotification
+                                 object: doc];
+        [notificationCenter addObserver: self
+                               selector: @selector(zoomedItemChanged:)
+                                   name: ZoomedItemChangedNotification
+                                 object: doc];
+        [notificationCenter addObserver: self
+                               selector: @selector(viewOptionChanged:)
+                                   name: ViewOptionChangedNotification
+                                 object: doc];
+    }
 
-    _searchQueue = [[NSOperationQueue alloc] init];
-    [_searchQueue setMaxConcurrentOperationCount: 1];
-    [_searchQueue setName: @"com.derlien.DiskInventoryX.search"];
-    _searchToken = 0;
-    _backgroundIndexVersion = NSNotFound;
-	
-	_indexToSearch = FSItemIndexAll;
+    _searchString = nil;
+    _queryToken = nil;
+    _searchTimer = nil;
 	
 	//we have to set the template menu propgrammatically so our "validateMenuItem:" method is called
 	//(this is a known bug - see http://www.cocoabuilder.com/archive/message/cocoa/2004/4/21/104991)
@@ -68,21 +101,24 @@
     [_searchField setAccessibilityLabel: NSLocalizedString(@"Search selection list", @"")];
     [_searchField setAccessibilityHelp: NSLocalizedString(@"Filter files by name, kind, or path.", @"")];
     [_progressIndicator setAccessibilityLabel: NSLocalizedString(@"Searching files", @"")];
+
+    _didAwake = YES;
+    [self beginNewQuery];
 }
 
 - (void) dealloc
 {
+    [NSObject cancelPreviousPerformRequestsWithTarget: self selector: @selector(deferredBeginNewQuery) object: nil];
     [self cancelPendingSearchTimer];
-    __atomic_store_n(&_searchToken, INT64_MAX, __ATOMIC_RELAXED);
-    [_searchQueue cancelAllOperations];
-    [_searchQueue waitUntilAllOperationsAreFinished];
-    [_searchQueue release];
-    [_searchResults release];
-    [_lastSearchSourceItems release];
-    [_lastCollectionModel release];
-    [_backgroundIndex release];
-	[_serachString release];
-	[_indexes release];
+    if ( _queryToken != nil )
+    {
+        [_queryToken cancel];
+        [_queryToken release];
+        _queryToken = nil;
+    }
+    [_rows release];
+    [_searchString release];
+    [_sortDescriptors release];
 	
 	[super dealloc];
 }
@@ -94,70 +130,177 @@
 
 - (NSArray*) arrangeObjects: (NSArray*) objects
 {
-	if ( ![NSString isEmptyString: [self searchString]] )
-        return _searchResults != nil ? _searchResults : [NSArray array];
+	return _rows != nil ? _rows : [NSArray array];
+}
 
-	return [super arrangeObjects: objects];
+- (NSArray*) arrangedObjects
+{
+	return _rows != nil ? _rows : [NSArray array];
 }
 
 - (void) rearrangeObjects
 {
-    [super rearrangeObjects];
-    if ( ![NSString isEmptyString: [self searchString]] )
-    {
-        [self clearDisplayedSearchResults];
-        [self scheduleSearchAfterDelay: 0.0];
-    }
+    if ( !_didAwake )
+        return;
+    [self beginNewQuery];
 }
 
-- (void) notifySearchResultsChanged
+- (void) notifyArrangedObjectsChanged
 {
     [self willChangeValueForKey: @"arrangedObjects"];
     [self didChangeValueForKey: @"arrangedObjects"];
 }
 
-- (void) clearDisplayedSearchResults
+- (void) setSortDescriptors: (NSArray*) sortDescriptors
 {
-    if ( _searchResults == nil )
-        return;
-    [_searchResults release];
-    _searchResults = nil;
-    _searchActive = NO;
-    [self notifySearchResultsChanged];
+    if ( sortDescriptors != _sortDescriptors &&
+         !(sortDescriptors != nil && _sortDescriptors != nil && [sortDescriptors isEqualToArray: _sortDescriptors]) )
+    {
+        [_sortDescriptors release];
+        _sortDescriptors = [sortDescriptors copy];
+        [super setSortDescriptors: sortDescriptors];
+    }
+}
+
+- (NSIndexSet*) indexesForObjects: (NSArray*) objects
+{
+    NSMutableIndexSet *indexes = [NSMutableIndexSet indexSet];
+    if ( objects == nil || _rows == nil )
+        return indexes;
+
+    for ( id object in objects )
+    {
+        NSUInteger index = NSNotFound;
+        if ( [object isKindOfClass: [DIXNodeSnapshot class]] )
+        {
+            DIXNodeSnapshot *target = (DIXNodeSnapshot *)object;
+            if ( [target isPlaceholder] )
+                continue;
+            NSUInteger i;
+            for ( i = 0; i < [_rows count]; i++ )
+            {
+                id row = [_rows objectAtIndex: i];
+                if ( ![row isKindOfClass: [DIXNodeSnapshot class]] )
+                    continue;
+                DIXNodeSnapshot *snapshot = (DIXNodeSnapshot *)row;
+                if ( ![snapshot isPlaceholder] &&
+                     snapshot.nodeID == target.nodeID &&
+                     snapshot.type == target.type )
+                {
+                    index = i;
+                    break;
+                }
+            }
+        }
+        if ( index == NSNotFound )
+        {
+            index = [_rows indexOfObjectIdenticalTo: object];
+            if ( index == NSNotFound )
+                index = [_rows indexOfObject: object];
+            if ( index != NSNotFound )
+            {
+                id row = [_rows objectAtIndex: index];
+                if ( [row isKindOfClass: [DIXNodeSnapshot class]] && [(DIXNodeSnapshot *)row isPlaceholder] )
+                    index = NSNotFound;
+            }
+        }
+        if ( index != NSNotFound )
+            [indexes addIndex: index];
+    }
+    return indexes;
+}
+
+- (BOOL) setSelectionIndexes: (NSIndexSet*) indexes
+{
+    if ( indexes == nil )
+        indexes = [NSIndexSet indexSet];
+    NSMutableIndexSet *validIndexes = [NSMutableIndexSet indexSet];
+    NSUInteger index = [indexes firstIndex];
+    while ( index != NSNotFound )
+    {
+        if ( index < [_rows count] )
+        {
+            id row = [_rows objectAtIndex: index];
+            if ( [row isKindOfClass: [DIXNodeSnapshot class]] &&
+                 ![(DIXNodeSnapshot *)row isPlaceholder] &&
+                 ![(DIXNodeSnapshot *)row isSpecialItem] )
+            {
+                [validIndexes addIndex: index];
+            }
+        }
+        index = [indexes indexGreaterThanIndex: index];
+    }
+    return [super setSelectionIndexes: validIndexes];
+}
+
+- (BOOL) setSelectionIndex: (NSUInteger) index
+{
+    if ( index >= [_rows count] )
+        return NO;
+    id row = [_rows objectAtIndex: index];
+    if ( ![row isKindOfClass: [DIXNodeSnapshot class]] ||
+         [(DIXNodeSnapshot *)row isPlaceholder] ||
+         [(DIXNodeSnapshot *)row isSpecialItem] )
+    {
+        return NO;
+    }
+    return [super setSelectionIndex: index];
 }
 
 - (id) collectionModel
 {
-	FileKindStatistic *kindStatistic = [super collectionModel];
-	
-	if ( NSIsControllerMarker( kindStatistic ) )
-		return kindStatistic;
-	
-	if ( [kindStatistic isAllFileKindsItem] )
-		return [[self document] allItemsForKindStatistics];
-	else
-		return [[self document] itemsForKind: [kindStatistic kindName]];
+    return [super collectionModel];
+}
+
+- (NSString *) currentKindName
+{
+    id selection = [self collectionModel];
+    if ( selection == nil || NSIsControllerMarker( selection ) )
+        selection = [_kindsPopupController selection];
+    if ( selection == nil || NSIsControllerMarker( selection ) )
+        return nil;
+    if ( [selection respondsToSelector: @selector(isAllFileKindsItem)] &&
+         [selection isAllFileKindsItem] )
+    {
+        return nil;
+    }
+    if ( [selection isKindOfClass: [FileKindStatistic class]] )
+        return [(FileKindStatistic *)selection kindName];
+    return nil;
 }
 
 - (NSString*) searchString
 {
-	return _serachString;
+	return _searchString;
 }
 
 - (void) setSearchString: (NSString*) newSearchString
 {
-    BOOL changed = ( _serachString != newSearchString )
-        && !( _serachString != nil && newSearchString != nil && [_serachString isEqualToString: newSearchString] );
+    BOOL changed = ( _searchString != newSearchString )
+        && !( _searchString != nil && newSearchString != nil && [_searchString isEqualToString: newSearchString] );
     if ( changed )
 	{
-        [_serachString autorelease];
-        _serachString = [newSearchString copy];
-        [self clearDisplayedSearchResults];
+        [_searchString autorelease];
+        _searchString = [newSearchString copy];
     }
-    if ( ![NSString isEmptyString: _serachString] )
-        [self scheduleSearchAfterDelay: 0.2];
-    else
-        [self scheduleSearchAfterDelay: 0.0];
+
+    [self cancelPendingSearchTimer];
+
+    if ( ![NSString isEmptyString: _searchString] )
+    {
+        if ( changed )
+        {
+            [self cancelActiveQuery];
+            [self clearRowsAndSelection];
+            _nextOffset = 0;
+            _hasMore = NO;
+        }
+        [self scheduleQueryAfterDelay: 0.2];
+    }
+    else if ( changed )
+    {
+        [self beginNewQuery];
+    }
 }
 
 - (IBAction) search: (id) sender
@@ -174,51 +317,40 @@
 	
 	if ( object == _kindsPopupController )
 	{
-		if ( [keyPath isEqualToString: @"arrangedObjects"] )
-        {
-			[_indexes removeAllObjects];
-            [_lastCollectionModel release];
-            _lastCollectionModel = nil;
-            [_lastSearchSourceItems release];
-            _lastSearchSourceItems = nil;
-            _searchSourceVersion++;
-            [self clearDisplayedSearchResults];
-            if ( ![NSString isEmptyString: [self searchString]] )
-                [self scheduleSearchAfterDelay: 0.0];
+		if ( [keyPath isEqualToString: @"arrangedObjects"] && _didAwake )
+		{
+            [NSObject cancelPreviousPerformRequestsWithTarget: self selector: @selector(deferredBeginNewQuery) object: nil];
+            [self performSelector: @selector(deferredBeginNewQuery) withObject: nil afterDelay: 0];
         }
 	}
 }
 
 - (IBAction) searchInAll: (id) sender
 {
-	_indexToSearch = FSItemIndexAll;
-	[self clearDisplayedSearchResults];
-	if ( ![NSString isEmptyString: [self searchString]] )
-		[self scheduleSearchAfterDelay: 0.0];
+	_scopes = DIXSearchScopeAll;
+    if ( ![NSString isEmptyString: [self searchString]] )
+        [self beginNewQuery];
 }
 
 - (IBAction) searchInNames: (id) sender
 {
-	_indexToSearch = FSItemIndexName;
-	[self clearDisplayedSearchResults];
-	if ( ![NSString isEmptyString: [self searchString]] )
-		[self scheduleSearchAfterDelay: 0.0];
+	_scopes = DIXSearchScopeName;
+    if ( ![NSString isEmptyString: [self searchString]] )
+        [self beginNewQuery];
 }
 
 - (IBAction) searchInKindNames: (id) sender
 {
-	_indexToSearch = FSItemIndexKind;
-	[self clearDisplayedSearchResults];
-	if ( ![NSString isEmptyString: [self searchString]] )
-		[self scheduleSearchAfterDelay: 0.0];
+	_scopes = DIXSearchScopeKind;
+    if ( ![NSString isEmptyString: [self searchString]] )
+        [self beginNewQuery];
 }
 
 - (IBAction) searchInPaths: (id) sender
 {
-	_indexToSearch = FSItemIndexPath;
-	[self clearDisplayedSearchResults];
-	if ( ![NSString isEmptyString: [self searchString]] )
-		[self scheduleSearchAfterDelay: 0.0];
+	_scopes = DIXSearchScopePath;
+    if ( ![NSString isEmptyString: [self searchString]] )
+        [self beginNewQuery];
 }
 
 #pragma mark --------NSMenuValidation-----------------
@@ -226,13 +358,13 @@
 - (BOOL) validateMenuItem: (NSMenuItem*) menuItem
 {
     if ( [menuItem action] == @selector(searchInAll:) )
-		[menuItem setState: (_indexToSearch == FSItemIndexAll) ? NSOnState : NSOffState];
+		[menuItem setState: (_scopes == DIXSearchScopeAll) ? NSControlStateValueOn : NSControlStateValueOff];
 	else if ( [menuItem action] == @selector(searchInNames:) )
-		[menuItem setState: (_indexToSearch == FSItemIndexName) ? NSOnState : NSOffState];
+		[menuItem setState: (_scopes == DIXSearchScopeName) ? NSControlStateValueOn : NSControlStateValueOff];
 	else if ( [menuItem action] == @selector(searchInKindNames:) )
-		[menuItem setState: (_indexToSearch == FSItemIndexKind) ? NSOnState : NSOffState];
+		[menuItem setState: (_scopes == DIXSearchScopeKind) ? NSControlStateValueOn : NSControlStateValueOff];
 	else if ( [menuItem action] == @selector(searchInPaths:) )
-		[menuItem setState: (_indexToSearch == FSItemIndexPath) ? NSOnState : NSOffState];
+		[menuItem setState: (_scopes == DIXSearchScopePath) ? NSControlStateValueOn : NSControlStateValueOff];
 	
 	return YES;
 }
@@ -249,16 +381,21 @@
 	return isLocal ? NSDragOperationNone : (/*NSDragOperationLink |*/ NSDragOperationCopy);
 }
 
-@end
+- (void) loadMoreRows
+{
+    if ( !_didAwake )
+        return;
+    if ( _loading || !_hasMore )
+        return;
+    [self fetchPageAtOffset: _nextOffset replacingRows: NO];
+}
 
-@implementation SelectionListController(Privat)
-
-- (void) scheduleSearchAfterDelay: (NSTimeInterval) delay
+- (void) scheduleQueryAfterDelay: (NSTimeInterval) delay
 {
     [self cancelPendingSearchTimer];
     if ( delay <= 0.0 )
     {
-        [self performPendingSearch];
+        [self beginNewQuery];
         return;
     }
     _searchTimer = [[NSTimer scheduledTimerWithTimeInterval: delay
@@ -278,165 +415,208 @@
 - (void) searchTimerFired: (NSTimer *) timer
 {
     [self cancelPendingSearchTimer];
-    [self performPendingSearch];
+    [self beginNewQuery];
 }
 
-- (void) cancelAndClearSearch
+- (void) cancelActiveQuery
 {
-    __atomic_store_n(&_searchToken, ++_searchToken, __ATOMIC_RELAXED);
-    _searchActive = NO;
-    _searchPending = NO;
-    [_searchResults release];
-    _searchResults = nil;
+    if ( _queryToken != nil )
+    {
+        [_queryToken cancel];
+        [_queryToken release];
+        _queryToken = nil;
+    }
+    _loading = NO;
     [self stopProgressAnimation];
-    [super rearrangeObjects];
 }
 
-- (void) performPendingSearch
+- (void) clearRowsAndSelection
 {
+    BOOL changed = NO;
+    if ( [_rows count] > 0 )
+    {
+        [_rows removeAllObjects];
+        changed = YES;
+    }
+    if ( _mySelectionIndexes != nil && [_mySelectionIndexes count] > 0 )
+    {
+        [_mySelectionIndexes removeAllIndexes];
+    }
+    if ( changed )
+        [self notifyArrangedObjectsChanged];
+}
+
+- (DIXNodeSnapshot *) placeholderRow
+{
+    return [DIXNodeSnapshot placeholderWithNodeID: DIXSelectionListPlaceholderNodeID
+                                          parentID: DIXInvalidNodeID
+                                              name: NSLocalizedString(@"Loading…", @"")];
+}
+
+- (BOOL) hasPlaceholderRow
+{
+    id lastObject = [_rows lastObject];
+    return [lastObject isKindOfClass: [DIXNodeSnapshot class]] && [(DIXNodeSnapshot *)lastObject isPlaceholder];
+}
+
+- (void) removePlaceholderRow
+{
+    if ( [self hasPlaceholderRow] )
+        [_rows removeLastObject];
+}
+
+- (void) deferredBeginNewQuery
+{
+    if ( !_didAwake )
+        return;
+    [self beginNewQuery];
+}
+
+- (void) beginNewQuery
+{
+    if ( !_didAwake )
+        return;
+    [NSObject cancelPreviousPerformRequestsWithTarget: self selector: @selector(deferredBeginNewQuery) object: nil];
     [self cancelPendingSearchTimer];
-    NSString *query = [[self searchString] copy];
-    if ( [query length] == 0 )
-    {
-        [query release];
-        [self cancelAndClearSearch];
+    [self cancelActiveQuery];
+    if ( _mySelectionIndexes != nil )
+        [_mySelectionIndexes removeAllIndexes];
+    _nextOffset = 0;
+    _hasMore = YES;
+    _loading = NO;
+    [self fetchPageAtOffset: 0 replacingRows: YES];
+}
+
+- (void) fetchPageAtOffset: (NSUInteger) offset replacingRows: (BOOL) replacingRows
+{
+    if ( !_didAwake || _loading )
         return;
-    }
-    
-    id collection = [self collectionModel];
-    if ( collection == nil || NSIsControllerMarker( collection ) )
+
+    FileSystemDoc *doc = [self document];
+    if ( doc == nil )
     {
-        [query release];
-        [self cancelAndClearSearch];
-        return;
-    }
-    
-    if ( collection != _lastCollectionModel )
-    {
-        [_lastCollectionModel release];
-        _lastCollectionModel = [collection retain];
-        [_lastSearchSourceItems release];
-        NSArray *objects = nil;
-        if ( [collection isKindOfClass: [NSArray class]] )
-            objects = collection;
-        else if ( [collection respondsToSelector: @selector(allObjects)] )
-            objects = [collection allObjects];
-        else if ( [collection respondsToSelector: @selector(allValues)] )
-            objects = [[collection allValues] allObjects];
+        [self cancelActiveQuery];
+        _hasMore = NO;
+        if ( replacingRows )
+        {
+            [_rows removeAllObjects];
+            _nextOffset = 0;
+        }
         else
-            objects = [[collection objectEnumerator] allObjects];
-        NSMutableArray *entries = [NSMutableArray arrayWithCapacity: [objects count]];
-        for ( id object in objects )
         {
-            if ( ![object isKindOfClass: [FSItem class]] )
-                continue;
-            FSItem *item = (FSItem *)object;
-            if ( [item isSpecialItem] )
-                continue;
-            [entries addObject: [FSItemIndexEntry entryWithItem: item
-                                                    displayName: [item searchDisplayName]
-                                                    displayPath: [item path]
-                                                       kindName: [item kindName]]];
+            [self removePlaceholderRow];
         }
-        _lastSearchSourceItems = [entries copy];
-        _searchSourceVersion++;
+        [self notifyArrangedObjectsChanged];
+        return;
     }
-    
-    NSArray *items = [_lastSearchSourceItems retain];
-    NSDictionary *kindStatistics = [[[self document] kindStatistics] retain];
-    FSItemIndexType scope = _indexToSearch;
-    NSUInteger version = _searchSourceVersion;
-    int64_t token = ++_searchToken;
-    __atomic_store_n(&_searchToken, token, __ATOMIC_RELAXED);
-    _searchPending = YES;
+
+    _loading = YES;
+    if ( replacingRows )
+    {
+        [_rows removeAllObjects];
+        _nextOffset = 0;
+    }
+    [self removePlaceholderRow];
+    [_rows addObject: [self placeholderRow]];
+    [self notifyArrangedObjectsChanged];
     [self startProgressAnimation];
-    
-    [_searchQueue addOperationWithBlock: ^{
-        @autoreleasepool
+
+    NSString *kindName = [[self currentKindName] copy];
+    NSString *searchText = [_searchString copy];
+    NSArray *sortDescriptors = [_sortDescriptors copy];
+    DIXSearchScope scopes = _scopes;
+    NSUInteger limit = DIXSelectionListPageSize;
+    NSUInteger generation = [doc generation];
+    DIXQueryToken *token = [doc newQueryToken]; // retained (+1) and owned by us
+    _queryToken = token;
+
+    [doc fetchSelectionPageForKindName: kindName
+                            searchText: searchText
+                                scopes: scopes
+                       sortDescriptors: sortDescriptors
+                                offset: offset
+                                 limit: limit
+                                 token: token
+                            completion: ^(DIXNodePage *page, NSError *error) {
+        if ( _queryToken != token )
+            return;
+
+        BOOL cancelled = (generation != [doc generation]) ||
+                         [token isCancelled] ||
+                         (error != nil && [[error domain] isEqualToString: DIXScanStoreErrorDomain] &&
+                          [error code] == DIXScanStoreErrorCancelled);
+        if ( cancelled )
         {
-            if ( token != __atomic_load_n(&_searchToken, __ATOMIC_RELAXED) )
-            {
-                [items release];
-                [kindStatistics release];
-                [query release];
-                return;
-            }
-            
-            if ( _backgroundIndex == nil || _backgroundIndexVersion != version )
-            {
-                // Build/resume the source-version index independently of query tokens so
-                // typing does not cancel and restart the full index build.
-                [_backgroundIndex release];
-                _backgroundIndex = [[FSItemIndex alloc] initWithKindStatistics: kindStatistics itemProvider: nil];
-                [_backgroundIndex addEntriesFromArray: items cancelChecker: ^BOOL{
-                    return version != __atomic_load_n(&_searchSourceVersion, __ATOMIC_RELAXED);
-                }];
-                if ( version != __atomic_load_n(&_searchSourceVersion, __ATOMIC_RELAXED) )
-                {
-                    [_backgroundIndex release];
-                    _backgroundIndex = nil;
-                    _backgroundIndexVersion = NSNotFound;
-                    [items release];
-                    [kindStatistics release];
-                    [query release];
-                    return;
-                }
-                _backgroundIndexVersion = version;
-            }
-            if ( token != __atomic_load_n(&_searchToken, __ATOMIC_RELAXED) )
-            {
-                [items release];
-                [kindStatistics release];
-                [query release];
-                return;
-            }
-            
-            NSArray *results = [[_backgroundIndex searchItems: query inIndex: scope] retain];
-            
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if ( token == __atomic_load_n(&_searchToken, __ATOMIC_RELAXED) )
-                {
-                    [_searchResults release];
-                    _searchResults = [results retain];
-                    _searchActive = YES;
-                    _searchPending = NO;
-                    [self stopProgressAnimation];
-                    [super rearrangeObjects];
-                }
-                [results release];
-            });
-            
-            [items release];
-            [kindStatistics release];
-            [query release];
+            // The current operation was invalidated (for example by a generation
+            // bump that posts no items-changed notification). Clear only the
+            // loading state/placeholder and keep rows loaded by earlier pages.
+            [self cancelActiveQuery];
+            _hasMore = NO;
+            [self removePlaceholderRow];
+            [self notifyArrangedObjectsChanged];
+            return;
         }
+
+        [_queryToken release];
+        _queryToken = nil;
+        _loading = NO;
+        [self stopProgressAnimation];
+
+        if ( error != nil || page == nil )
+        {
+            _hasMore = NO;
+            [self removePlaceholderRow];
+            [self notifyArrangedObjectsChanged];
+            return;
+        }
+
+        NSArray *newRows = [page rows] != nil ? [page rows] : [NSArray array];
+        if ( offset == 0 )
+            [_rows removeAllObjects];
+        else
+            [self removePlaceholderRow];
+
+        [_rows addObjectsFromArray: newRows];
+        _nextOffset = offset + [newRows count];
+        _hasMore = [page hasMore] && [newRows count] > 0;
+        if ( _hasMore )
+            [_rows addObject: [self placeholderRow]];
+        [self notifyArrangedObjectsChanged];
     }];
+
+    [kindName release];
+    [searchText release];
+    [sortDescriptors release];
 }
 
 - (void) documentItemsChanged: (NSNotification *) notification
 {
-    __atomic_store_n(&_searchToken, ++_searchToken, __ATOMIC_RELAXED);
-    _searchSourceVersion++;
-    [_lastCollectionModel release];
-    _lastCollectionModel = nil;
-    [_lastSearchSourceItems release];
-    _lastSearchSourceItems = nil;
-    [_searchResults release];
-    _searchResults = nil;
-    _searchActive = NO;
-    _searchPending = NO;
-    [self stopProgressAnimation];
-    [self notifySearchResultsChanged];
-    if ( ![NSString isEmptyString: [self searchString]] )
-        [self scheduleSearchAfterDelay: 0.0];
+    if ( !_didAwake )
+        return;
+    [self beginNewQuery];
+}
+
+- (void) zoomedItemChanged: (NSNotification *) notification
+{
+    if ( !_didAwake )
+        return;
+    [self beginNewQuery];
+}
+
+- (void) viewOptionChanged: (NSNotification *) notification
+{
+    if ( !_didAwake )
+        return;
+    [self beginNewQuery];
 }
 
 - (void) windowWillClose: (NSNotification*) notification
 {
+    _didAwake = NO;
+    [NSObject cancelPreviousPerformRequestsWithTarget: self selector: @selector(deferredBeginNewQuery) object: nil];
     [self cancelPendingSearchTimer];
-    _searchSourceVersion++;
-    __atomic_store_n(&_searchToken, INT64_MAX, __ATOMIC_RELAXED);
-    [_searchQueue cancelAllOperations];
+    [self cancelActiveQuery];
+    [self stopProgressAnimation];
     [_kindsPopupController removeObserver: self forKeyPath: @"arrangedObjects"];
 
     [[NSNotificationCenter defaultCenter] removeObserver: self];

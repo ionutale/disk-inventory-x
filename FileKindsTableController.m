@@ -1,5 +1,5 @@
 //
-//  FSItem.m
+//  FileKindsTableController.m
 //  Disk Inventory X
 //
 //  Created by Tjark Derlien on Mon Sep 29 2003.
@@ -18,18 +18,22 @@
 #import "Preferences.h"
 #import "MainWindowController.h"
 
-#import "FSItemIndex.h"
 #import "TreeMapViewController.h"
 #import "DIXTableCellViews.h"
 
 
 //============ interface FileKindsTableController(Private) ==========================================================
 
-@interface FileKindsTableController(Private)
+@interface FileKindsTableController()
 
 - (NSImage*) colorImageForRow: (int) row column: (NSTableColumn*) column;
 - (void) setTableViewFont;
 - (void) syncTableSelectionFromArrayController;
+- (void) setSelectedKindName: (NSString *) kindName;
+- (NSUInteger) indexOfKindName: (NSString *) kindName;
+- (FileKindStatistic *) kindStatisticAtRow: (NSInteger) row;
+- (void) scheduleSelectionRestoreByKindName;
+- (void) restoreSelectionByKindName;
 
 @end
 
@@ -90,6 +94,8 @@
 
 - (void) dealloc
 {    
+    [NSObject cancelPreviousPerformRequestsWithTarget: self selector: @selector(restoreSelectionByKindName) object: nil];
+    [_selectedKindName release];
     [_cushionImages release];
     [_sizeFormatter release];
 
@@ -105,11 +111,29 @@
 {
 	[_windowController showSelectionListPanel];
 	
-	int selectedRow = [_tableView selectedRow];
-	NSAssert( selectedRow >= 0, @"kinds tableview should have a selection" );
+	NSInteger selectedRow = [_tableView selectedRow];
+	NSArray *objects = [_kindsTableArrayController arrangedObjects];
+	if ( selectedRow < 0 || ![objects isKindOfClass: [NSArray class]] || (NSUInteger)selectedRow >= [objects count] )
+		return;
 	
-	FileKindStatistic *kindStat = [(NSArray*)[_kindsTableArrayController arrangedObjects] objectAtIndex: selectedRow];
-	[_kindsPopupArrayController setSelectedObjects: [NSArray arrayWithObject: kindStat]];
+	FileKindStatistic *kindStat = [self kindStatisticAtRow: selectedRow];
+	if ( kindStat == nil )
+        return;
+
+    id popupObjects = [_kindsPopupArrayController arrangedObjects];
+    if ( [popupObjects isKindOfClass: [NSArray class]] )
+    {
+        for ( id popupObject in popupObjects )
+        {
+            if ( ![popupObject isKindOfClass: [FileKindStatistic class]] )
+                continue;
+            if ( [[(FileKindStatistic *)popupObject kindName] isEqualToString: [kindStat kindName]] )
+            {
+                [_kindsPopupArrayController setSelectedObjects: [NSArray arrayWithObject: popupObject]];
+                break;
+            }
+        }
+    }
 }
 
 #pragma mark --------NSTableView delegate methods-----------------
@@ -134,7 +158,10 @@
 	if ( ![objects isKindOfClass: [NSArray class]] || row < 0 || (NSUInteger)row >= [objects count] )
 		return nil;
 
-	FileKindStatistic *kindStatistic = [objects objectAtIndex: row];
+	id object = [objects objectAtIndex: row];
+    if ( ![object isKindOfClass: [FileKindStatistic class]] )
+        return nil;
+	FileKindStatistic *kindStatistic = (FileKindStatistic *)object;
 	NSString *columnID = [tableColumn identifier];
 	NSFont *font = [tableView font] ?: [NSFont systemFontOfSize: [NSFont systemFontSize]];
 
@@ -184,6 +211,8 @@
 	if ( [objects isKindOfClass: [NSArray class]] && selection != nil && !NSIsControllerMarker( selection ) )
 	{
 		NSUInteger index = [objects indexOfObjectIdenticalTo: selection];
+		if ( index == NSNotFound && [selection isKindOfClass: [FileKindStatistic class]] )
+			index = [self indexOfKindName: [(FileKindStatistic *)selection kindName]];
 		if ( index == NSNotFound )
 			index = [objects indexOfObject: selection];
 		if ( index != NSNotFound )
@@ -208,14 +237,15 @@
         [_kindsTableArrayController setSelectionIndexes: selectedRows];
     NSArray *objects = [_kindsTableArrayController arrangedObjects];
     NSString *kind = nil;
-    if ( row >= 0 && (NSUInteger)row < [objects count] )
+    if ( [objects isKindOfClass: [NSArray class]] && row >= 0 && (NSUInteger)row < [objects count] )
     {
         id stat = [objects objectAtIndex: row];
         if ( [stat isKindOfClass: [FileKindStatistic class]] )
-            kind = [stat kindName];
+            kind = [(FileKindStatistic *)stat kindName];
     }
     if ( _syncingTableSelection )
         return;
+    [self setSelectedKindName: kind];
     NSDictionary *info = [NSDictionary dictionaryWithObject: kind ? (id)kind : (id)[NSNull null]
                                                      forKey: DIXTreeMapHighlightKindKey];
     [[NSNotificationCenter defaultCenter] postNotificationName: DIXTreeMapHighlightKindNotification
@@ -245,30 +275,105 @@
 	{
 		if ( [keyPath isEqualToString: @"arrangedObjects"] )
 		{
-			[_cushionImages removeAllObjects];
+			if ( _cushionImages != nil )
+                [_cushionImages removeAllObjects];
             [_tableView reloadData];
             [self syncTableSelectionFromArrayController];
+            [self scheduleSelectionRestoreByKindName];
 		}
         else if ( [keyPath isEqualToString: @"selection"] )
             [self syncTableSelectionFromArrayController];
 	}
 }
 
-@end
+- (void) setSelectedKindName: (NSString *) kindName
+{
+    if ( _selectedKindName == kindName )
+        return;
+    if ( kindName != nil && _selectedKindName != nil && [_selectedKindName isEqualToString: kindName] )
+        return;
+    [_selectedKindName release];
+    _selectedKindName = [kindName copy];
+}
 
-//============ implementation FileKindsTableController(Private) ===============================================
+- (FileKindStatistic *) kindStatisticAtRow: (NSInteger) row
+{
+    NSArray *objects = [_kindsTableArrayController arrangedObjects];
+    if ( ![objects isKindOfClass: [NSArray class]] || row < 0 || (NSUInteger)row >= [objects count] )
+        return nil;
+    id object = [objects objectAtIndex: (NSUInteger)row];
+    return [object isKindOfClass: [FileKindStatistic class]] ? (FileKindStatistic *)object : nil;
+}
 
-@implementation FileKindsTableController(Private)
+- (NSUInteger) indexOfKindName: (NSString *) kindName
+{
+    if ( kindName == nil )
+        return NSNotFound;
+    NSArray *objects = [_kindsTableArrayController arrangedObjects];
+    if ( ![objects isKindOfClass: [NSArray class]] )
+        return NSNotFound;
+    NSUInteger i;
+    for ( i = 0; i < [objects count]; i++ )
+    {
+        id object = [objects objectAtIndex: i];
+        if ( [object isKindOfClass: [FileKindStatistic class]] &&
+             [[(FileKindStatistic *)object kindName] isEqualToString: kindName] )
+        {
+            return i;
+        }
+    }
+    return NSNotFound;
+}
+
+- (void) scheduleSelectionRestoreByKindName
+{
+    [NSObject cancelPreviousPerformRequestsWithTarget: self selector: @selector(restoreSelectionByKindName) object: nil];
+    [self performSelector: @selector(restoreSelectionByKindName) withObject: nil afterDelay: 0];
+}
+
+- (void) restoreSelectionByKindName
+{
+    NSArray *objects = [_kindsTableArrayController arrangedObjects];
+    if ( ![objects isKindOfClass: [NSArray class]] )
+        return;
+
+    NSString *kindName = [[_selectedKindName retain] autorelease];
+    NSUInteger index = [self indexOfKindName: kindName];
+    if ( kindName != nil && index == NSNotFound )
+    {
+        NSDictionary *statistics = [[self document] kindStatistics];
+        BOOL statisticsLoaded = [statistics isKindOfClass: [NSDictionary class]] && [statistics count] > 0;
+        if ( statisticsLoaded )
+        {
+            // the previously selected kind is no longer present in the refreshed statistics
+            [self setSelectedKindName: nil];
+        }
+    }
+
+    NSIndexSet *desired = index != NSNotFound ? [NSIndexSet indexSetWithIndex: index] : [NSIndexSet indexSet];
+    if ( ![[_kindsTableArrayController selectionIndexes] isEqualToIndexSet: desired] )
+    {
+        _syncingTableSelection = YES;
+        [_kindsTableArrayController setSelectionIndexes: desired];
+        _syncingTableSelection = NO;
+    }
+    [self syncTableSelectionFromArrayController];
+}
 
 //returns a cushion image for a given row in the tableview
 - (NSImage*) colorImageForRow: (int) row column: (NSTableColumn*) column
 {
+    FileKindStatistic *kindStatistic = [self kindStatisticAtRow: row];
+    if ( kindStatistic == nil )
+        return nil;
+    NSString *kindName = [kindStatistic kindName];
+    if ( kindName == nil )
+        kindName = @"";
+
 	if ( _cushionImages == nil )
 		_cushionImages = [[NSMutableDictionary alloc] init];
 		
-	FileKindStatistic *kindStatistic = [(NSArray*)[_kindsTableArrayController arrangedObjects] objectAtIndex: row];
-	
-	NSImage *image = [_cushionImages objectForKey: [kindStatistic kindName]];
+	NSImage *image = [_cushionImages objectForKey: kindName];
 	
 	NSSize cellSize = NSMakeSize( [column width], [_tableView rowHeight] );
 	
@@ -284,7 +389,7 @@
 											   initWithRect: NSMakeRect(0, 0, cellSize.width, cellSize.height)];
 		
 		FileTypeColors *kindColors = [[self document] fileTypeColors];
-		[cushionRenderer setColor: [kindColors colorForKind: [kindStatistic kindName]]];
+		[cushionRenderer setColor: [kindColors colorForKind: kindName]];
 		
 		[cushionRenderer addRidgeByHeightFactor: 0.5];
 		[cushionRenderer renderCushionInBitmap: bitmap];
@@ -295,7 +400,8 @@
 		image = [bitmap suitableImageForView: _tableView];
 		[bitmap release];
 		
-		[_cushionImages setObject: image forKey: [kindStatistic kindName]];
+		if ( image != nil )
+            [_cushionImages setObject: image forKey: kindName];
 	}
 
 	return image;
@@ -323,21 +429,27 @@
 {
 	FileSystemDoc *doc = [self document];
 	
-    FSItem *item = [doc selectedItem];
-	//optimization: if item is a folder, remove selection (as it is not in the list anyway)
-	FileKindStatistic *stat = [doc itemIsNode: item] ? nil : [doc kindStatisticForItem: item];
-	
-	id tableViewSelection = [_kindsTableArrayController selection];
-	if ( tableViewSelection == NSNoSelectionMarker )
-		tableViewSelection = nil;
-	
-	if ( stat != tableViewSelection )
-	{
-		if ( stat == nil )
-			[_kindsTableArrayController setSelectionIndexes: [NSIndexSet indexSet]];
-		else
-			[_kindsTableArrayController setSelectedObjects: [NSArray arrayWithObject: stat]];
-	}
+    DIXNodeSnapshot *item = [doc selectedItem];
+    NSString *desiredKindName = nil;
+    if ( item != nil && item.type == DIXNodeTypeFile && ![item isPlaceholder] )
+    {
+        if ( ![doc itemIsNode: item] )
+        {
+            //optimization: if item is a folder, remove selection (as it is not in the list anyway)
+            FileKindStatistic *stat = [doc kindStatisticForItem: item];
+            desiredKindName = stat != nil ? [stat kindName] : [item kindName];
+        }
+    }
+    [self setSelectedKindName: desiredKindName];
+
+    NSUInteger desiredIndex = [self indexOfKindName: desiredKindName];
+    NSIndexSet *desired = desiredIndex != NSNotFound ? [NSIndexSet indexSetWithIndex: desiredIndex] : [NSIndexSet indexSet];
+    if ( ![[_kindsTableArrayController selectionIndexes] isEqualToIndexSet: desired] )
+    {
+        _syncingTableSelection = YES;
+        [_kindsTableArrayController setSelectionIndexes: desired];
+        _syncingTableSelection = NO;
+    }
 	[self syncTableSelectionFromArrayController];
 }
 
@@ -345,6 +457,7 @@
 
 - (void) windowWillClose: (NSNotification*) notification
 {
+    [NSObject cancelPreviousPerformRequestsWithTarget: self selector: @selector(restoreSelectionByKindName) object: nil];
 	NSUserDefaultsController *sharedDefsController = [NSUserDefaultsController sharedUserDefaultsController];
 	[sharedDefsController removeObserver: self forKeyPath: [@"values." stringByAppendingString: UseSmallFontInKindStatistic]];
 	[sharedDefsController removeObserver: self forKeyPath: [@"values." stringByAppendingString: ShareKindColors]];

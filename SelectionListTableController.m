@@ -14,16 +14,72 @@
 //
 
 #import "SelectionListTableController.h"
+#import "SelectionListController.h"
 #import "ImageAndTextCell.h"
 #import "DIXTableCellViews.h"
 
-@interface SelectionListTableController(Privat)
+static NSUInteger DIXSelectionTableIndexOfItemInArray(id item, NSArray *items)
+{
+    if ( item == nil || items == nil )
+        return NSNotFound;
+
+    NSUInteger index = [items indexOfObjectIdenticalTo: item];
+    if ( index != NSNotFound )
+    {
+        id rowItem = [items objectAtIndex: index];
+        if ( [rowItem isKindOfClass: [DIXNodeSnapshot class]] && [(DIXNodeSnapshot *)rowItem isPlaceholder] )
+            return NSNotFound;
+        return index;
+    }
+
+    if ( [item isKindOfClass: [DIXNodeSnapshot class]] )
+    {
+        DIXNodeSnapshot *target = (DIXNodeSnapshot *)item;
+        if ( [target isPlaceholder] )
+            return NSNotFound;
+        NSUInteger i;
+        for ( i = 0; i < [items count]; i++ )
+        {
+            id rowItem = [items objectAtIndex: i];
+            if ( ![rowItem isKindOfClass: [DIXNodeSnapshot class]] )
+                continue;
+            DIXNodeSnapshot *snapshot = (DIXNodeSnapshot *)rowItem;
+            if ( ![snapshot isPlaceholder] &&
+                 snapshot.nodeID == target.nodeID &&
+                 snapshot.type == target.type )
+            {
+                return i;
+            }
+        }
+    }
+
+    index = [items indexOfObject: item];
+    if ( index != NSNotFound )
+    {
+        id rowItem = [items objectAtIndex: index];
+        if ( [rowItem isKindOfClass: [DIXNodeSnapshot class]] && [(DIXNodeSnapshot *)rowItem isPlaceholder] )
+            return NSNotFound;
+    }
+    return index;
+}
+
+static BOOL DIXSelectionTableSnapshotsEqual(DIXNodeSnapshot *first, DIXNodeSnapshot *second)
+{
+    if ( first == second )
+        return YES;
+    if ( first == nil || second == nil )
+        return NO;
+    return first.nodeID == second.nodeID && first.type == second.type;
+}
+
+@interface SelectionListTableController()
 
 - (void) setTableViewFont;
 - (void) onDocumentSelectionChanged;
 - (void) onSelectionListSelectionChanged;
 - (void) syncTableSelectionFromArrayController;
 - (void) iconCacheDidUpdate: (NSNotification *) notification;
+- (void) requestMoreRowsIfNeededForRow: (NSInteger) row totalRows: (NSInteger) totalRows placeholder: (BOOL) isPlaceholder;
 
 @end
 
@@ -51,7 +107,7 @@
 							 object: [_windowController window]];
     [notificationCenter addObserver: self
                            selector: @selector(iconCacheDidUpdate:)
-                               name: FSItemIconCacheDidUpdateNotification
+                               name: DIXNodeSnapshotIconCacheDidUpdateNotification
                              object: nil];
 	
 	//set up KVO
@@ -99,6 +155,27 @@
 	return [items isKindOfClass: [NSArray class]] ? (NSInteger)[items count] : 0;
 }
 
+- (BOOL)tableView: (NSTableView *)tableView shouldSelectRow: (NSInteger)row
+{
+    NSArray *items = [_selectionListArrayController arrangedObjects];
+    if ( ![items isKindOfClass: [NSArray class]] || row < 0 || (NSUInteger)row >= [items count] )
+        return NO;
+    id item = [items objectAtIndex: row];
+    if ( ![item isKindOfClass: [DIXNodeSnapshot class]] )
+        return NO;
+    DIXNodeSnapshot *snapshot = (DIXNodeSnapshot *)item;
+    return ![snapshot isPlaceholder] && ![snapshot isSpecialItem];
+}
+
+- (void) requestMoreRowsIfNeededForRow: (NSInteger) row totalRows: (NSInteger) totalRows placeholder: (BOOL) isPlaceholder
+{
+    if ( ![_selectionListArrayController isKindOfClass: [SelectionListController class]] )
+        return;
+    static const NSInteger kPrefetchRowCount = 20;
+    if ( isPlaceholder || (totalRows > 0 && row >= totalRows - kPrefetchRowCount) )
+        [(SelectionListController *)_selectionListArrayController loadMoreRows];
+}
+
 - (NSView *) tableView: (NSTableView *) tableView
   viewForTableColumn: (NSTableColumn *) tableColumn
                  row: (NSInteger) row
@@ -107,17 +184,46 @@
 	if ( ![items isKindOfClass: [NSArray class]] || row < 0 || (NSUInteger)row >= [items count] )
 		return nil;
 
-	id item = [items objectAtIndex: row];
+	id object = [items objectAtIndex: row];
 	NSString *columnID = [tableColumn identifier];
 	NSString *header = [[tableColumn headerCell] stringValue];
 	NSFont *font = [tableView font] ?: [NSFont systemFontOfSize: [NSFont systemFontSize]];
+
+    if ( ![object isKindOfClass: [DIXNodeSnapshot class]] )
+        return nil;
+    DIXNodeSnapshot *item = (DIXNodeSnapshot *)object;
+    BOOL isPlaceholder = [item isPlaceholder] || item.type == DIXNodeTypePlaceholder;
+
+    [self requestMoreRowsIfNeededForRow: row totalRows: (NSInteger)[items count] placeholder: isPlaceholder];
+
+    if ( isPlaceholder )
+    {
+        if ( [columnID isEqualToString: @"displayName"] )
+        {
+            NSTableCellView *cell = DIXDequeueTextCellView( tableView, columnID, NSTextAlignmentLeft, font );
+            NSString *loading = [item displayName];
+            if ( [loading length] == 0 )
+                loading = NSLocalizedString(@"Loading…", @"");
+            [[cell textField] setStringValue: loading];
+            [[cell textField] setTextColor: [NSColor secondaryLabelColor]];
+            [[cell textField] setToolTip: nil];
+            [[cell textField] setAccessibilityLabel: header];
+            [[cell textField] setAccessibilityHelp: loading];
+            return cell;
+        }
+        NSTableCellView *cell = DIXDequeueTextCellView( tableView, columnID, NSTextAlignmentLeft, font );
+        [[cell textField] setStringValue: @""];
+        [[cell textField] setTextColor: [NSColor secondaryLabelColor]];
+        [[cell textField] setAccessibilityLabel: header];
+        return cell;
+    }
 
 	if ( [columnID isEqualToString: @"displayName"] )
 	{
 		NSTableCellView *cell = DIXDequeueImageTextCellView( tableView, columnID, font );
 		[[cell imageView] setImage: [item iconWithSize: MAX(1.0, [tableView rowHeight] - 1.0)]];
         NSString *name = [item displayName] ?: @"";
-        BOOL inaccessible = [item respondsToSelector: @selector(isInaccessible)] && [item isInaccessible];
+        BOOL inaccessible = [item isInaccessible];
         if ( inaccessible && [name length] > 0 )
             name = [NSString stringWithFormat: NSLocalizedString(@"%@ (unreadable)", @""), name];
 		[[cell textField] setStringValue: name];
@@ -132,7 +238,7 @@
 	if ( [columnID isEqualToString: @"size"] )
 	{
 		NSTableCellView *cell = DIXDequeueTextCellView( tableView, columnID, NSTextAlignmentLeft, font );
-		id value = [item valueForKey: @"size"];
+		NSNumber *value = [item size];
 		NSString *formatted = value != nil ? [_sizeFormatter stringForObjectValue: value] : nil;
 		[[cell textField] setStringValue: formatted ?: @""];
         [[cell textField] setAccessibilityLabel: header];
@@ -142,10 +248,10 @@
 	if ( [columnID isEqualToString: @"displayPath"] )
 	{
 		NSTableCellView *cell = DIXDequeueTextCellView( tableView, columnID, NSTextAlignmentLeft, font );
-		id value = [item valueForKey: @"displayFolderName"];
-		if ( value == nil )
-			value = [item valueForKey: @"displayPath"];
-		[[cell textField] setStringValue: [value description] ?: @""];
+		NSString *value = [item displayFolderName];
+		if ( [value length] == 0 )
+			value = [item displayPath];
+		[[cell textField] setStringValue: value ?: @""];
         [[cell textField] setAccessibilityLabel: header];
 		return cell;
 	}
@@ -155,25 +261,44 @@
 
 - (void) tableViewSelectionDidChange: (NSNotification *) notification
 {
+    if ( _syncingTableSelection )
+        return;
+
 	NSIndexSet *selectedRows = [_tableView selectedRowIndexes];
 	if ( [selectedRows count] > 1 )
 		selectedRows = [NSIndexSet indexSetWithIndex: [_tableView selectedRow]];
 
-	id selection = [_selectionListArrayController selection];
-	NSInteger currentIndex = NSNotFound;
-	if ( selection != nil && !NSIsControllerMarker( selection ) )
-	{
-		NSArray *items = [_selectionListArrayController arrangedObjects];
-		if ( [items isKindOfClass: [NSArray class]] )
-		{
-			NSUInteger index = [items indexOfObjectIdenticalTo: selection];
-			if ( index != NSNotFound )
-				currentIndex = (NSInteger)index;
-		}
-	}
-	NSInteger newIndex = [selectedRows count] == 1 ? (NSInteger)[selectedRows firstIndex] : NSNotFound;
-	if ( newIndex != currentIndex )
-		[_selectionListArrayController setSelectionIndexes: selectedRows];
+    NSArray *items = [_selectionListArrayController arrangedObjects];
+    if ( ![items isKindOfClass: [NSArray class]] )
+        return;
+
+    NSInteger newIndex = [selectedRows count] == 1 ? (NSInteger)[selectedRows firstIndex] : NSNotFound;
+    if ( newIndex != NSNotFound )
+    {
+        if ( newIndex < 0 || (NSUInteger)newIndex >= [items count] )
+        {
+            [self syncTableSelectionFromArrayController];
+            return;
+        }
+        id rowItem = [items objectAtIndex: (NSUInteger)newIndex];
+        if ( ![rowItem isKindOfClass: [DIXNodeSnapshot class]] ||
+             [(DIXNodeSnapshot *)rowItem isPlaceholder] )
+        {
+            [self syncTableSelectionFromArrayController];
+            return;
+        }
+    }
+
+    id selection = [_selectionListArrayController selection];
+    NSInteger currentIndex = NSNotFound;
+    if ( selection != nil && !NSIsControllerMarker( selection ) )
+    {
+        NSUInteger index = DIXSelectionTableIndexOfItemInArray( selection, items );
+        if ( index != NSNotFound )
+            currentIndex = (NSInteger)index;
+    }
+    if ( newIndex != currentIndex )
+        [_selectionListArrayController setSelectionIndexes: selectedRows];
 }
 
 - (NSDragOperation) draggingSourceOperationMaskForLocal:(BOOL)isLocal
@@ -192,13 +317,20 @@ writeRowsWithIndexes:(NSIndexSet *)rowIndexes
 	  toPasteboard: (NSPasteboard *)pboard
 {
 	//currently, we only support single selection
+    if ( [rowIndexes count] == 0 )
+        return NO;
 	NSAssert( [rowIndexes count] == 1, @"only first item will be written to the pasteboard" );
 	NSUInteger rowIndex = [rowIndexes firstIndex];
 	
 	NSArray *items = [_selectionListArrayController arrangedObjects];
-	FSItem* item = [items objectAtIndex: rowIndex]; 
+    if ( ![items isKindOfClass: [NSArray class]] || rowIndex >= [items count] )
+        return NO;
+	id object = [items objectAtIndex: rowIndex];
+    if ( ![object isKindOfClass: [DIXNodeSnapshot class]] )
+        return NO;
+    DIXNodeSnapshot *item = (DIXNodeSnapshot *)object;
 	
-	if ( ![item isSpecialItem] && [item exists] )
+	if ( ![item isPlaceholder] && ![item isSpecialItem] && [item fileURL] != nil )
 	{
 		[item writeToPasteboard: pboard];
 		
@@ -219,7 +351,7 @@ writeRowsWithIndexes:(NSIndexSet *)rowIndexes
 
 - (void) windowWillClose: (NSNotification*) notification
 {
-	[[self document] removeObserver: self forKeyPath: DocKeySelectedItem];
+    [[self document] removeObserver: self forKeyPath: DocKeySelectedItem];
 	
 	[[NSUserDefaultsController sharedUserDefaultsController] removeObserver: self forKeyPath: [@"values." stringByAppendingString: UseSmallFontInSelectionList]];
     
@@ -253,14 +385,10 @@ writeRowsWithIndexes:(NSIndexSet *)rowIndexes
         else if ( [keyPath isEqualToString: @"arrangedObjects"] )
         {
             [_tableView reloadData];
-            [self syncTableSelectionFromArrayController];
+            [self onDocumentSelectionChanged];
         }
 	}
 }
-
-@end
-
-@implementation SelectionListTableController(Privat)
 
 - (void) setTableViewFont
 {
@@ -280,16 +408,22 @@ writeRowsWithIndexes:(NSIndexSet *)rowIndexes
 
 - (void) onDocumentSelectionChanged
 {
-    FSItem *item = [[self document] selectedItem];
+    FileSystemDoc *doc = [self document];
+    DIXNodeSnapshot *item = [doc selectedItem];
+    if ( item != nil && ([item isPlaceholder] || [item isSpecialItem]) )
+        item = nil;
 
 	id selectionListSelection = [_selectionListArrayController selection];
-	if ( selectionListSelection == NSNoSelectionMarker )
-		selectionListSelection = nil;
+    if ( selectionListSelection != nil && NSIsControllerMarker( selectionListSelection ) )
+        selectionListSelection = nil;
 	
-	//NSNotApplicableMarker or NSMultipleValuesMarker?
-	NSAssert( !NSIsControllerMarker( selectionListSelection ), @"unsupported controller marker detected" );
-	
-	if ( item != selectionListSelection )
+	BOOL sameSelection = NO;
+    if ( item == selectionListSelection )
+        sameSelection = YES;
+    else if ( item != nil && [selectionListSelection isKindOfClass: [DIXNodeSnapshot class]] )
+        sameSelection = DIXSelectionTableSnapshotsEqual( item, (DIXNodeSnapshot *)selectionListSelection );
+
+	if ( !sameSelection )
 	{
 		//we have to unregister ourself from the selection list array constroller as we don't want to be notified
 		//about this selection change
@@ -298,19 +432,30 @@ writeRowsWithIndexes:(NSIndexSet *)rowIndexes
 		
 		//optimization: if item is a folder or the selection list doesn't show the files of items's kind,
 		//remove selection (as it is not in the list)
-		if ( item != nil )
+		DIXNodeSnapshot *targetItem = item;
+		if ( targetItem != nil )
 		{
-			FileKindStatistic *selectedStat = [_kindStatisticsArrayController selection];
-			if ( NSIsControllerMarker( selectedStat ) //no current selection
-				 || ( ![selectedStat isAllFileKindsItem] && ![[selectedStat kindName] isEqualToString: [item kindName]] )
-				 || [[self document] itemIsNode: item] )
-				item = nil;
+			id selectedStat = [_kindStatisticsArrayController selection];
+            BOOL kindMatches = NO;
+            if ( selectedStat != nil && !NSIsControllerMarker( selectedStat ) )
+            {
+                if ( [selectedStat respondsToSelector: @selector(isAllFileKindsItem)] &&
+                     [selectedStat isAllFileKindsItem] )
+                    kindMatches = YES;
+                else if ( [selectedStat isKindOfClass: [FileKindStatistic class]] )
+                {
+                    NSString *selectedKindName = [(FileKindStatistic *)selectedStat kindName];
+                    kindMatches = (selectedKindName != nil && [selectedKindName isEqualToString: [targetItem kindName]]);
+                }
+            }
+            if ( !kindMatches || [doc itemIsNode: targetItem] )
+				targetItem = nil;
 		}
 		
-		if ( item == nil )
+		if ( targetItem == nil )
 			[_selectionListArrayController setSelectionIndexes: [NSIndexSet indexSet]];
 		else
-			[_selectionListArrayController setSelectedObjects: [NSArray arrayWithObject: item]];
+			[_selectionListArrayController setSelectedObjects: [NSArray arrayWithObject: targetItem]];
 		
 		[_selectionListArrayController addObserver: self forKeyPath: @"selection" options: 0 context: nil];
 	}
@@ -322,14 +467,32 @@ writeRowsWithIndexes:(NSIndexSet *)rowIndexes
 	FileSystemDoc *doc = [self document];
 	
 	id selectionListSelection = [_selectionListArrayController selection];
-	if ( selectionListSelection == NSNoSelectionMarker )
-		selectionListSelection = nil;
+    if ( selectionListSelection != nil && NSIsControllerMarker( selectionListSelection ) )
+        selectionListSelection = nil;
 	
-	//NSNotApplicableMarker or NSMultipleValuesMarker?
-	NSAssert( !NSIsControllerMarker( selectionListSelection ), @"unsupported controller marker detected" );
-	
-	if ( selectionListSelection != [doc selectedItem] )
-		[doc setSelectedItem: selectionListSelection];
+    if ( selectionListSelection != nil && ![selectionListSelection isKindOfClass: [DIXNodeSnapshot class]] )
+    {
+        [self syncTableSelectionFromArrayController];
+        return;
+    }
+    DIXNodeSnapshot *selectedSnapshot = (DIXNodeSnapshot *)selectionListSelection;
+    if ( selectedSnapshot != nil && ([selectedSnapshot isPlaceholder] || [selectedSnapshot isSpecialItem]) )
+    {
+        [self syncTableSelectionFromArrayController];
+        return;
+    }
+    DIXNodeSnapshot *docSelection = [doc selectedItem];
+    if ( docSelection != nil && ([docSelection isPlaceholder] || [docSelection isSpecialItem]) )
+        docSelection = nil;
+
+    BOOL same = NO;
+    if ( selectedSnapshot == docSelection )
+        same = YES;
+    else if ( selectedSnapshot != nil && docSelection != nil )
+        same = DIXSelectionTableSnapshotsEqual( selectedSnapshot, docSelection );
+
+	if ( !same )
+		[doc setSelectedItem: selectedSnapshot];
 	[self syncTableSelectionFromArrayController];
 }
 
@@ -350,15 +513,24 @@ writeRowsWithIndexes:(NSIndexSet *)rowIndexes
 	id selection = [_selectionListArrayController selection];
 	if ( [items isKindOfClass: [NSArray class]] && selection != nil && !NSIsControllerMarker( selection ) )
 	{
-		NSUInteger index = [items indexOfObjectIdenticalTo: selection];
-		if ( index == NSNotFound )
-			index = [items indexOfObject: selection];
-		if ( index != NSNotFound )
-			desiredRow = (NSInteger)index;
+        if ( ![selection isKindOfClass: [DIXNodeSnapshot class]] || ![(DIXNodeSnapshot *)selection isPlaceholder] )
+        {
+            NSUInteger index = DIXSelectionTableIndexOfItemInArray( selection, items );
+            if ( index != NSNotFound )
+            {
+                id rowItem = [items objectAtIndex: index];
+                if ( ![rowItem isKindOfClass: [DIXNodeSnapshot class]] || ![(DIXNodeSnapshot *)rowItem isPlaceholder] )
+                    desiredRow = (NSInteger)index;
+            }
+        }
 	}
 	NSIndexSet *desired = desiredRow != NSNotFound ? [NSIndexSet indexSetWithIndex: desiredRow] : [NSIndexSet indexSet];
 	if ( ![[_tableView selectedRowIndexes] isEqualToIndexSet: desired] )
-		[_tableView selectRowIndexes: desired byExtendingSelection: NO];
+    {
+        _syncingTableSelection = YES;
+        [_tableView selectRowIndexes: desired byExtendingSelection: NO];
+        _syncingTableSelection = NO;
+    }
 }
 
 @end

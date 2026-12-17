@@ -560,36 +560,133 @@ static BOOL DIXTestWriteString(NSString *path, NSString *string)
     XCTAssertEqual(appSnapshot.nodeID, app.nodeID);
     XCTAssertEqual(appSnapshot.childCount, 1u);
 
-    // Generation/token invalidation drops a stale fetch after an option switch.
+    // Generation/token invalidation delivers a cancelled completion after an option switch.
     DIXQueryToken *staleToken = [doc newQueryToken];
-    XCTestExpectation *inverted = [self expectationWithDescription: @"stale completion dropped"];
-    inverted.inverted = YES;
-    __block BOOL staleCalled = NO;
-    [doc fetchChildrenOfNodeID: root.nodeID offset: 0 limit: 10 token: staleToken
-                    completion: ^(DIXNodePage *p, NSError *e) {
-        staleCalled = YES;
-        [inverted fulfill];
-    }];
-    [doc setShowPhysicalFileSize: NO];
-    [self waitForExpectationsWithTimeout: 0.5 handler: nil];
-    XCTAssertFalse(staleCalled);
+    NSError *staleError = nil;
+    DIXNodePage *stalePage = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [doc fetchChildrenOfNodeID: root.nodeID offset: 0 limit: 10 token: staleToken
+                        completion: ^(DIXNodePage *p, NSError *e) { callback(p, e); }];
+        [doc setShowPhysicalFileSize: NO];
+    } error: &staleError onMain: &onMain];
+    XCTAssertNotNil(stalePage);
+    XCTAssertEqual([[stalePage rows] count], 0u);
+    XCTAssertFalse([stalePage hasMore]);
+    XCTAssertNotNil(staleError);
+    XCTAssertEqualObjects([staleError domain], DIXScanStoreErrorDomain);
+    XCTAssertEqual([staleError code], DIXScanStoreErrorCancelled);
+    XCTAssertTrue(onMain);
     XCTAssertTrue([staleToken isCancelled]);
     [staleToken release];
 
-    // Explicit caller token cancellation also suppresses delivery.
+    // Explicit caller token cancellation also delivers a cancelled completion.
     DIXQueryToken *cancelledToken = [doc newQueryToken];
     [cancelledToken cancel];
-    XCTestExpectation *cancelInverted = [self expectationWithDescription: @"cancelled completion dropped"];
-    cancelInverted.inverted = YES;
-    __block BOOL cancelCalled = NO;
-    [doc fetchChildrenOfNodeID: root.nodeID offset: 0 limit: 10 token: cancelledToken
-                    completion: ^(DIXNodePage *p, NSError *e) {
-        cancelCalled = YES;
-        [cancelInverted fulfill];
-    }];
-    [self waitForExpectationsWithTimeout: 0.5 handler: nil];
-    XCTAssertFalse(cancelCalled);
+    NSError *cancelledError = nil;
+    DIXNodePage *cancelledPage = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [doc fetchChildrenOfNodeID: root.nodeID offset: 0 limit: 10 token: cancelledToken
+                        completion: ^(DIXNodePage *p, NSError *e) { callback(p, e); }];
+    } error: &cancelledError onMain: &onMain];
+    XCTAssertNotNil(cancelledPage);
+    XCTAssertEqual([[cancelledPage rows] count], 0u);
+    XCTAssertFalse([cancelledPage hasMore]);
+    XCTAssertNotNil(cancelledError);
+    XCTAssertEqualObjects([cancelledError domain], DIXScanStoreErrorDomain);
+    XCTAssertEqual([cancelledError code], DIXScanStoreErrorCancelled);
+    XCTAssertTrue(onMain);
     [cancelledToken release];
+
+    [doc release];
+}
+
+- (void) testDocumentQueryWrappersDeliverCancelledCompletionsOnGenerationBumpOrCancellation
+{
+    FileSystemDoc *doc = [self newScannedDocument];
+    DIXNodeSnapshot *root = [doc rootItem];
+    DIXNodeSnapshot *sub = [self fetchNodeAtRelativePath: @"sub" doc: doc];
+    XCTAssertNotNil(root);
+    XCTAssertNotNil(sub);
+
+    NSError *error = nil;
+    BOOL onMain = NO;
+
+    // Selection page invalidated by a generation bump (as happens on a failed/cancelled refresh
+    // or failed/empty trash operation that posts no items-changed notification).
+    DIXQueryToken *selectionToken = [doc newQueryToken];
+    DIXNodePage *selectionPage = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [doc fetchSelectionPageForKindName: nil searchText: nil scopes: DIXSearchScopeAll
+                           sortDescriptors: nil offset: 0 limit: 10 token: selectionToken
+                                completion: ^(DIXNodePage *p, NSError *e) { callback(p, e); }];
+        [doc setShowPhysicalFileSize: YES];
+    } error: &error onMain: &onMain];
+    XCTAssertNotNil(selectionPage);
+    XCTAssertEqual([[selectionPage rows] count], 0u);
+    XCTAssertFalse([selectionPage hasMore]);
+    XCTAssertNotNil(error);
+    XCTAssertEqualObjects([error domain], DIXScanStoreErrorDomain);
+    XCTAssertEqual([error code], DIXScanStoreErrorCancelled);
+    XCTAssertTrue(onMain);
+    XCTAssertTrue([selectionToken isCancelled]);
+    XCTAssertTrue([[doc zoomedItem] isEqual: root]);
+    XCTAssertNil([doc selectedItem]);
+    [selectionToken release];
+
+    // Explicit token cancellation for node, children, selection and tree-map wrappers.
+    DIXQueryToken *cancelToken = [doc newQueryToken];
+    [cancelToken cancel];
+    DIXNodeSnapshot *node = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [doc fetchNodeWithID: root.nodeID token: cancelToken
+                  completion: ^(DIXNodeSnapshot *s, NSError *e) { callback(s, e); }];
+    } error: &error onMain: &onMain];
+    XCTAssertNil(node);
+    XCTAssertNotNil(error);
+    XCTAssertEqualObjects([error domain], DIXScanStoreErrorDomain);
+    XCTAssertEqual([error code], DIXScanStoreErrorCancelled);
+    XCTAssertTrue(onMain);
+    [cancelToken release];
+
+    cancelToken = [doc newQueryToken];
+    [cancelToken cancel];
+    DIXNodePage *childrenPage = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [doc fetchChildrenOfNodeID: root.nodeID offset: 0 limit: 10 token: cancelToken
+                        completion: ^(DIXNodePage *p, NSError *e) { callback(p, e); }];
+    } error: &error onMain: &onMain];
+    XCTAssertNotNil(childrenPage);
+    XCTAssertEqual([[childrenPage rows] count], 0u);
+    XCTAssertFalse([childrenPage hasMore]);
+    XCTAssertNotNil(error);
+    XCTAssertEqualObjects([error domain], DIXScanStoreErrorDomain);
+    XCTAssertEqual([error code], DIXScanStoreErrorCancelled);
+    XCTAssertTrue(onMain);
+    [cancelToken release];
+
+    cancelToken = [doc newQueryToken];
+    [cancelToken cancel];
+    DIXNodePage *selectionCancelledPage = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [doc fetchSelectionPageForKindName: nil searchText: nil scopes: DIXSearchScopeAll
+                           sortDescriptors: nil offset: 0 limit: 10 token: cancelToken
+                                completion: ^(DIXNodePage *p, NSError *e) { callback(p, e); }];
+    } error: &error onMain: &onMain];
+    XCTAssertNotNil(selectionCancelledPage);
+    XCTAssertEqual([[selectionCancelledPage rows] count], 0u);
+    XCTAssertFalse([selectionCancelledPage hasMore]);
+    XCTAssertNotNil(error);
+    XCTAssertEqualObjects([error domain], DIXScanStoreErrorDomain);
+    XCTAssertEqual([error code], DIXScanStoreErrorCancelled);
+    XCTAssertTrue(onMain);
+    [cancelToken release];
+
+    cancelToken = [doc newQueryToken];
+    [cancelToken cancel];
+    DIXTreeMapSnapshot *treeMapSnapshot = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [doc fetchTreeMapSnapshotForBoundsSize: NSMakeSize(100, 100) token: cancelToken
+                                    completion: ^(DIXTreeMapSnapshot *s, NSError *e) { callback(s, e); }];
+    } error: &error onMain: &onMain];
+    XCTAssertNil(treeMapSnapshot);
+    XCTAssertNotNil(error);
+    XCTAssertEqualObjects([error domain], DIXScanStoreErrorDomain);
+    XCTAssertEqual([error code], DIXScanStoreErrorCancelled);
+    XCTAssertTrue(onMain);
+    [cancelToken release];
 
     [doc release];
 }
@@ -1001,19 +1098,22 @@ static BOOL DIXTestWriteString(NSString *path, NSString *string)
     XCTAssertTrue([[doc zoomedItem] isEqual: root]);
     XCTAssertEqual([[doc zoomStack] count], 0u);
 
-    // Stale fetch after zoom is dropped by generation/token cancellation.
+    // Stale fetch after zoom is delivered as a cancelled completion by generation/token cancellation.
     DIXQueryToken *staleZoomToken = [doc newQueryToken];
-    XCTestExpectation *zoomInverted = [self expectationWithDescription: @"stale zoom fetch dropped"];
-    zoomInverted.inverted = YES;
-    __block BOOL staleZoomCalled = NO;
-    [doc fetchChildrenOfNodeID: root.nodeID offset: 0 limit: 5 token: staleZoomToken
-                    completion: ^(DIXNodePage *p, NSError *e) {
-        staleZoomCalled = YES;
-        [zoomInverted fulfill];
-    }];
-    [doc zoomIntoItem: sub];
-    [self waitForExpectationsWithTimeout: 0.5 handler: nil];
-    XCTAssertFalse(staleZoomCalled);
+    NSError *staleZoomError = nil;
+    BOOL staleZoomOnMain = NO;
+    DIXNodePage *staleZoomPage = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [doc fetchChildrenOfNodeID: root.nodeID offset: 0 limit: 5 token: staleZoomToken
+                        completion: ^(DIXNodePage *p, NSError *e) { callback(p, e); }];
+        [doc zoomIntoItem: sub];
+    } error: &staleZoomError onMain: &staleZoomOnMain];
+    XCTAssertNotNil(staleZoomPage);
+    XCTAssertEqual([[staleZoomPage rows] count], 0u);
+    XCTAssertFalse([staleZoomPage hasMore]);
+    XCTAssertNotNil(staleZoomError);
+    XCTAssertEqualObjects([staleZoomError domain], DIXScanStoreErrorDomain);
+    XCTAssertEqual([staleZoomError code], DIXScanStoreErrorCancelled);
+    XCTAssertTrue(staleZoomOnMain);
     XCTAssertTrue([staleZoomToken isCancelled]);
     [staleZoomToken release];
 
