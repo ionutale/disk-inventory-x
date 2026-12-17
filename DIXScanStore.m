@@ -2675,13 +2675,13 @@ static int DIXStoreProgressCallback(void *context)
     BOOL ok = YES;
     BOOL attached = NO;
     BOOL inTransaction = NO;
+    BOOL tempTablesCreated = NO;
     sqlite3_stmt *attachStmt = NULL;
     sqlite3_stmt *kindSelectStmt = NULL;
     sqlite3_stmt *kindInsertStmt = NULL;
     sqlite3_stmt *stagingKindsStmt = NULL;
+    sqlite3_stmt *kindMapInsertStmt = NULL;
     sqlite3_stmt *stagedRootStmt = NULL;
-    sqlite3_stmt *stagedNodesStmt = NULL;
-    sqlite3_stmt *nodeInsertStmt = NULL;
     sqlite3_stmt *deleteStmt = NULL;
     sqlite3_stmt *rootUpdateStmt = NULL;
     sqlite3_stmt *targetRowStmt = NULL;
@@ -2709,6 +2709,21 @@ static int DIXStoreProgressCallback(void *context)
         goto cleanup;
     }
     inTransaction = YES;
+
+    // Temp mapping tables keep ID remapping SQL-side (temp_store=FILE) rather
+    // than accumulating per-node Objective-C objects in memory.
+    if ( !DIXStoreExecSQL(_db,
+            @"CREATE TEMP TABLE IF NOT EXISTS dix_staging_kind_map ("
+             "staged_kind_id INTEGER PRIMARY KEY, live_kind_id INTEGER NOT NULL);"
+             "CREATE TEMP TABLE IF NOT EXISTS dix_staging_node_map ("
+             "staged_id INTEGER PRIMARY KEY, live_id INTEGER NOT NULL UNIQUE);"
+             "DELETE FROM temp.dix_staging_kind_map;"
+             "DELETE FROM temp.dix_staging_node_map;", &localError) )
+    {
+        ok = NO;
+        goto cleanup;
+    }
+    tempTablesCreated = YES;
 
     // Map staging kinds onto live kind IDs (inserting new kind names).
     NSMutableDictionary *liveKindIDByName = [NSMutableDictionary dictionary];
@@ -2741,12 +2756,15 @@ static int DIXStoreProgressCallback(void *context)
         goto cleanup;
 
     if ( !DIXStorePrepareSQL(_db, @"INSERT INTO main.kinds (name) VALUES (?1);", &kindInsertStmt, &localError) ||
-         !DIXStorePrepareSQL(_db, @"SELECT id, name FROM staging.kinds ORDER BY id;", &stagingKindsStmt, &localError) )
+         !DIXStorePrepareSQL(_db, @"SELECT id, name FROM staging.kinds ORDER BY id;", &stagingKindsStmt, &localError) ||
+         !DIXStorePrepareSQL(_db,
+                @"INSERT OR REPLACE INTO temp.dix_staging_kind_map (staged_kind_id, live_kind_id) VALUES (?1, ?2);",
+                &kindMapInsertStmt, &localError) )
     {
         ok = NO;
         goto cleanup;
     }
-    NSMutableDictionary *stagedKindIDMap = [NSMutableDictionary dictionary];
+    NSMutableDictionary *stagedKindIDMap = [NSMutableDictionary dictionary]; // bounded by number of kinds
     while ( true )
     {
         int rc = sqlite3_step(stagingKindsStmt);
@@ -2768,6 +2786,15 @@ static int DIXStoreProgressCallback(void *context)
                 liveKindID = [NSNumber numberWithLongLong: sqlite3_last_insert_rowid(_db)];
                 [liveKindIDByName setObject: liveKindID forKey: name];
             }
+            sqlite3_reset(kindMapInsertStmt);
+            sqlite3_clear_bindings(kindMapInsertStmt);
+            sqlite3_bind_int64(kindMapInsertStmt, 1, stagedKindID);
+            sqlite3_bind_int64(kindMapInsertStmt, 2, [liveKindID longLongValue]);
+            if ( !DIXStoreStepDone(kindMapInsertStmt, _db, @"Mapping staging kind ID", &localError) )
+            {
+                ok = NO;
+                break;
+            }
             [stagedKindIDMap setObject: liveKindID forKey: [NSNumber numberWithLongLong: stagedKindID]];
         }
         else if ( rc == SQLITE_DONE )
@@ -2783,6 +2810,8 @@ static int DIXStoreProgressCallback(void *context)
     stagingKindsStmt = NULL;
     sqlite3_finalize(kindInsertStmt);
     kindInsertStmt = NULL;
+    sqlite3_finalize(kindMapInsertStmt);
+    kindMapInsertStmt = NULL;
     if ( !ok )
         goto cleanup;
 
@@ -2791,17 +2820,14 @@ static int DIXStoreProgressCallback(void *context)
     DIXNodeID liveParentID = 0;
     NSString *oldTargetPath = nil;
     DIXNodeID oldTargetRowParentID = 0;
-    DIXNodeID oldTargetKindID = 0;
-    DIXNodeFlags oldTargetFlags = 0;
-    long long oldTargetLogical = 0;
-    long long oldTargetPhysical = 0;
-    long long oldTargetChildCount = 0;
     DIXNodeFlags liveParentFlags = 0;
     BOOL liveParentInside = NO;
     DIXNodeID liveParentPkgAncestor = 0;
+    long long oldTargetLogical = 0;
+    long long oldTargetPhysical = 0;
 
     if ( !DIXStorePrepareSQL(_db,
-            @"SELECT parent_id, name, path, kind_id, flags, logical_size, physical_size, child_count FROM nodes WHERE id = ?1 LIMIT 1;",
+            @"SELECT parent_id, name, path, kind_id, flags, logical_size, physical_size, child_count FROM main.nodes WHERE id = ?1 LIMIT 1;",
             &targetRowStmt, &localError) )
     {
         ok = NO;
@@ -2814,11 +2840,8 @@ static int DIXStoreProgressCallback(void *context)
         if ( sqlite3_column_type(targetRowStmt, 0) != SQLITE_NULL )
             oldTargetRowParentID = (DIXNodeID)sqlite3_column_int64(targetRowStmt, 0);
         oldTargetPath = [[DIXStoreStringFromColumn(targetRowStmt, 2) copy] autorelease];
-        oldTargetKindID = (DIXNodeID)sqlite3_column_int64(targetRowStmt, 3);
-        oldTargetFlags = (DIXNodeFlags)(uint64_t)sqlite3_column_int64(targetRowStmt, 4);
         oldTargetLogical = (long long)sqlite3_column_int64(targetRowStmt, 5);
         oldTargetPhysical = (long long)sqlite3_column_int64(targetRowStmt, 6);
-        oldTargetChildCount = (long long)sqlite3_column_int64(targetRowStmt, 7);
     }
     else if ( targetRC == SQLITE_DONE )
     {
@@ -2841,10 +2864,8 @@ static int DIXStoreProgressCallback(void *context)
         goto cleanup;
     }
     if ( oldPath != nil && ![oldPath isEqualToString: oldTargetPath] )
-    {
-        // The live row path is authoritative for subtree bounds.
         oldPath = oldTargetPath;
-    }
+    (void)oldPath;
 
     if ( !isRoot )
     {
@@ -2856,7 +2877,7 @@ static int DIXStoreProgressCallback(void *context)
             goto cleanup;
         }
         if ( !DIXStorePrepareSQL(_db,
-                @"SELECT flags, inside_package, package_ancestor_id FROM nodes WHERE id = ?1 LIMIT 1;",
+                @"SELECT flags, inside_package, package_ancestor_id FROM main.nodes WHERE id = ?1 LIMIT 1;",
                 &parentRowStmt, &localError) )
         {
             ok = NO;
@@ -2908,7 +2929,7 @@ static int DIXStoreProgressCallback(void *context)
         NSString *upper = [oldTargetPath isEqualToString: @"/"] ? @"0" : [oldTargetPath stringByAppendingString: @"0"];
         if ( !DIXStorePrepareSQL(_db,
                 @"SELECT COALESCE(SUM(CASE WHEN (flags & 1)=0 THEN 1 ELSE 0 END), 0), "
-                 "COALESCE(SUM(CASE WHEN (flags & 1)!=0 THEN 1 ELSE 0 END), 0) FROM nodes "
+                 "COALESCE(SUM(CASE WHEN (flags & 1)!=0 THEN 1 ELSE 0 END), 0) FROM main.nodes "
                  "WHERE (path = ?1 OR (path >= ?2 AND path < ?3));",
                 &countsStmt, &localError) )
         {
@@ -2972,30 +2993,71 @@ static int DIXStoreProgressCallback(void *context)
         goto cleanup;
     }
 
-    if ( !DIXStorePrepareSQL(_db,
-            @"INSERT INTO nodes (id, parent_id, name, path, kind_id, flags, logical_size, physical_size, child_count, package_ancestor_id, inside_package) "
-             "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);",
-            &nodeInsertStmt, &localError) )
+    // Count staging rows and staged file/folder counts using SQL only.
+    long long stagedNodeCount = 0;
+    if ( !DIXStorePrepareSQL(_db, @"SELECT COUNT(*) FROM staging.nodes;", &countsStmt, &localError) )
     {
         ok = NO;
         goto cleanup;
     }
+    if ( sqlite3_step(countsStmt) != SQLITE_ROW )
+    {
+        localError = DIXStoreMutationError(_db, @"Counting staging nodes");
+        sqlite3_finalize(countsStmt);
+        countsStmt = NULL;
+        ok = NO;
+        goto cleanup;
+    }
+    stagedNodeCount = sqlite3_column_int64(countsStmt, 0);
+    sqlite3_finalize(countsStmt);
+    countsStmt = NULL;
+    if ( stagedNodeCount < 1 )
+    {
+        localError = DIXStoreMakeError(DIXScanStoreErrorDatabaseUnavailable, @"Staging database is empty");
+        ok = NO;
+        goto cleanup;
+    }
 
-    DIXNodeID nextID = DIXStoreNextNodeID(_db);
-    NSMutableDictionary *stagedIDMap = [NSMutableDictionary dictionary];
-    NSMutableDictionary *liveContextByID = [NSMutableDictionary dictionary];
-    DIXNodeID newTargetID = 0;
-    DIXNodeID newParentIDOut = 0;
     long long newSubtreeFiles = 0;
     long long newSubtreeFolders = 0;
-    long long newRootLogical = 0;
-    long long newRootPhysical = 0;
-    NSString *newTargetPath = nil;
+    if ( !isRoot )
+    {
+        if ( !DIXStorePrepareSQL(_db,
+                @"SELECT COALESCE(SUM(CASE WHEN (flags & 1)=0 THEN 1 ELSE 0 END), 0), "
+                 "COALESCE(SUM(CASE WHEN (flags & 1)!=0 THEN 1 ELSE 0 END), 0) FROM staging.nodes;",
+                &countsStmt, &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+        if ( sqlite3_step(countsStmt) == SQLITE_ROW )
+        {
+            newSubtreeFiles = sqlite3_column_int64(countsStmt, 0);
+            newSubtreeFolders = sqlite3_column_int64(countsStmt, 1);
+        }
+        else
+        {
+            localError = DIXStoreMutationError(_db, @"Counting staging subtree");
+            sqlite3_finalize(countsStmt);
+            countsStmt = NULL;
+            ok = NO;
+            goto cleanup;
+        }
+        sqlite3_finalize(countsStmt);
+        countsStmt = NULL;
+    }
+
+    DIXNodeID nextID = DIXStoreNextNodeID(_db);
+    DIXNodeID newTargetID = 0;
+    DIXNodeID newParentIDOut = isRoot ? 0 : liveParentID;
+    long long newRootLogical = stagedRootLogical;
+    long long newRootPhysical = stagedRootPhysical;
+    NSString *newTargetPath = stagedRootPath;
 
     if ( isRoot )
     {
         if ( !DIXStorePrepareSQL(_db,
-                @"UPDATE nodes SET parent_id = NULL, name = ?1, path = ?2, kind_id = ?3, flags = ?4, "
+                @"UPDATE main.nodes SET parent_id = NULL, name = ?1, path = ?2, kind_id = ?3, flags = ?4, "
                  "logical_size = ?5, physical_size = ?6, child_count = ?7, package_ancestor_id = NULL, inside_package = 0 WHERE id = 1;",
                 &rootUpdateStmt, &localError) )
         {
@@ -3019,7 +3081,7 @@ static int DIXStoreProgressCallback(void *context)
         sqlite3_finalize(rootUpdateStmt);
         rootUpdateStmt = NULL;
 
-        if ( !DIXStorePrepareSQL(_db, @"DELETE FROM nodes WHERE id != 1;", &deleteStmt, &localError) ||
+        if ( !DIXStorePrepareSQL(_db, @"DELETE FROM main.nodes WHERE id != 1;", &deleteStmt, &localError) ||
              !DIXStoreStepDone(deleteStmt, _db, @"Deleting old descendants", &localError) )
         {
             ok = NO;
@@ -3028,30 +3090,60 @@ static int DIXStoreProgressCallback(void *context)
         sqlite3_finalize(deleteStmt);
         deleteStmt = NULL;
 
-        [stagedIDMap setObject: [NSNumber numberWithLongLong: DIXRootNodeID] forKey: [NSNumber numberWithLongLong: 1]];
-        [liveContextByID setObject: [NSArray arrayWithObjects:
-                [NSNumber numberWithLongLong: (long long)stagedRootFlags],
-                [NSNumber numberWithBool: NO],
-                [NSNull null], nil]
-                            forKey: [NSNumber numberWithLongLong: DIXRootNodeID]];
         newTargetID = DIXRootNodeID;
         newParentIDOut = 0;
         newRootLogical = stagedRootLogical;
         newRootPhysical = stagedRootPhysical;
         newTargetPath = stagedRootPath;
 
-        if ( !DIXStorePrepareSQL(_db,
-                @"SELECT id, parent_id, name, path, kind_id, flags, logical_size, physical_size, child_count "
-                 "FROM staging.nodes WHERE id != 1 ORDER BY id;",
-                &stagedNodesStmt, &localError) )
+        // Map staging nodes to fresh live IDs (root -> 1, descendants -> nextID...).
+        if ( !DIXStoreExecSQL(_db,
+                @"INSERT INTO temp.dix_staging_node_map (staged_id, live_id) VALUES (1, 1);", &localError) )
         {
             ok = NO;
             goto cleanup;
         }
+        sqlite3_stmt *mapNodesStmt = NULL;
+        if ( !DIXStorePrepareSQL(_db,
+                @"INSERT INTO temp.dix_staging_node_map (staged_id, live_id) "
+                 "SELECT id, ?1 + ROW_NUMBER() OVER (ORDER BY id) - 1 FROM staging.nodes WHERE id != 1;",
+                &mapNodesStmt, &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+        sqlite3_bind_int64(mapNodesStmt, 1, nextID);
+        if ( !DIXStoreStepDone(mapNodesStmt, _db, @"Mapping staging descendant IDs", &localError) )
+        {
+            sqlite3_finalize(mapNodesStmt);
+            ok = NO;
+            goto cleanup;
+        }
+        sqlite3_finalize(mapNodesStmt);
+
+        NSString *insertSQL =
+            @"INSERT INTO main.nodes (id, parent_id, name, path, kind_id, flags, logical_size, physical_size, child_count, package_ancestor_id, inside_package) "
+             "SELECT nm.live_id, "
+             "CASE WHEN s.parent_id IS NULL THEN NULL ELSE pm.live_id END, "
+             "s.name, s.path, km.live_kind_id, s.flags, s.logical_size, s.physical_size, s.child_count, "
+             "CASE WHEN s.package_ancestor_id IS NULL THEN NULL ELSE pkm.live_id END, "
+             "s.inside_package "
+             "FROM staging.nodes s "
+             "JOIN temp.dix_staging_node_map nm ON nm.staged_id = s.id "
+             "LEFT JOIN temp.dix_staging_node_map pm ON pm.staged_id = s.parent_id "
+             "LEFT JOIN temp.dix_staging_node_map pkm ON pkm.staged_id = s.package_ancestor_id "
+             "JOIN temp.dix_staging_kind_map km ON km.staged_kind_id = s.kind_id "
+             "WHERE s.id != 1 ORDER BY s.id;";
+        if ( !DIXStoreExecSQL(_db, insertSQL, &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+        nextID += stagedNodeCount - 1;
     }
     else
     {
-        if ( !DIXStorePrepareSQL(_db, @"DELETE FROM nodes WHERE id = ?1;", &deleteStmt, &localError) )
+        if ( !DIXStorePrepareSQL(_db, @"DELETE FROM main.nodes WHERE id = ?1;", &deleteStmt, &localError) )
         {
             ok = NO;
             goto cleanup;
@@ -3065,134 +3157,71 @@ static int DIXStoreProgressCallback(void *context)
         sqlite3_finalize(deleteStmt);
         deleteStmt = NULL;
 
-        NSNumber *parentKey = [NSNumber numberWithLongLong: liveParentID];
-        [liveContextByID setObject: [NSArray arrayWithObjects:
-                [NSNumber numberWithLongLong: (long long)liveParentFlags],
-                [NSNumber numberWithBool: liveParentInside],
-                liveParentPkgAncestor > 0 ? [NSNumber numberWithLongLong: liveParentPkgAncestor] : [NSNull null], nil]
-                            forKey: parentKey];
-        newParentIDOut = liveParentID;
+        newTargetID = nextID;
+        newRootLogical = stagedRootLogical;
+        newRootPhysical = stagedRootPhysical;
         newTargetPath = stagedRootPath;
 
+        // Map all staging nodes (including root) to fresh contiguous live IDs.
+        sqlite3_stmt *mapNodesStmt = NULL;
         if ( !DIXStorePrepareSQL(_db,
-                @"SELECT id, parent_id, name, path, kind_id, flags, logical_size, physical_size, child_count "
-                 "FROM staging.nodes ORDER BY id;",
-                &stagedNodesStmt, &localError) )
+                @"INSERT INTO temp.dix_staging_node_map (staged_id, live_id) "
+                 "SELECT id, ?1 + ROW_NUMBER() OVER (ORDER BY id) - 1 FROM staging.nodes;",
+                &mapNodesStmt, &localError) )
         {
             ok = NO;
             goto cleanup;
         }
-    }
-
-    // Iterate staging rows in pre-order (parent before child) and insert with
-    // fresh live IDs and recomputed live package ancestry.
-    while ( true )
-    {
-        int rc = sqlite3_step(stagedNodesStmt);
-        if ( rc == SQLITE_ROW )
+        sqlite3_bind_int64(mapNodesStmt, 1, newTargetID);
+        if ( !DIXStoreStepDone(mapNodesStmt, _db, @"Mapping staging node IDs", &localError) )
         {
-            DIXNodeID stagedNodeID = (DIXNodeID)sqlite3_column_int64(stagedNodesStmt, 0);
-            DIXNodeID stagedParentID = 0;
-            BOOL hasStagedParent = sqlite3_column_type(stagedNodesStmt, 1) != SQLITE_NULL;
-            if ( hasStagedParent )
-                stagedParentID = (DIXNodeID)sqlite3_column_int64(stagedNodesStmt, 1);
-            NSString *name = DIXStoreStringFromColumn(stagedNodesStmt, 2);
-            NSString *path = DIXStoreStringFromColumn(stagedNodesStmt, 3);
-            DIXNodeID stagedKindID = (DIXNodeID)sqlite3_column_int64(stagedNodesStmt, 4);
-            DIXNodeFlags flags = (DIXNodeFlags)(uint64_t)sqlite3_column_int64(stagedNodesStmt, 5);
-            long long logicalSize = (long long)sqlite3_column_int64(stagedNodesStmt, 6);
-            long long physicalSize = (long long)sqlite3_column_int64(stagedNodesStmt, 7);
-            long long childCount = (long long)sqlite3_column_int64(stagedNodesStmt, 8);
-
-            NSNumber *liveParentKey = nil;
-            if ( !isRoot && stagedNodeID == 1 && !hasStagedParent )
-                liveParentKey = [NSNumber numberWithLongLong: liveParentID];
-            else
-            {
-                NSNumber *mappedParent = [stagedIDMap objectForKey: [NSNumber numberWithLongLong: stagedParentID]];
-                if ( mappedParent == nil && isRoot )
-                    mappedParent = [stagedIDMap objectForKey: [NSNumber numberWithLongLong: 1]];
-                liveParentKey = mappedParent;
-            }
-            NSArray *parentContext = liveParentKey != nil ? [liveContextByID objectForKey: liveParentKey] : nil;
-            NSNumber *liveKindNumber = [stagedKindIDMap objectForKey: [NSNumber numberWithLongLong: stagedKindID]];
-            if ( liveParentKey == nil || parentContext == nil || liveKindNumber == nil )
-            {
-                localError = DIXStoreMutationError(_db, @"Inconsistent staging subtree");
-                ok = NO;
-                break;
-            }
-
-            DIXNodeFlags parentFlags = (DIXNodeFlags)[[parentContext objectAtIndex: 0] unsignedLongLongValue];
-            BOOL parentInside = [[parentContext objectAtIndex: 1] boolValue];
-            id parentPkgObject = [parentContext objectAtIndex: 2];
-            DIXNodeID parentPkgAncestor = parentPkgObject == [NSNull null] ? 0 : (DIXNodeID)[parentPkgObject longLongValue];
-            BOOL parentIsPackage = (parentFlags & DIXNodeFlagPackage) != 0;
-            BOOL newInside = parentInside || parentIsPackage;
-            DIXNodeID newPkgAncestor = parentIsPackage ? (DIXNodeID)[liveParentKey longLongValue] : parentPkgAncestor;
-
-            DIXNodeID newID = nextID++;
-            sqlite3_reset(nodeInsertStmt);
-            sqlite3_clear_bindings(nodeInsertStmt);
-            BOOL bound = DIXStoreBindVal(nodeInsertStmt, 1, [NSNumber numberWithLongLong: newID]) &&
-                         DIXStoreBindVal(nodeInsertStmt, 2, liveParentKey) &&
-                         DIXStoreBindString(nodeInsertStmt, 3, name) &&
-                         DIXStoreBindString(nodeInsertStmt, 4, path) &&
-                         DIXStoreBindVal(nodeInsertStmt, 5, liveKindNumber) &&
-                         DIXStoreBindVal(nodeInsertStmt, 6, [NSNumber numberWithLongLong: (long long)flags]) &&
-                         DIXStoreBindVal(nodeInsertStmt, 7, [NSNumber numberWithLongLong: logicalSize]) &&
-                         DIXStoreBindVal(nodeInsertStmt, 8, [NSNumber numberWithLongLong: physicalSize]) &&
-                         DIXStoreBindVal(nodeInsertStmt, 9, [NSNumber numberWithLongLong: childCount]) &&
-                         DIXStoreBindVal(nodeInsertStmt, 10, newPkgAncestor > 0 ? [NSNumber numberWithLongLong: newPkgAncestor] : nil) &&
-                         DIXStoreBindVal(nodeInsertStmt, 11, [NSNumber numberWithLongLong: newInside ? 1 : 0]);
-            if ( !bound || !DIXStoreStepDone(nodeInsertStmt, _db, @"Inserting refreshed node", &localError) )
-            {
-                if ( bound && localError == nil )
-                    localError = DIXStoreMutationError(_db, @"Inserting refreshed node");
-                ok = NO;
-                break;
-            }
-
-            NSNumber *newIDKey = [NSNumber numberWithLongLong: newID];
-            [stagedIDMap setObject: newIDKey forKey: [NSNumber numberWithLongLong: stagedNodeID]];
-            [liveContextByID setObject: [NSArray arrayWithObjects:
-                    [NSNumber numberWithLongLong: (long long)flags],
-                    [NSNumber numberWithBool: newInside],
-                    newPkgAncestor > 0 ? [NSNumber numberWithLongLong: newPkgAncestor] : [NSNull null], nil]
-                                forKey: newIDKey];
-            if ( !isRoot )
-            {
-                if ( stagedNodeID == 1 )
-                {
-                    newTargetID = newID;
-                    newRootLogical = logicalSize;
-                    newRootPhysical = physicalSize;
-                    newTargetPath = path;
-                }
-                if ( (flags & DIXNodeFlagDirectory) == 0 )
-                    newSubtreeFiles++;
-                else
-                    newSubtreeFolders++;
-            }
-        }
-        else if ( rc == SQLITE_DONE )
-            break;
-        else
-        {
-            localError = DIXStoreMutationError(_db, @"Reading staging nodes");
+            sqlite3_finalize(mapNodesStmt);
             ok = NO;
-            break;
+            goto cleanup;
         }
+        sqlite3_finalize(mapNodesStmt);
+
+        BOOL parentIsPackage = (liveParentFlags & DIXNodeFlagPackage) != 0;
+        sqlite3_stmt *insertStmt = NULL;
+        if ( !DIXStorePrepareSQL(_db,
+                @"INSERT INTO main.nodes (id, parent_id, name, path, kind_id, flags, logical_size, physical_size, child_count, package_ancestor_id, inside_package) "
+                 "SELECT nm.live_id, "
+                 "CASE WHEN s.parent_id IS NULL THEN ?2 ELSE pm.live_id END, "
+                 "s.name, s.path, km.live_kind_id, s.flags, s.logical_size, s.physical_size, s.child_count, "
+                 "CASE WHEN s.package_ancestor_id IS NOT NULL THEN pkm.live_id "
+                 "     WHEN ?3 != 0 THEN ?2 ELSE ?4 END, "
+                 "CASE WHEN s.inside_package != 0 OR ?5 != 0 OR ?3 != 0 THEN 1 ELSE 0 END "
+                 "FROM staging.nodes s "
+                 "JOIN temp.dix_staging_node_map nm ON nm.staged_id = s.id "
+                 "LEFT JOIN temp.dix_staging_node_map pm ON pm.staged_id = s.parent_id "
+                 "LEFT JOIN temp.dix_staging_node_map pkm ON pkm.staged_id = s.package_ancestor_id "
+                 "JOIN temp.dix_staging_kind_map km ON km.staged_kind_id = s.kind_id "
+                 "ORDER BY s.id;",
+                &insertStmt, &localError) )
+        {
+            ok = NO;
+            goto cleanup;
+        }
+        BOOL bound = sqlite3_bind_int64(insertStmt, 1, newTargetID) == SQLITE_OK &&
+                     sqlite3_bind_int64(insertStmt, 2, liveParentID) == SQLITE_OK &&
+                     sqlite3_bind_int64(insertStmt, 3, parentIsPackage ? 1 : 0) == SQLITE_OK &&
+                     DIXStoreBindVal(insertStmt, 4, liveParentPkgAncestor > 0 ? [NSNumber numberWithLongLong: liveParentPkgAncestor] : nil) &&
+                     sqlite3_bind_int64(insertStmt, 5, liveParentInside ? 1 : 0) == SQLITE_OK;
+        if ( !bound || !DIXStoreStepDone(insertStmt, _db, @"Inserting refreshed subtree", &localError) )
+        {
+            if ( bound && localError == nil )
+                localError = DIXStoreMutationError(_db, @"Inserting refreshed subtree");
+            sqlite3_finalize(insertStmt);
+            ok = NO;
+            goto cleanup;
+        }
+        sqlite3_finalize(insertStmt);
+        nextID = newTargetID + stagedNodeCount;
     }
-    sqlite3_finalize(stagedNodesStmt);
-    stagedNodesStmt = NULL;
-    sqlite3_finalize(nodeInsertStmt);
-    nodeInsertStmt = NULL;
-    if ( !ok )
-        goto cleanup;
+
     if ( newTargetID <= 0 )
     {
-        localError = DIXStoreMakeError(DIXScanStoreErrorDatabaseUnavailable, @"Staging subtree had no root row");
+        localError = DIXStoreMakeError(DIXScanStoreErrorNotFound, @"Refreshed target ID is invalid");
         ok = NO;
         goto cleanup;
     }
@@ -3317,14 +3346,15 @@ cleanup:
     if ( kindSelectStmt != NULL ) sqlite3_finalize(kindSelectStmt);
     if ( kindInsertStmt != NULL ) sqlite3_finalize(kindInsertStmt);
     if ( stagingKindsStmt != NULL ) sqlite3_finalize(stagingKindsStmt);
+    if ( kindMapInsertStmt != NULL ) sqlite3_finalize(kindMapInsertStmt);
     if ( stagedRootStmt != NULL ) sqlite3_finalize(stagedRootStmt);
-    if ( stagedNodesStmt != NULL ) sqlite3_finalize(stagedNodesStmt);
-    if ( nodeInsertStmt != NULL ) sqlite3_finalize(nodeInsertStmt);
     if ( deleteStmt != NULL ) sqlite3_finalize(deleteStmt);
     if ( rootUpdateStmt != NULL ) sqlite3_finalize(rootUpdateStmt);
     if ( targetRowStmt != NULL ) sqlite3_finalize(targetRowStmt);
     if ( parentRowStmt != NULL ) sqlite3_finalize(parentRowStmt);
     if ( countsStmt != NULL ) sqlite3_finalize(countsStmt);
+    if ( tempTablesCreated )
+        sqlite3_exec(_db, "DROP TABLE IF EXISTS temp.dix_staging_node_map; DROP TABLE IF EXISTS temp.dix_staging_kind_map;", NULL, NULL, NULL);
     if ( attached )
         sqlite3_exec(_db, "DETACH DATABASE staging;", NULL, NULL, NULL);
     if ( !ok && error != NULL )
@@ -3496,89 +3526,40 @@ cleanup:
             }
             sqlite3_finalize(updateStmt);
 
-            // Recompute package ancestry for all descendants relative to the new parent context.
-            NSMutableDictionary *contextByID = [NSMutableDictionary dictionary];
-            [contextByID setObject: [NSArray arrayWithObjects:
-                    [NSNumber numberWithLongLong: (long long)row.flags],
-                    [NSNumber numberWithBool: rootInside],
-                    rootPkgAncestor > 0 ? [NSNumber numberWithLongLong: rootPkgAncestor] : [NSNull null], nil]
-                            forKey: [NSNumber numberWithLongLong: row.nodeID]];
-
-            sqlite3_stmt *selectStmt = NULL;
+            // Recompute package ancestry for all descendants relative to the new
+            // parent context in one SQL statement (bounded memory for huge moves).
+            // A package ancestor inside the moved subtree keeps its node ID;
+            // otherwise the moved root's inherited context applies.
             sqlite3_stmt *contextUpdateStmt = NULL;
             if ( !DIXStorePrepareSQL(_db,
-                    @"SELECT id, parent_id, flags FROM nodes WHERE path >= ?1 AND path < ?2 ORDER BY id;",
-                    &selectStmt, &localError) ||
-                 !DIXStorePrepareSQL(_db,
-                    @"UPDATE nodes SET inside_package = ?1, package_ancestor_id = ?2 WHERE id = ?3;",
+                    @"UPDATE main.nodes AS n SET "
+                     "inside_package = CASE WHEN EXISTS ( "
+                     "  SELECT 1 FROM main.nodes p WHERE p.id = n.package_ancestor_id AND "
+                     "  (p.id = ?1 OR (p.path >= ?2 AND p.path < ?3)) ) THEN 1 ELSE ?4 END, "
+                     "package_ancestor_id = CASE WHEN EXISTS ( "
+                     "  SELECT 1 FROM main.nodes p WHERE p.id = n.package_ancestor_id AND "
+                     "  (p.id = ?1 OR (p.path >= ?2 AND p.path < ?3)) ) THEN n.package_ancestor_id "
+                     "  WHEN ?4 != 0 THEN ?5 ELSE NULL END "
+                     "WHERE n.path >= ?2 AND n.path < ?3;",
                     &contextUpdateStmt, &localError) )
             {
-                if ( selectStmt != NULL ) sqlite3_finalize(selectStmt);
-                if ( contextUpdateStmt != NULL ) sqlite3_finalize(contextUpdateStmt);
                 ok = NO;
                 break;
             }
-            DIXStoreBindString(selectStmt, 1, newPrefix);
-            DIXStoreBindString(selectStmt, 2, newUpper);
-            BOOL contextOK = YES;
-            while ( true )
+            BOOL contextBound = sqlite3_bind_int64(contextUpdateStmt, 1, row.nodeID) == SQLITE_OK &&
+                                DIXStoreBindString(contextUpdateStmt, 2, newPrefix) &&
+                                DIXStoreBindString(contextUpdateStmt, 3, newUpper) &&
+                                sqlite3_bind_int64(contextUpdateStmt, 4, rootInside ? 1 : 0) == SQLITE_OK &&
+                                DIXStoreBindVal(contextUpdateStmt, 5, rootPkgAncestor > 0 ? [NSNumber numberWithLongLong: rootPkgAncestor] : nil);
+            if ( !contextBound || !DIXStoreStepDone(contextUpdateStmt, _db, @"Updating moved package ancestry", &localError) )
             {
-                int rc = sqlite3_step(selectStmt);
-                if ( rc == SQLITE_ROW )
-                {
-                    DIXNodeID descendantID = (DIXNodeID)sqlite3_column_int64(selectStmt, 0);
-                    DIXNodeID parentID = (DIXNodeID)sqlite3_column_int64(selectStmt, 1);
-                    DIXNodeFlags flags = (DIXNodeFlags)(uint64_t)sqlite3_column_int64(selectStmt, 2);
-                    NSArray *parentContext = [contextByID objectForKey: [NSNumber numberWithLongLong: parentID]];
-                    if ( parentContext == nil )
-                    {
-                        localError = DIXStoreMutationError(_db, @"Missing moved subtree parent context");
-                        contextOK = NO;
-                        break;
-                    }
-                    DIXNodeFlags pFlags = (DIXNodeFlags)[[parentContext objectAtIndex: 0] unsignedLongLongValue];
-                    BOOL pInside = [[parentContext objectAtIndex: 1] boolValue];
-                    id pPkgObject = [parentContext objectAtIndex: 2];
-                    DIXNodeID pPkg = pPkgObject == [NSNull null] ? 0 : (DIXNodeID)[pPkgObject longLongValue];
-                    BOOL pIsPackage = (pFlags & DIXNodeFlagPackage) != 0;
-                    BOOL childInside = pInside || pIsPackage;
-                    DIXNodeID childPkg = pIsPackage ? parentID : pPkg;
-
-                    sqlite3_reset(contextUpdateStmt);
-                    sqlite3_clear_bindings(contextUpdateStmt);
-                    sqlite3_bind_int64(contextUpdateStmt, 1, childInside ? 1 : 0);
-                    if ( childPkg > 0 )
-                        sqlite3_bind_int64(contextUpdateStmt, 2, childPkg);
-                    else
-                        sqlite3_bind_null(contextUpdateStmt, 2);
-                    sqlite3_bind_int64(contextUpdateStmt, 3, descendantID);
-                    if ( !DIXStoreStepDone(contextUpdateStmt, _db, @"Updating moved package ancestry", &localError) )
-                    {
-                        contextOK = NO;
-                        break;
-                    }
-                    [contextByID setObject: [NSArray arrayWithObjects:
-                            [NSNumber numberWithLongLong: (long long)flags],
-                            [NSNumber numberWithBool: childInside],
-                            childPkg > 0 ? [NSNumber numberWithLongLong: childPkg] : [NSNull null], nil]
-                                    forKey: [NSNumber numberWithLongLong: descendantID]];
-                }
-                else if ( rc == SQLITE_DONE )
-                    break;
-                else
-                {
-                    localError = DIXStoreMutationError(_db, @"Reading moved subtree");
-                    contextOK = NO;
-                    break;
-                }
+                if ( contextBound && localError == nil )
+                    localError = DIXStoreMutationError(_db, @"Updating moved package ancestry");
+                sqlite3_finalize(contextUpdateStmt);
+                ok = NO;
+                break;
             }
-            sqlite3_finalize(selectStmt);
             sqlite3_finalize(contextUpdateStmt);
-            if ( !contextOK )
-            {
-                ok = NO;
-                break;
-            }
 
             if ( oldParentID != newParentID && oldParentID > 0 )
             {

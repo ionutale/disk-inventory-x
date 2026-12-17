@@ -88,6 +88,28 @@ static BOOL DIXTestWriteString(NSString *path, NSString *string)
     return YES;
 }
 
+@interface FileSystemDoc (DIXTask3TestPrivate)
+- (void) dix_resolveRefreshTargetFromNodeID: (DIXNodeID) nodeID
+                                   options: (DIXViewOptions) options
+                              zoomedNodeID: (DIXNodeID) zoomedID
+                                     token: (DIXQueryToken *) token
+                                generation: (NSUInteger) generation
+                                completion: (void (^)(DIXNodeSnapshot *targetSnapshot, BOOL allMissing, NSError *error)) completion;
+- (NSString *) dix_missingRefreshTargetAlertMessage;
+- (NSString *) dix_missingRefreshTargetAlertInformativeText;
+- (void) dix_completeRefreshWithOldTarget: (DIXNodeSnapshot *) oldTarget
+                             oldZoomPaths: (NSArray *) oldZoomPaths
+                          oldSelectedPath: (NSString *) oldSelectedPath
+                               oldZoomed: (DIXNodeSnapshot *) oldZoomed
+                                newTarget: (DIXNodeSnapshot *) newTarget
+                                newParent: (DIXNodeSnapshot *) newParent
+                                  newRoot: (DIXNodeSnapshot *) newRoot
+                               generation: (NSUInteger) generation
+                                    token: (DIXQueryToken *) token
+                          originalZoomedID: (DIXNodeID) originalZoomedID
+                               completion: (void (^)(BOOL ok)) completion;
+@end
+
 @interface DIXModelTests : XCTestCase
 {
     NSString *_fixtureRoot;
@@ -605,6 +627,297 @@ static BOOL DIXTestWriteString(NSString *path, NSString *string)
     XCTAssertEqualObjects(snapshot.rootNode.snapshot.path, sub.path);
     XCTAssertNotNil([snapshot nodeForNodeID: DIXFreeSpaceNodeID]);
     XCTAssertNotNil([snapshot nodeForNodeID: DIXOtherSpaceNodeID]);
+    [doc release];
+}
+
+- (void) testDocumentMutationQueueDrainsOnCloseAndCompletesWhenClosed
+{
+    FileSystemDoc *doc = [self newScannedDocument];
+    DIXNodeSnapshot *top = [[self fetchNodeAtRelativePath: @"top.txt" doc: doc] retain];
+    XCTAssertNotNil(top);
+
+    XCTestExpectation *firstMutation = [self expectationWithDescription: @"first mutation completion"];
+    XCTestExpectation *queuedMutation = [self expectationWithDescription: @"queued mutation completion"];
+    XCTestExpectation *closeExpectation = [self expectationWithDescription: @"close completion"];
+    __block NSUInteger firstCount = 0;
+    __block NSUInteger secondCount = 0;
+    __block BOOL secondChanged = YES;
+
+    [doc itemsMovedToTrash: @[ top ] resultingURLs: @[ [NSNull null] ] completion: ^{
+        firstCount++;
+        [firstMutation fulfill];
+    }];
+    // Enqueued while the first async mutation is still waiting for its main
+    // queue completion.
+    [doc refreshItem: nil completion: ^(BOOL changed) {
+        secondCount++;
+        secondChanged = changed;
+        [queuedMutation fulfill];
+    }];
+    [doc closeDocumentStoreWithCompletion: ^{ [closeExpectation fulfill]; }];
+    [self waitForExpectationsWithTimeout: 15.0 handler: nil];
+
+    XCTAssertEqual(firstCount, 1u);
+    XCTAssertEqual(secondCount, 1u);
+    XCTAssertFalse(secondChanged);
+
+    // Calls arriving after close still receive completions instead of dropping them.
+    __block BOOL refreshAfterCloseCalled = NO;
+    __block BOOL refreshAfterCloseChanged = YES;
+    [doc refreshItem: nil completion: ^(BOOL changed) {
+        refreshAfterCloseCalled = YES;
+        refreshAfterCloseChanged = changed;
+    }];
+    XCTAssertTrue(refreshAfterCloseCalled);
+    XCTAssertFalse(refreshAfterCloseChanged);
+
+    __block BOOL trashAfterCloseCalled = NO;
+    [doc itemsMovedToTrash: @[ top ] resultingURLs: @[ [NSNull null] ] completion: ^{
+        trashAfterCloseCalled = YES;
+    }];
+    XCTAssertTrue(trashAfterCloseCalled);
+
+    [top release];
+    [doc release];
+}
+
+- (void) testDocumentZoomedPackageRemapKeepsEffectiveChildCountAfterRefreshAndTrash
+{
+    FileSystemDoc *doc = [self newScannedDocument];
+    DIXNodeSnapshot *pkg = [[self fetchNodeAtRelativePath: @"My.app" doc: doc] retain];
+    DIXNodeSnapshot *top = [[self fetchNodeAtRelativePath: @"top.txt" doc: doc] retain];
+    XCTAssertNotNil(pkg);
+    XCTAssertNotNil(top);
+    XCTAssertEqual(pkg.childCount, 0u, @"hidden package outside zoomed context has no effective children");
+    [doc zoomIntoItem: pkg];
+
+    // Root refresh replaces the package ID; the final zoomed package snapshot
+    // must still be resolved with its own ID as package-visibility context.
+    XCTestExpectation *refreshDone = [self expectationWithDescription: @"zoomed package root refresh"];
+    __block BOOL refreshChanged = NO;
+    [doc refreshItem: [doc rootItem] completion: ^(BOOL changed) {
+        refreshChanged = changed;
+        [refreshDone fulfill];
+    }];
+    [self waitForExpectationsWithTimeout: 20.0 handler: nil];
+    XCTAssertTrue(refreshChanged);
+    DIXNodeSnapshot *zoomedAfterRefresh = [doc zoomedItem];
+    XCTAssertNotNil(zoomedAfterRefresh);
+    XCTAssertEqualObjects(zoomedAfterRefresh.path, pkg.path);
+    XCTAssertNotEqual(zoomedAfterRefresh.nodeID, pkg.nodeID);
+    XCTAssertEqual(zoomedAfterRefresh.childCount, 1u);
+    XCTAssertEqual([[doc zoomStack] count], 1u);
+    XCTAssertEqual([[[doc zoomStack] lastObject] childCount], 1u);
+
+    // Trash mutation remaps the zoom stack; a zoomed package snapshot must not
+    // lose its effective child count.
+    XCTAssertTrue([[NSFileManager defaultManager] removeItemAtPath: top.path error: NULL]);
+    XCTestExpectation *trashDone = [self expectationWithDescription: @"zoomed package trash op"];
+    [doc itemsMovedToTrash: @[ top ] resultingURLs: @[ [NSNull null] ] completion: ^{ [trashDone fulfill]; }];
+    [self waitForExpectationsWithTimeout: 20.0 handler: nil];
+    DIXNodeSnapshot *zoomedAfterTrash = [doc zoomedItem];
+    XCTAssertNotNil(zoomedAfterTrash);
+    XCTAssertEqualObjects(zoomedAfterTrash.path, pkg.path);
+    XCTAssertEqual(zoomedAfterTrash.childCount, 1u);
+    XCTAssertEqual([[doc zoomStack] count], 1u);
+    XCTAssertEqual([[[doc zoomStack] lastObject] childCount], 1u);
+
+    [pkg release];
+    [top release];
+    [doc release];
+}
+
+- (void) testDocumentRefreshCommitIsAtomicWhenRemapCancelledOrInvalidated
+{
+    FileSystemDoc *doc = [self newScannedDocument];
+    DIXNodeSnapshot *rootOld = [[doc rootItem] retain];
+    DIXNodeSnapshot *subOld = [[self fetchNodeAtRelativePath: @"sub" doc: doc] retain];
+    DIXNodeSnapshot *bOld = [[self fetchNodeAtRelativePath: @"sub/b.txt" doc: doc] retain];
+    [doc zoomIntoItem: subOld];
+    [doc setSelectedItem: bOld];
+    XCTestExpectation *statsReady = [self expectationWithDescription: @"stats before atomic refresh test"];
+    [doc fetchKindStatisticsWithCompletion: ^{ [statsReady fulfill]; }];
+    [self waitForExpectationsWithTimeout: 20.0 handler: nil];
+
+    DIXNodeSnapshot *newRoot = [[[DIXNodeSnapshot alloc] initWithNodeID: DIXRootNodeID
+                                                               parentID: DIXInvalidNodeID
+                                                                   name: [rootOld name]
+                                                                   path: [rootOld path]
+                                                               kindName: @"SyntheticRefreshRootKind"
+                                                                  flags: [rootOld flags]
+                                                            logicalSize: 999999
+                                                           physicalSize: 999999
+                                                              sizeValue: 999999
+                                                             childCount: 9
+                                                     packageAncestorID: DIXInvalidNodeID
+                                                         insidePackage: NO
+                                                                  type: DIXNodeTypeFile
+                                                              rootPath: [rootOld rootPath]] autorelease];
+
+    // Token cancellation while zoom-path remap is still in flight must leave
+    // root, zoom stack and selection untouched atomically.
+    DIXQueryToken *token = [doc newQueryToken];
+    NSUInteger generation = [doc generation];
+    XCTestExpectation *cancelCompletion = [self expectationWithDescription: @"atomic refresh cancel completion"];
+    __block BOOL cancelCalled = NO;
+    __block BOOL cancelResult = YES;
+    [doc dix_completeRefreshWithOldTarget: subOld
+                             oldZoomPaths: @[ subOld.path ]
+                          oldSelectedPath: bOld.path
+                               oldZoomed: subOld
+                                newTarget: subOld
+                                newParent: rootOld
+                                  newRoot: newRoot
+                               generation: generation
+                                    token: token
+                          originalZoomedID: DIXRootNodeID
+                               completion: ^(BOOL ok) {
+        cancelCalled = YES;
+        cancelResult = ok;
+        [cancelCompletion fulfill];
+    }];
+    [token cancel];
+    [self waitForExpectationsWithTimeout: 20.0 handler: nil];
+    XCTAssertTrue(cancelCalled);
+    XCTAssertFalse(cancelResult);
+    XCTAssertTrue([doc rootItem] == rootOld);
+    XCTAssertEqualObjects([[doc rootItem] kindName], [rootOld kindName]);
+    XCTAssertEqual([doc rootItem].sizeValue, [rootOld sizeValue]);
+    XCTAssertEqual([doc zoomedItem].nodeID, subOld.nodeID);
+    XCTAssertEqualObjects([doc zoomedItem].path, subOld.path);
+    XCTAssertEqual([[doc zoomStack] count], 1u);
+    XCTAssertEqual([[[doc zoomStack] lastObject] nodeID], subOld.nodeID);
+    XCTAssertNotNil([doc selectedItem]);
+    XCTAssertEqual([doc selectedItem].nodeID, bOld.nodeID);
+    XCTAssertEqualObjects([doc selectedItem].path, bOld.path);
+    [token release];
+
+    // Generation bump from a view-option change invalidates the remap too.
+    DIXQueryToken *token2 = [doc newQueryToken];
+    NSUInteger generation2 = [doc generation];
+    XCTestExpectation *generationCompletion = [self expectationWithDescription: @"atomic refresh generation completion"];
+    __block BOOL generationCalled = NO;
+    __block BOOL generationResult = YES;
+    [doc dix_completeRefreshWithOldTarget: subOld
+                             oldZoomPaths: @[ subOld.path ]
+                          oldSelectedPath: bOld.path
+                               oldZoomed: subOld
+                                newTarget: subOld
+                                newParent: rootOld
+                                  newRoot: newRoot
+                               generation: generation2
+                                    token: token2
+                          originalZoomedID: DIXRootNodeID
+                               completion: ^(BOOL ok) {
+        generationCalled = YES;
+        generationResult = ok;
+        [generationCompletion fulfill];
+    }];
+    [doc setShowFreeSpace: YES];
+    [self waitForExpectationsWithTimeout: 20.0 handler: nil];
+    XCTAssertTrue(generationCalled);
+    XCTAssertFalse(generationResult);
+    XCTAssertTrue([doc rootItem] == rootOld);
+    XCTAssertEqualObjects([[doc rootItem] kindName], [rootOld kindName]);
+    XCTAssertEqual([doc zoomedItem].nodeID, subOld.nodeID);
+    XCTAssertEqual([[doc zoomStack] count], 1u);
+    XCTAssertEqual([[[doc zoomStack] lastObject] nodeID], subOld.nodeID);
+    XCTAssertEqual([doc selectedItem].nodeID, bOld.nodeID);
+    [token2 release];
+
+    [rootOld release];
+    [subOld release];
+    [bOld release];
+    [doc release];
+}
+
+- (void) testDocumentRefreshTargetResolutionWalksSnapshotParentsAndMissingAlert
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    FileSystemDoc *doc = [self newScannedDocument];
+    DIXNodeSnapshot *rootOld = [[doc rootItem] retain];
+    DIXNodeSnapshot *subOld = [[self fetchNodeAtRelativePath: @"sub" doc: doc] retain];
+    XCTAssertNotNil(subOld);
+
+    // Deleting the requested subfolder resolves its surviving parent snapshot
+    // (root) through the store tree rather than climbing arbitrary filesystem dirs.
+    XCTAssertTrue([fm removeItemAtPath: subOld.path error: NULL]);
+    DIXQueryToken *token = [doc newQueryToken];
+    NSUInteger generation = [doc generation];
+    XCTestExpectation *resolveParentExp = [self expectationWithDescription: @"resolve refresh parent"];
+    __block DIXNodeSnapshot *resolvedTarget = nil;
+    __block BOOL resolvedMissingAll = YES;
+    __block NSError *resolveError = nil;
+    [doc dix_resolveRefreshTargetFromNodeID: subOld.nodeID
+                                    options: DIXViewOptionsMake(NO, NO)
+                               zoomedNodeID: DIXRootNodeID
+                                      token: token
+                                 generation: generation
+                                 completion: ^(DIXNodeSnapshot *targetSnapshot, BOOL allMissing, NSError *error) {
+        resolvedTarget = [targetSnapshot retain];
+        resolvedMissingAll = allMissing;
+        resolveError = [error retain];
+        [resolveParentExp fulfill];
+    }];
+    [self waitForExpectationsWithTimeout: 20.0 handler: nil];
+    XCTAssertNil(resolveError);
+    XCTAssertFalse(resolvedMissingAll);
+    XCTAssertNotNil(resolvedTarget);
+    XCTAssertEqual(resolvedTarget.nodeID, DIXRootNodeID);
+    XCTAssertEqualObjects(resolvedTarget.path, _fixtureRoot);
+    [resolvedTarget release];
+    [resolveError release];
+
+    // Actual refresh of the vanished subfolder falls back to the root snapshot.
+    XCTestExpectation *refreshDone = [self expectationWithDescription: @"missing subfolder refresh"];
+    __block BOOL refreshChanged = NO;
+    [doc refreshItem: subOld completion: ^(BOOL changed) {
+        refreshChanged = changed;
+        [refreshDone fulfill];
+    }];
+    [self waitForExpectationsWithTimeout: 20.0 handler: nil];
+    XCTAssertTrue(refreshChanged);
+    XCTAssertNil([self fetchNodeAtRelativePath: @"sub" doc: doc]);
+    XCTAssertEqual([doc rootItem].nodeID, DIXRootNodeID);
+    XCTAssertLessThan([doc rootItem].logicalSize, rootOld.logicalSize);
+    [token release];
+
+    // Removing the scanned root means the whole parent chain vanished: expose
+    // the legacy "does not exist any more" alert path/message via testable helper.
+    NSString *rootLastComponent = [[[doc rootItem] path] lastPathComponent];
+    NSString *alertMessage = [[doc dix_missingRefreshTargetAlertMessage] retain];
+    XCTAssertTrue([alertMessage rangeOfString: @"does not exist any more."].location != NSNotFound);
+    XCTAssertTrue([alertMessage rangeOfString: rootLastComponent].location != NSNotFound);
+    XCTAssertGreaterThan([[doc dix_missingRefreshTargetAlertInformativeText] length], 0u);
+
+    XCTAssertTrue([fm removeItemAtPath: _fixtureRoot error: NULL]);
+    DIXQueryToken *rootToken = [doc newQueryToken];
+    XCTestExpectation *resolveRootExp = [self expectationWithDescription: @"resolve missing refresh root"];
+    __block DIXNodeSnapshot *rootResolvedTarget = nil;
+    __block BOOL rootMissingAll = NO;
+    __block NSError *rootResolveError = nil;
+    [doc dix_resolveRefreshTargetFromNodeID: [doc rootItem].nodeID
+                                    options: DIXViewOptionsMake(NO, [doc showPackageContents])
+                               zoomedNodeID: DIXRootNodeID
+                                      token: rootToken
+                                 generation: [doc generation]
+                                 completion: ^(DIXNodeSnapshot *targetSnapshot, BOOL allMissing, NSError *error) {
+        rootResolvedTarget = [targetSnapshot retain];
+        rootMissingAll = allMissing;
+        rootResolveError = [error retain];
+        [resolveRootExp fulfill];
+    }];
+    [self waitForExpectationsWithTimeout: 20.0 handler: nil];
+    XCTAssertNil(rootResolveError);
+    XCTAssertTrue(rootMissingAll);
+    XCTAssertNil(rootResolvedTarget);
+    XCTAssertEqualObjects([doc dix_missingRefreshTargetAlertMessage], alertMessage);
+    [rootResolvedTarget release];
+    [rootResolveError release];
+    [rootToken release];
+    [alertMessage release];
+    [rootOld release];
+    [subOld release];
     [doc release];
 }
 

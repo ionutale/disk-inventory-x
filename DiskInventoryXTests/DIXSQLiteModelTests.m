@@ -2961,4 +2961,154 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     [token release];
 }
 
+- (void) testStoreStagingMergeLargeSubtreeAndRootUsesSQLMapping
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *scopePath = [_fixtureRoot stringByAppendingPathComponent: @"Scope.app"];
+    NSString *contentsPath = [scopePath stringByAppendingPathComponent: @"Contents"];
+    NSString *bigPath = [contentsPath stringByAppendingPathComponent: @"big"];
+    NSString *innerContentsPath = [[contentsPath stringByAppendingPathComponent: @"Inner.app"] stringByAppendingPathComponent: @"Contents"];
+    XCTAssertTrue([fm createDirectoryAtPath: bigPath withIntermediateDirectories: YES attributes: nil error: NULL]);
+    XCTAssertTrue([fm createDirectoryAtPath: innerContentsPath withIntermediateDirectories: YES attributes: nil error: NULL]);
+    NSData *oneByte = [@"x" dataUsingEncoding: NSUTF8StringEncoding];
+    NSAutoreleasePool *createPool = [[NSAutoreleasePool alloc] init];
+    for ( NSUInteger i = 0; i < 1024; i++ )
+    {
+        NSString *name = [NSString stringWithFormat: @"f%05lu.txt", (unsigned long)i];
+        XCTAssertTrue(DIXTestWriteFile([bigPath stringByAppendingPathComponent: name], oneByte));
+    }
+    [createPool drain];
+    XCTAssertTrue(DIXTestWriteFile([contentsPath stringByAppendingPathComponent: @"top.txt"], oneByte));
+    XCTAssertTrue(DIXTestWriteFile([innerContentsPath stringByAppendingPathComponent: @"data.json"], oneByte));
+
+    NSURL *liveDatabaseURL = [self newDatabaseURL];
+    DIXScanStore *store = [self scannedStoreWithDatabaseURL: liveDatabaseURL usePhysicalSize: NO showPackageContents: NO];
+    NSString *dbPath = [liveDatabaseURL path];
+    NSArray *liveRows = DIXTestFetchRows(dbPath, @"SELECT id, parent_id, path, flags, package_ancestor_id, inside_package FROM nodes;", nil);
+    NSDictionary *scopeRow = DIXTestFindRow(liveRows, @"path", scopePath);
+    NSDictionary *contentsRow = DIXTestFindRow(liveRows, @"path", contentsPath);
+    XCTAssertNotNil(scopeRow);
+    XCTAssertNotNil(contentsRow);
+    DIXNodeID scopeID = (DIXNodeID)[[scopeRow objectForKey: @"id"] longLongValue];
+    DIXNodeID oldContentsID = (DIXNodeID)[[contentsRow objectForKey: @"id"] longLongValue];
+    long long nodeCountBefore = DIXTestCount(dbPath, @"SELECT COUNT(*) FROM nodes;", nil);
+    long long maxIDBefore = DIXTestCount(dbPath, @"SELECT COALESCE(MAX(id), 0) FROM nodes;", nil);
+
+    NSURL *stagingContentsURL = [self newDatabaseURL];
+    DIXSQLiteScanner *contentsScanner = [[[DIXSQLiteScanner alloc] initWithRootURL: [NSURL fileURLWithPath: contentsPath]
+                                                                  usePhysicalSize: NO
+                                                               showPackageContents: NO
+                                                                      databaseURL: stagingContentsURL] autorelease];
+    DIXScanResult *contentsResult = [contentsScanner scanWithProgressHandler: nil];
+    XCTAssertNotNil(contentsResult.rootSnapshot);
+    XCTAssertFalse(contentsResult.failed);
+    XCTAssertFalse(contentsResult.cancelled);
+    long long stagingContentsNodes = DIXTestCount([stagingContentsURL path], @"SELECT COUNT(*) FROM nodes;", nil);
+    XCTAssertGreaterThan(stagingContentsNodes, 1000);
+
+    DIXQueryToken *token = [store newQueryToken];
+    DIXNodeSnapshot *newContents = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [store mergeStagingDatabaseAtURL: contentsResult.databaseURL
+                           replacingPath: contentsPath
+                                targetID: oldContentsID
+                                parentID: scopeID
+                                  isRoot: NO
+                                 options: DIXViewOptionsMake(NO, NO)
+                            zoomedNodeID: DIXRootNodeID
+                                   token: token
+                              completion: ^(DIXNodeSnapshot *nt, DIXNodeSnapshot *np, DIXNodeSnapshot *nr,
+                                            DIXNodeID oid, DIXNodeID nid, NSError *e) {
+            callback(nt, e);
+        }];
+    }];
+    XCTAssertTrue(_lastAsyncOnMain);
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(newContents);
+    XCTAssertNotEqual(newContents.nodeID, oldContentsID);
+    XCTAssertEqualObjects(newContents.path, contentsPath);
+    XCTAssertTrue(newContents.insidePackage);
+    XCTAssertEqual(newContents.packageAncestorID, scopeID);
+
+    NSArray *mergedContentsRows = DIXTestFetchRows(dbPath,
+        @"SELECT id, name, path, flags, package_ancestor_id, inside_package FROM nodes "
+         "WHERE path = ?1 OR (path >= ?2 AND path < ?3);",
+        @[ contentsPath, [contentsPath stringByAppendingString: @"/"], [contentsPath stringByAppendingString: @"0"] ]);
+    XCTAssertEqual((long long)[mergedContentsRows count], stagingContentsNodes);
+    NSDictionary *topRow = DIXTestFindRow(mergedContentsRows, @"path", [contentsPath stringByAppendingPathComponent: @"top.txt"]);
+    NSDictionary *innerAppRow = DIXTestFindRow(mergedContentsRows, @"path", [contentsPath stringByAppendingPathComponent: @"Inner.app"]);
+    NSDictionary *dataRow = DIXTestFindRow(mergedContentsRows, @"path", [innerContentsPath stringByAppendingPathComponent: @"data.json"]);
+    XCTAssertNotNil(topRow);
+    XCTAssertNotNil(innerAppRow);
+    XCTAssertNotNil(dataRow);
+    XCTAssertEqual([[topRow objectForKey: @"inside_package"] intValue], 1);
+    XCTAssertEqual([[topRow objectForKey: @"package_ancestor_id"] longLongValue], scopeID);
+    XCTAssertEqual([[innerAppRow objectForKey: @"inside_package"] intValue], 1);
+    XCTAssertEqual([[innerAppRow objectForKey: @"package_ancestor_id"] longLongValue], scopeID);
+    XCTAssertNotEqual(([[innerAppRow objectForKey: @"flags"] unsignedLongLongValue] & DIXNodeFlagPackage), 0ULL);
+    DIXNodeID newInnerAppID = (DIXNodeID)[[innerAppRow objectForKey: @"id"] longLongValue];
+    XCTAssertEqual([[dataRow objectForKey: @"inside_package"] intValue], 1);
+    XCTAssertEqual([[dataRow objectForKey: @"package_ancestor_id"] longLongValue], newInnerAppID);
+    XCTAssertEqual(DIXTestCount(dbPath, @"SELECT COUNT(*) FROM nodes;", nil), nodeCountBefore);
+    XCTAssertGreaterThan(DIXTestCount(dbPath, @"SELECT COALESCE(MAX(id), 0) FROM nodes;", nil), maxIDBefore);
+    NSMutableSet *uniqueContentsIDs = [NSMutableSet set];
+    for ( NSDictionary *row in mergedContentsRows )
+    {
+        NSNumber *key = [row objectForKey: @"id"];
+        XCTAssertFalse([uniqueContentsIDs containsObject: key]);
+        [uniqueContentsIDs addObject: key];
+    }
+
+    // Root merge of a large structured staging database: preserves root ID 1
+    // while remapping all descendants via SQL mapping tables.
+    XCTAssertTrue(DIXTestWriteFile([_fixtureRoot stringByAppendingPathComponent: @"appended.txt"], oneByte));
+    NSURL *rootStagingURL = [self newDatabaseURL];
+    DIXSQLiteScanner *rootScanner = [self scannerWithDatabaseURL: rootStagingURL usePhysicalSize: NO showPackageContents: NO];
+    DIXScanResult *rootResult = [rootScanner scanWithProgressHandler: nil];
+    XCTAssertNotNil(rootResult.rootSnapshot);
+    XCTAssertFalse(rootResult.failed);
+    long long rootStagingNodes = DIXTestCount([rootStagingURL path], @"SELECT COUNT(*) FROM nodes;", nil);
+    DIXNodeSnapshot *newRoot = [self waitForAsync: ^(void (^callback)(id, NSError *)) {
+        [store mergeStagingDatabaseAtURL: rootResult.databaseURL
+                           replacingPath: _fixtureRoot
+                                targetID: DIXRootNodeID
+                                parentID: DIXInvalidNodeID
+                                  isRoot: YES
+                                 options: DIXViewOptionsMake(NO, NO)
+                            zoomedNodeID: DIXRootNodeID
+                                   token: token
+                              completion: ^(DIXNodeSnapshot *nt, DIXNodeSnapshot *np, DIXNodeSnapshot *nr,
+                                            DIXNodeID oid, DIXNodeID nid, NSError *e) {
+            callback(nt, e);
+        }];
+    }];
+    XCTAssertTrue(_lastAsyncOnMain);
+    XCTAssertNil(_lastAsyncError);
+    XCTAssertNotNil(newRoot);
+    XCTAssertEqual(newRoot.nodeID, DIXRootNodeID);
+    XCTAssertEqualObjects(newRoot.path, _fixtureRoot);
+    NSArray *rootRowsAfter = DIXTestFetchRows(dbPath,
+        @"SELECT id, path, package_ancestor_id, inside_package FROM nodes;", nil);
+    XCTAssertNotNil(DIXTestFindRow(rootRowsAfter, @"path", [_fixtureRoot stringByAppendingPathComponent: @"appended.txt"]));
+    XCTAssertEqual((long long)[rootRowsAfter count], rootStagingNodes);
+    NSDictionary *newScopeRow = DIXTestFindRow(rootRowsAfter, @"path", scopePath);
+    NSDictionary *newContentsRow = DIXTestFindRow(rootRowsAfter, @"path", contentsPath);
+    NSDictionary *newInnerRow = DIXTestFindRow(rootRowsAfter, @"path", [contentsPath stringByAppendingPathComponent: @"Inner.app"]);
+    NSDictionary *newDataRow = DIXTestFindRow(rootRowsAfter, @"path", [innerContentsPath stringByAppendingPathComponent: @"data.json"]);
+    XCTAssertNotNil(newScopeRow);
+    XCTAssertNotNil(newContentsRow);
+    XCTAssertNotNil(newInnerRow);
+    XCTAssertNotNil(newDataRow);
+    DIXNodeID newScopeID = (DIXNodeID)[[newScopeRow objectForKey: @"id"] longLongValue];
+    XCTAssertEqual([[newContentsRow objectForKey: @"inside_package"] intValue], 1);
+    XCTAssertEqual([[newContentsRow objectForKey: @"package_ancestor_id"] longLongValue], newScopeID);
+    XCTAssertEqual([[newInnerRow objectForKey: @"package_ancestor_id"] longLongValue], newScopeID);
+    XCTAssertEqual([[newDataRow objectForKey: @"package_ancestor_id"] longLongValue], [[newInnerRow objectForKey: @"id"] longLongValue]);
+    long long nextID = (long long)DIXTestCount(dbPath, @"SELECT CAST(value AS INTEGER) FROM meta WHERE key='next_id';", nil);
+    XCTAssertGreaterThan(nextID, maxIDBefore);
+    XCTAssertGreaterThanOrEqual(nextID, DIXTestCount(dbPath, @"SELECT COALESCE(MAX(id), 0) FROM nodes;", nil) + 1);
+
+    [self closeStore: store deleteDatabase: YES];
+    [token release];
+}
+
 @end
