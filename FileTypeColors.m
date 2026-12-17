@@ -15,6 +15,7 @@
 //
 
 #import "FileTypeColors.h"
+#import "DIXNodeSnapshot.h"
 #import <TreeMapView/TMVCushionRenderer.h>
 
 @implementation FileTypeColors
@@ -77,7 +78,12 @@
     [super dealloc];
 }
 
-- (NSColor *) colorForItem: (FSItem*) item
+- (NSColor *) colorForNode: (DIXNodeSnapshot*) node
+{
+    return [self colorForKind: [node kindName]];
+}
+
+- (NSColor *) colorForItem: (DIXNodeSnapshot*) item
 {
     return [self colorForKind: [item kindName]];
 }

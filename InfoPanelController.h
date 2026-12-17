@@ -14,7 +14,6 @@
 //
 
 #import <Cocoa/Cocoa.h>
-#import "FSItem.h"
 
 @class DIXFileInfoView;
 @class DIXNodeSnapshot;
@@ -32,7 +31,6 @@
 - (BOOL) panelIsVisible;
 - (void) showPanel;
 - (void) hidePanel;
-- (void) showPanelWithFSItem: (FSItem*) fsItem;
 - (void) showPanelWithNode: (DIXNodeSnapshot*) node;
 - (NSWindow*) panel;
 
