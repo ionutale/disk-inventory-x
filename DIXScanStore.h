@@ -145,6 +145,34 @@ typedef void (^DIXTrashMutationCompletion)(NSArray<DIXModelChange *> *changes,
 extern const NSInteger DIXScanSchemaVersion;
 extern NSString * const DIXScanSchemaV1SQL;
 
+// Root of the app's persistent scan data (Application Support by default,
+// overridable with DIX_SCAN_DATA_DIR for tests and automation).
+NSString *DIXScanDataRootPath(void);
+
+// Directory holding one subdirectory per stored scan: <data root>/scans.
+NSString *DIXScanStoreRootPath(void);
+
+// Legacy temp scan root used by older builds (NSTemporaryDirectory()/
+// com.derlien.DiskInventoryX, overridable with DIX_LEGACY_TEMP_SCAN_ROOT).
+NSString *DIXLegacyTempScanRootPath(void);
+
+// Fixed path of the relative symlink pointing at the newest completed scan DB.
+NSURL *DIXLatestScanDatabaseURL(void);
+
+// Creates <scans root>/<yyyyMMdd-HHmmss>-<8 hex>/ and returns its file URL.
+NSURL *DIXCreateScanDirectoryURL(NSError **error);
+
+// Atomically points latest.sqlite at databaseURL (which must live under the
+// scans root). The link target is relative: scans/<id>/<file>.
+void DIXUpdateLatestScanDatabaseLink(NSURL *databaseURL);
+
+// Refresh scratch next to the live scan database: <live scan dir>/staging.sqlite.
+NSURL *DIXStagingDatabaseURLForScanDatabaseURL(NSURL *liveDatabaseURL);
+
+// Removes staging.sqlite and its -wal/-shm/-journal sidecars inside a stored
+// scan directory. Never touches scan.sqlite or anything outside the scans root.
+void DIXResetScratchDatabaseAtURL(NSURL *stagingURL);
+
 // Creates NSTemporaryDirectory()/com.derlien.DiskInventoryX/<UUID>/ and returns
 // its file URL. The directory is only removed by DIXRemoveTempScanDirectory()
 // or the stale-directory cleanup helper, never by the general temp cleaner.

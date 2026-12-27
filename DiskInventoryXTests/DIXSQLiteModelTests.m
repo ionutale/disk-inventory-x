@@ -340,6 +340,9 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
 @interface DIXSQLiteModelTests : XCTestCase
 {
     NSString *_fixtureRoot;
+    NSString *_sandboxRoot;
+    NSString *_sandboxSupportPath;
+    NSString *_sandboxLegacyPath;
     NSMutableArray<NSURL *> *_tempScanDirs;
     NSError *_lastAsyncError;
     BOOL _lastAsyncOnMain;
@@ -351,10 +354,19 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
 - (void) setUp
 {
     [super setUp];
+    _sandboxRoot = [[NSTemporaryDirectory() stringByAppendingPathComponent:
+                     [NSString stringWithFormat: @"dix-sqlite-sandbox-%@", [[NSUUID UUID] UUIDString]]] retain];
+    _sandboxSupportPath = [[_sandboxRoot stringByAppendingPathComponent: @"support"] retain];
+    _sandboxLegacyPath = [[_sandboxRoot stringByAppendingPathComponent: @"legacy"] retain];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath: _sandboxSupportPath withIntermediateDirectories: YES attributes: nil error: NULL];
+    [fm createDirectoryAtPath: _sandboxLegacyPath withIntermediateDirectories: YES attributes: nil error: NULL];
+    setenv( "DIX_SCAN_DATA_DIR", [_sandboxSupportPath fileSystemRepresentation], 1 );
+    setenv( "DIX_LEGACY_TEMP_SCAN_ROOT", [_sandboxLegacyPath fileSystemRepresentation], 1 );
+
     _tempScanDirs = [[NSMutableArray alloc] init];
     _fixtureRoot = [[NSTemporaryDirectory() stringByAppendingPathComponent:
                      [NSString stringWithFormat: @"dix-sqlite-tests-%@", [[NSUUID UUID] UUIDString]]] retain];
-    NSFileManager *fm = [NSFileManager defaultManager];
     [fm createDirectoryAtPath: _fixtureRoot withIntermediateDirectories: YES attributes: nil error: NULL];
     [fm createDirectoryAtPath: [_fixtureRoot stringByAppendingPathComponent: @"sub"]
       withIntermediateDirectories: YES attributes: nil error: NULL];
@@ -393,6 +405,16 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
         [fm removeItemAtPath: _fixtureRoot error: NULL];
     [_fixtureRoot release];
     _fixtureRoot = nil;
+    unsetenv( "DIX_SCAN_DATA_DIR" );
+    unsetenv( "DIX_LEGACY_TEMP_SCAN_ROOT" );
+    if ( _sandboxRoot != nil )
+        [fm removeItemAtPath: _sandboxRoot error: NULL];
+    [_sandboxRoot release];
+    _sandboxRoot = nil;
+    [_sandboxSupportPath release];
+    _sandboxSupportPath = nil;
+    [_sandboxLegacyPath release];
+    _sandboxLegacyPath = nil;
     [super tearDown];
 }
 
@@ -3259,6 +3281,77 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath: [stagingDirectoryURL path]]);
 
     [self closeStore: store deleteDatabase: YES];
+}
+
+- (void)testScanDataPathsHonorEnvOverrides
+{
+    XCTAssertEqualObjects(DIXScanDataRootPath(), _sandboxSupportPath);
+    XCTAssertEqualObjects(DIXScanStoreRootPath(), [_sandboxSupportPath stringByAppendingPathComponent: @"scans"]);
+    XCTAssertEqualObjects(DIXLegacyTempScanRootPath(), _sandboxLegacyPath);
+    XCTAssertEqualObjects([[DIXLatestScanDatabaseURL() path] stringByStandardizingPath],
+                          [[_sandboxSupportPath stringByAppendingPathComponent: @"latest.sqlite"] stringByStandardizingPath]);
+}
+
+- (void)testCreateScanDirectoryUsesReadableIDUnderScansRoot
+{
+    NSError *error = nil;
+    NSURL *a = DIXCreateScanDirectoryURL(&error);
+    NSURL *b = DIXCreateScanDirectoryURL(&error);
+    XCTAssertNotNil(a);
+    XCTAssertNil(error);
+    XCTAssertEqualObjects([[a path] stringByDeletingLastPathComponent], DIXScanStoreRootPath());
+    XCTAssertNotEqualObjects([a path], [b path]);
+    NSString *name = [a lastPathComponent];
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern: @"^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$" options: 0 error: NULL];
+    NSUInteger matches = [re numberOfMatchesInString: name options: 0 range: NSMakeRange(0, [name length])];
+    XCTAssertEqual(matches, 1u);
+    BOOL isDir = NO;
+    BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath: [a path] isDirectory: &isDir];
+    XCTAssertTrue(exists && isDir);
+}
+
+- (void)testUpdateLatestScanDatabaseLinkIsRelativeAndRepoints
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *d1 = DIXCreateScanDirectoryURL(NULL);
+    NSURL *db1 = [d1 URLByAppendingPathComponent: @"scan.sqlite"];
+    XCTAssertTrue(DIXTestWriteFile([db1 path], [@"x" dataUsingEncoding: NSUTF8StringEncoding]));
+    DIXUpdateLatestScanDatabaseLink(db1);
+    NSString *link = [DIXLatestScanDatabaseURL() path];
+    NSDictionary *attrs = [fm attributesOfItemAtPath: link error: NULL];
+    XCTAssertEqualObjects([attrs fileType], NSFileTypeSymbolicLink);
+    NSString *dest1 = [fm destinationOfSymbolicLinkAtPath: link error: NULL];
+    NSString *expected1 = [NSString stringWithFormat: @"scans/%@/scan.sqlite", [d1 lastPathComponent]];
+    XCTAssertEqualObjects(dest1, expected1);
+    NSURL *d2 = DIXCreateScanDirectoryURL(NULL);
+    NSURL *db2 = [d2 URLByAppendingPathComponent: @"scan.sqlite"];
+    XCTAssertTrue(DIXTestWriteFile([db2 path], [@"x" dataUsingEncoding: NSUTF8StringEncoding]));
+    DIXUpdateLatestScanDatabaseLink(db2);
+    NSString *dest2 = [fm destinationOfSymbolicLinkAtPath: link error: NULL];
+    NSString *expected2 = [NSString stringWithFormat: @"scans/%@/scan.sqlite", [d2 lastPathComponent]];
+    XCTAssertEqualObjects(dest2, expected2);
+    NSArray *rootEntries = [[fm contentsOfDirectoryAtPath: DIXScanDataRootPath() error: NULL] sortedArrayUsingSelector: @selector(compare:)];
+    XCTAssertEqualObjects(rootEntries, (@[ @"latest.sqlite", @"scans" ]));
+}
+
+- (void)testStagingScratchHelpersTouchOnlyStagingFiles
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *dir = DIXCreateScanDirectoryURL(NULL);
+    NSURL *live = [dir URLByAppendingPathComponent: @"scan.sqlite"];
+    NSURL *staging = DIXStagingDatabaseURLForScanDatabaseURL(live);
+    XCTAssertEqualObjects([staging path], [[dir path] stringByAppendingPathComponent: @"staging.sqlite"]);
+    for ( NSString *suffix in @[ @"", @"-wal", @"-shm", @"-journal" ] )
+        XCTAssertTrue(DIXTestWriteFile([[staging path] stringByAppendingString: suffix], [@"s" dataUsingEncoding: NSUTF8StringEncoding]));
+    XCTAssertTrue(DIXTestWriteFile([live path], [@"l" dataUsingEncoding: NSUTF8StringEncoding]));
+    DIXResetScratchDatabaseAtURL(staging);
+    XCTAssertTrue([fm fileExistsAtPath: [live path]]);
+    for ( NSString *suffix in @[ @"", @"-wal", @"-shm", @"-journal" ] )
+        XCTAssertFalse([fm fileExistsAtPath: [[staging path] stringByAppendingString: suffix]]);
+    NSString *outside = [_fixtureRoot stringByAppendingPathComponent: @"staging.sqlite"];
+    XCTAssertTrue(DIXTestWriteFile(outside, [@"o" dataUsingEncoding: NSUTF8StringEncoding]));
+    DIXResetScratchDatabaseAtURL([NSURL fileURLWithPath: outside]);
+    XCTAssertTrue([fm fileExistsAtPath: outside]);
 }
 
 @end

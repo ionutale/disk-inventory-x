@@ -12,6 +12,8 @@
 #import <sqlite3.h>
 #import <dispatch/dispatch.h>
 #import <string.h>
+#import <stdlib.h>
+#import <unistd.h>
 
 NSString * const DIXScanStoreErrorDomain = @"DIXScanStoreErrorDomain";
 
@@ -72,12 +74,133 @@ NSString * const DIXScanSchemaV1SQL =
     @"    path TEXT NOT NULL\n"
     @");\n";
 
-NSString *DIXTempScanRootPath(void)
+NSString *DIXScanDataRootPath(void)
 {
+    const char *override = getenv( "DIX_SCAN_DATA_DIR" );
+    if ( override != NULL && override[0] != '\0' )
+        return [[NSString stringWithUTF8String: override] stringByStandardizingPath];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains( NSApplicationSupportDirectory, NSUserDomainMask, YES );
+    NSString *support = [paths firstObject];
+    if ( [support length] == 0 )
+        support = [NSHomeDirectory() stringByAppendingPathComponent: @"Library/Application Support"];
+    return [[support stringByAppendingPathComponent: @"com.derlien.DiskInventoryX"] stringByStandardizingPath];
+}
+
+NSString *DIXScanStoreRootPath(void)
+{
+    return [DIXScanDataRootPath() stringByAppendingPathComponent: @"scans"];
+}
+
+NSString *DIXLegacyTempScanRootPath(void)
+{
+    const char *override = getenv( "DIX_LEGACY_TEMP_SCAN_ROOT" );
+    if ( override != NULL && override[0] != '\0' )
+        return [[NSString stringWithUTF8String: override] stringByStandardizingPath];
     NSString *tmp = NSTemporaryDirectory();
     if ( [tmp length] == 0 )
         tmp = @"/tmp";
     return [[tmp stringByAppendingPathComponent: @"com.derlien.DiskInventoryX"] stringByStandardizingPath];
+}
+
+NSString *DIXTempScanRootPath(void)
+{
+    return DIXLegacyTempScanRootPath();
+}
+
+NSURL *DIXLatestScanDatabaseURL(void)
+{
+    return [NSURL fileURLWithPath: [DIXScanDataRootPath() stringByAppendingPathComponent: @"latest.sqlite"]];
+}
+
+static NSString *DIXNewScanDirectoryName(void)
+{
+    static NSDateFormatter *formatter = nil;
+    if ( formatter == nil )
+    {
+        formatter = [[NSDateFormatter alloc] init];
+        [formatter setLocale: [[[NSLocale alloc] initWithLocaleIdentifier: @"en_US_POSIX"] autorelease]];
+        [formatter setTimeZone: [NSTimeZone localTimeZone]];
+        [formatter setDateFormat: @"yyyyMMdd-HHmmss"];
+    }
+    NSString *stamp = [formatter stringFromDate: [NSDate date]];
+    NSString *uuid = [[[NSUUID UUID] UUIDString] stringByReplacingOccurrencesOfString: @"-" withString: @""];
+    NSString *hex = [[uuid substringToIndex: 8] lowercaseString];
+    return [NSString stringWithFormat: @"%@-%@", stamp, hex];
+}
+
+NSURL *DIXCreateScanDirectoryURL(NSError **error)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *root = DIXScanDataRootPath();
+    NSString *scans = DIXScanStoreRootPath();
+    if ( ![fm fileExistsAtPath: root] &&
+         ![fm createDirectoryAtPath: root withIntermediateDirectories: YES attributes: nil error: error] )
+        return nil;
+    if ( ![fm fileExistsAtPath: scans] &&
+         ![fm createDirectoryAtPath: scans withIntermediateDirectories: YES attributes: nil error: error] )
+        return nil;
+    NSString *directoryPath = [scans stringByAppendingPathComponent: DIXNewScanDirectoryName()];
+    if ( [fm fileExistsAtPath: directoryPath] )
+        directoryPath = [scans stringByAppendingPathComponent: DIXNewScanDirectoryName()];
+    if ( ![fm createDirectoryAtPath: directoryPath withIntermediateDirectories: YES attributes: nil error: error] )
+        return nil;
+    return [NSURL fileURLWithPath: directoryPath isDirectory: YES];
+}
+
+void DIXUpdateLatestScanDatabaseLink(NSURL *databaseURL)
+{
+    if ( databaseURL == nil || ![databaseURL isFileURL] )
+        return;
+    NSString *scans = DIXScanStoreRootPath();
+    NSString *dbPath = [[databaseURL path] stringByStandardizingPath];
+    NSString *prefix = [scans stringByAppendingString: @"/"];
+    if ( ![dbPath hasPrefix: prefix] )
+        return;
+    NSString *relative = [dbPath substringFromIndex: [prefix length]];
+    NSArray *parts = [relative pathComponents];
+    if ( [parts count] != 2 )
+        return;
+    NSString *target = [@"scans" stringByAppendingPathComponent: relative];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *root = DIXScanDataRootPath();
+    if ( ![fm fileExistsAtPath: root] &&
+         ![fm createDirectoryAtPath: root withIntermediateDirectories: YES attributes: nil error: NULL] )
+        return;
+    NSString *tempPath = [root stringByAppendingPathComponent:
+                          [NSString stringWithFormat: @".latest.%@", [[NSUUID UUID] UUIDString]]];
+    if ( symlink( [target fileSystemRepresentation], [tempPath fileSystemRepresentation] ) != 0 )
+        return;
+    NSString *linkPath = [DIXLatestScanDatabaseURL() path];
+    if ( rename( [tempPath fileSystemRepresentation], [linkPath fileSystemRepresentation] ) != 0 )
+        unlink( [tempPath fileSystemRepresentation] );
+}
+
+NSURL *DIXStagingDatabaseURLForScanDatabaseURL(NSURL *liveDatabaseURL)
+{
+    if ( liveDatabaseURL == nil || ![liveDatabaseURL isFileURL] )
+        return nil;
+    return [[liveDatabaseURL URLByDeletingLastPathComponent] URLByAppendingPathComponent: @"staging.sqlite"];
+}
+
+void DIXResetScratchDatabaseAtURL(NSURL *stagingURL)
+{
+    if ( stagingURL == nil || ![stagingURL isFileURL] )
+        return;
+    NSString *path = [[stagingURL path] stringByStandardizingPath];
+    NSString *parent = [path stringByDeletingLastPathComponent];
+    NSString *scans = DIXScanStoreRootPath();
+    if ( ![[parent stringByDeletingLastPathComponent] isEqualToString: scans] )
+        return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *candidates = @[ path, [path stringByAppendingString: @"-wal"],
+                             [path stringByAppendingString: @"-shm"],
+                             [path stringByAppendingString: @"-journal"] ];
+    for ( NSString *candidate in candidates )
+    {
+        NSDictionary *attributes = [fm attributesOfItemAtPath: candidate error: NULL];
+        if ( attributes != nil && ![[attributes fileType] isEqualToString: NSFileTypeDirectory] )
+            [fm removeItemAtPath: candidate error: NULL];
+    }
 }
 
 static BOOL DIXPathIsInsideTempScanRoot(NSString *path)
