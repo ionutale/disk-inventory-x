@@ -65,20 +65,69 @@ build/DerivedData/Build/Products/Release/Disk Inventory X.app
 
 ## Scan storage and memory
 
-Scanning stores the live folder/file tree in a temporary per-document SQLite
-database instead of keeping the full tree in RAM. This keeps memory use roughly
-bounded instead of growing with every scanned item. The app uses macOS's system
-`libsqlite3`, so no external SQLite dependency is required.
+Scanning stores the live folder/file tree in a per-scan SQLite database instead
+of keeping the full tree in RAM. This keeps memory use roughly bounded instead
+of growing with every scanned item. The app uses macOS's system `libsqlite3`,
+so no external SQLite dependency is required.
 
-The temporary database is created under the system temporary directory, one
-per open document, and is deleted when the document closes or the scan is
-cancelled or fails. It is a scratch store for the current session, not a
-persistent scan history or archive.
+Each scan gets its own persistent directory under Application Support:
 
-Very large scans temporarily need scratch disk space proportional to the
-number of scanned items — roughly hundreds of MB for multi-million-file disks,
-depending on path lengths and indexes. Make sure the system temporary volume
-has sufficient free space when scanning large volumes.
+```text
+~/Library/Application Support/com.derlien.DiskInventoryX/
+  latest.sqlite -> scans/<yyyyMMdd-HHmmss>-<8 hex>/scan.sqlite
+  scans/<yyyyMMdd-HHmmss>-<8 hex>/scan.sqlite
+```
+
+`latest.sqlite` is a relative symlink that is atomically repointed at the most
+recently completed scan. Refreshes build their replacement subtree in
+`staging.sqlite` next to the live `scan.sqlite` and reset only that scratch
+file at the start of the next refresh.
+
+The app never deletes stored scan databases on its own: closing a document,
+cancelling or failing a scan, replacing a document's scan, and refreshing all
+leave the files in place. The only automatic prompt is a single Clean/Keep
+dialog at app startup (default Keep); Clean removes the `scans/` contents, the
+`latest.sqlite` link and legacy per-scan directories from older temp-based
+builds. Set `DIX_SCAN_DATA_DIR` to override the Application Support root (tests
+use this to stay in a sandbox).
+
+Very large scans need disk space proportional to the number of scanned items —
+roughly hundreds of MB for multi-million-file disks, depending on path lengths
+and indexes. Stored scans stay on disk until the user chooses Clean at startup
+or deletes them by hand.
+
+## Scan database (for AI agents and scripts)
+
+An AI agent or script can query the most recent completed scan directly with
+`sqlite3`; the app does not need to be running:
+
+```sh
+DB="$HOME/Library/Application Support/com.derlien.DiskInventoryX/latest.sqlite"
+sqlite3 "$DB" "SELECT path, physical_size, logical_size FROM nodes ORDER BY physical_size DESC LIMIT 20;"
+sqlite3 "$DB" "SELECT name, physical_size FROM nodes WHERE parent_id = 1 ORDER BY physical_size DESC LIMIT 20;"
+sqlite3 "$DB" "SELECT k.name, ks.count_all, ks.physical_all FROM kind_stats ks JOIN kinds k ON k.id = ks.kind_id ORDER BY ks.physical_all DESC LIMIT 20;"
+sqlite3 "$DB" "SELECT path, reason FROM scan_errors LIMIT 20;"
+```
+
+`latest.sqlite` follows the most recent completed scan; previous scans remain
+under `scans/` until the user chooses Clean in the startup prompt.
+
+Schema (scan schema version 1):
+
+- `meta` — `key`, `value`: `root_path`, `total_files`, `total_folders`,
+  `total_bytes`, `elapsed`, `scan_physical_size`, `scan_show_packages`,
+  `schema_version`.
+- `nodes` — one row per scanned file/folder: `id`, `parent_id` (root is id 1),
+  `name`, `path`, `kind_id`, `flags`, `logical_size`, `physical_size`,
+  `child_count`, `package_ancestor_id`, `inside_package`. `logical_size` is the
+  file size / sum of children; `physical_size` is allocated bytes (`st_blocks *
+  512`) / sum of children.
+- `flags` bits: `1` directory, `2` package, `4` symlink/alias, `8` inaccessible.
+- `kinds` — `id`, `name` (file kind/UTI description).
+- `kind_stats` — per-kind whole-root totals (`count_all`, `logical_all`,
+  `physical_all`, and the `*_no_pkg` variants excluding package contents).
+- `scan_errors` — `path`, `reason` for paths that could not be read.
+- `skipped_paths` — `path` entries skipped by exclusion patterns.
 
 ## Continuous Integration and Releases
 
