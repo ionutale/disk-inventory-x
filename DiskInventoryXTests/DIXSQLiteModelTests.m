@@ -3397,4 +3397,78 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertTrue(confirmCalled);
 }
 
+- (void)testCleanSummaryAndCreateRefuseSymlinkedRoots
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *sentinelDir = [_fixtureRoot stringByAppendingPathComponent: @"sentinel"];
+    NSString *sentinelFile = [sentinelDir stringByAppendingPathComponent: @"keep.txt"];
+    NSString *sentinelUUIDDir = [sentinelDir stringByAppendingPathComponent: [[NSUUID UUID] UUIDString]];
+    BOOL made = [fm createDirectoryAtPath: sentinelUUIDDir withIntermediateDirectories: YES attributes: nil error: NULL];
+    XCTAssertTrue(made);
+    XCTAssertTrue(DIXTestWriteFile(sentinelFile, [@"keep" dataUsingEncoding: NSUTF8StringEncoding]));
+    NSString *sentinelUUIDFile = [sentinelUUIDDir stringByAppendingPathComponent: @"keep2.txt"];
+    XCTAssertTrue(DIXTestWriteFile(sentinelUUIDFile, [@"keep" dataUsingEncoding: NSUTF8StringEncoding]));
+
+    // scans/ itself is a symlink to the sentinel directory.
+    NSString *scans = DIXScanStoreRootPath();
+    BOOL linked = [fm createSymbolicLinkAtPath: scans withDestinationPath: sentinelDir error: NULL];
+    XCTAssertTrue(linked);
+    DIXScanDataSummary summary = DIXSummarizeScanData();
+    XCTAssertEqual(summary.scanCount, 0u);
+    XCTAssertEqual(summary.totalBytes, 0ULL);
+    NSURL *created = DIXCreateScanDirectoryURL(NULL);
+    XCTAssertNil(created);
+    DIXCleanScanDatabases();
+    XCTAssertTrue([fm fileExistsAtPath: sentinelFile]);
+    XCTAssertTrue([fm fileExistsAtPath: sentinelUUIDFile]);
+    [fm removeItemAtPath: scans error: NULL];
+
+    // legacy root itself is a symlink to the sentinel directory.
+    NSString *legacy = DIXLegacyTempScanRootPath();
+    [fm removeItemAtPath: legacy error: NULL];
+    linked = [fm createSymbolicLinkAtPath: legacy withDestinationPath: sentinelDir error: NULL];
+    XCTAssertTrue(linked);
+    summary = DIXSummarizeScanData();
+    XCTAssertEqual(summary.totalBytes, 0ULL);
+    DIXCleanScanDatabases();
+    XCTAssertTrue([fm fileExistsAtPath: sentinelFile]);
+    XCTAssertTrue([fm fileExistsAtPath: sentinelUUIDDir]);
+    [fm removeItemAtPath: legacy error: NULL];
+
+    // A symlink inside a real legacy root is removed as a link; its target survives.
+    made = [fm createDirectoryAtPath: legacy withIntermediateDirectories: YES attributes: nil error: NULL];
+    XCTAssertTrue(made);
+    NSString *legacyLink = [legacy stringByAppendingPathComponent: [[NSUUID UUID] UUIDString]];
+    linked = [fm createSymbolicLinkAtPath: legacyLink withDestinationPath: sentinelDir error: NULL];
+    XCTAssertTrue(linked);
+    DIXCleanScanDatabases();
+    XCTAssertFalse([fm fileExistsAtPath: legacyLink]);
+    XCTAssertTrue([fm fileExistsAtPath: sentinelFile]);
+}
+
+- (void)testResetScratchRefusesSymlinkedScanDirectory
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *sentinelDir = [_fixtureRoot stringByAppendingPathComponent: @"scratch-sentinel"];
+    BOOL made = [fm createDirectoryAtPath: sentinelDir withIntermediateDirectories: YES attributes: nil error: NULL];
+    XCTAssertTrue(made);
+    NSString *targetStaging = [sentinelDir stringByAppendingPathComponent: @"staging.sqlite"];
+    XCTAssertTrue(DIXTestWriteFile(targetStaging, [@"keep" dataUsingEncoding: NSUTF8StringEncoding]));
+    NSURL *realDir = DIXCreateScanDirectoryURL(NULL);
+    XCTAssertNotNil(realDir);
+    NSString *evilLink = [DIXScanStoreRootPath() stringByAppendingPathComponent: @"evil"];
+    BOOL linked = [fm createSymbolicLinkAtPath: evilLink withDestinationPath: sentinelDir error: NULL];
+    XCTAssertTrue(linked);
+    NSURL *viaLink = [NSURL fileURLWithPath: [evilLink stringByAppendingPathComponent: @"staging.sqlite"]];
+    DIXResetScratchDatabaseAtURL(viaLink);
+    XCTAssertTrue([fm fileExistsAtPath: targetStaging]);
+}
+
+- (void)testCleanupPromptEscapeKeyMapsToKeep
+{
+    XCTAssertTrue(DIXCleanupPromptEscapeKey(53));
+    XCTAssertFalse(DIXCleanupPromptEscapeKey(36));
+    XCTAssertFalse(DIXCleanupPromptEscapeKey(76));
+}
+
 @end

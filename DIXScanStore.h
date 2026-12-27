@@ -198,6 +198,10 @@ BOOL DIXIsRunningUnderXCTest(void);
 BOOL DIXHandleStartupCleanupPrompt(BOOL (^confirm)(DIXScanDataSummary summary, NSString *root),
                                    void (^clean)(void));
 
+// True for the Escape key code (53): the startup Clean/Keep prompt treats
+// Escape as Keep, never Clean.
+BOOL DIXCleanupPromptEscapeKey(NSInteger keyCode);
+
 
 // All operations run on a private serial queue; the SQLite connection is
 // opened lazily on the first operation. Completions are always delivered on

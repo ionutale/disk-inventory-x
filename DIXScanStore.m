@@ -109,6 +109,16 @@ NSURL *DIXLatestScanDatabaseURL(void)
     return [NSURL fileURLWithPath: [DIXScanDataRootPath() stringByAppendingPathComponent: @"latest.sqlite"]];
 }
 
+// True only for a real directory; symlinks (even to directories) and missing
+// paths are rejected so cleanup and reset never follow a link out of our roots.
+static BOOL DIXPathIsRealDirectory(NSString *path)
+{
+    struct stat st;
+    if ( path == nil || [path length] == 0 )
+        return NO;
+    return lstat( [path fileSystemRepresentation], &st ) == 0 && S_ISDIR( st.st_mode );
+}
+
 static NSString *DIXNewScanDirectoryName(void)
 {
     static NSDateFormatter *formatter = nil;
@@ -130,11 +140,20 @@ NSURL *DIXCreateScanDirectoryURL(NSError **error)
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *root = DIXScanDataRootPath();
     NSString *scans = DIXScanStoreRootPath();
-    if ( ![fm fileExistsAtPath: root] &&
-         ![fm createDirectoryAtPath: root withIntermediateDirectories: YES attributes: nil error: error] )
+    struct stat st;
+    if ( lstat( [root fileSystemRepresentation], &st ) == 0 )
+    {
+        if ( !S_ISDIR( st.st_mode ) )
+            return nil;
+    }
+    else if ( ![fm createDirectoryAtPath: root withIntermediateDirectories: YES attributes: nil error: error] )
         return nil;
-    if ( ![fm fileExistsAtPath: scans] &&
-         ![fm createDirectoryAtPath: scans withIntermediateDirectories: YES attributes: nil error: error] )
+    if ( lstat( [scans fileSystemRepresentation], &st ) == 0 )
+    {
+        if ( !S_ISDIR( st.st_mode ) )
+            return nil;
+    }
+    else if ( ![fm createDirectoryAtPath: scans withIntermediateDirectories: YES attributes: nil error: error] )
         return nil;
     NSString *directoryPath = [scans stringByAppendingPathComponent: DIXNewScanDirectoryName()];
     if ( [fm fileExistsAtPath: directoryPath] )
@@ -157,11 +176,19 @@ void DIXUpdateLatestScanDatabaseLink(NSURL *databaseURL)
     NSArray *parts = [relative pathComponents];
     if ( [parts count] != 2 )
         return;
+    NSString *dbDir = [dbPath stringByDeletingLastPathComponent];
+    if ( !DIXPathIsRealDirectory( scans ) || !DIXPathIsRealDirectory( dbDir ) )
+        return;
     NSString *target = [@"scans" stringByAppendingPathComponent: relative];
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *root = DIXScanDataRootPath();
-    if ( ![fm fileExistsAtPath: root] &&
-         ![fm createDirectoryAtPath: root withIntermediateDirectories: YES attributes: nil error: NULL] )
+    struct stat st;
+    if ( lstat( [root fileSystemRepresentation], &st ) == 0 )
+    {
+        if ( !S_ISDIR( st.st_mode ) )
+            return;
+    }
+    else if ( ![fm createDirectoryAtPath: root withIntermediateDirectories: YES attributes: nil error: NULL] )
         return;
     NSString *tempPath = [root stringByAppendingPathComponent:
                           [NSString stringWithFormat: @".latest.%@", [[NSUUID UUID] UUIDString]]];
@@ -186,6 +213,8 @@ void DIXResetScratchDatabaseAtURL(NSURL *stagingURL)
     NSString *path = [[stagingURL path] stringByStandardizingPath];
     NSString *parent = [path stringByDeletingLastPathComponent];
     NSString *scans = DIXScanStoreRootPath();
+    if ( !DIXPathIsRealDirectory( scans ) || !DIXPathIsRealDirectory( parent ) )
+        return;
     if ( ![[parent stringByDeletingLastPathComponent] isEqualToString: scans] )
         return;
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -194,8 +223,9 @@ void DIXResetScratchDatabaseAtURL(NSURL *stagingURL)
                              [path stringByAppendingString: @"-journal"] ];
     for ( NSString *candidate in candidates )
     {
-        NSDictionary *attributes = [fm attributesOfItemAtPath: candidate error: NULL];
-        if ( attributes != nil && ![[attributes fileType] isEqualToString: NSFileTypeDirectory] )
+        struct stat st;
+        if ( lstat( [candidate fileSystemRepresentation], &st ) == 0 &&
+             (S_ISREG( st.st_mode ) || S_ISLNK( st.st_mode )) )
             [fm removeItemAtPath: candidate error: NULL];
     }
 }
@@ -224,23 +254,29 @@ DIXScanDataSummary DIXSummarizeScanData(void)
 {
     DIXScanDataSummary summary = { 0, 0 };
     NSString *scans = DIXScanStoreRootPath();
-    NSArray *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath: scans error: NULL];
-    for ( NSString *name in entries )
+    if ( DIXPathIsRealDirectory( scans ) )
     {
-        NSString *path = [scans stringByAppendingPathComponent: name];
-        struct stat st;
-        if ( lstat( [path fileSystemRepresentation], &st ) == 0 && S_ISDIR( st.st_mode ) )
-            summary.scanCount++;
+        NSArray *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath: scans error: NULL];
+        for ( NSString *name in entries )
+        {
+            NSString *path = [scans stringByAppendingPathComponent: name];
+            struct stat st;
+            if ( lstat( [path fileSystemRepresentation], &st ) == 0 && S_ISDIR( st.st_mode ) )
+                summary.scanCount++;
+        }
+        DIXAccumulateScanBytes( scans, &summary.totalBytes );
     }
-    DIXAccumulateScanBytes( scans, &summary.totalBytes );
     NSString *legacy = DIXLegacyTempScanRootPath();
-    NSArray *legacyEntries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath: legacy error: NULL];
-    for ( NSString *name in legacyEntries )
+    if ( DIXPathIsRealDirectory( legacy ) )
     {
-        NSUUID *uuid = [[[NSUUID alloc] initWithUUIDString: name] autorelease];
-        if ( uuid == nil )
-            continue;
-        DIXAccumulateScanBytes( [legacy stringByAppendingPathComponent: name], &summary.totalBytes );
+        NSArray *legacyEntries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath: legacy error: NULL];
+        for ( NSString *name in legacyEntries )
+        {
+            NSUUID *uuid = [[[NSUUID alloc] initWithUUIDString: name] autorelease];
+            if ( uuid == nil )
+                continue;
+            DIXAccumulateScanBytes( [legacy stringByAppendingPathComponent: name], &summary.totalBytes );
+        }
     }
     return summary;
 }
@@ -249,26 +285,33 @@ void DIXCleanScanDatabases(void)
 {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *scans = DIXScanStoreRootPath();
-    NSArray *entries = [fm contentsOfDirectoryAtPath: scans error: NULL];
-    for ( NSString *name in entries )
-        [fm removeItemAtPath: [scans stringByAppendingPathComponent: name] error: NULL];
+    if ( DIXPathIsRealDirectory( scans ) )
+    {
+        NSArray *entries = [fm contentsOfDirectoryAtPath: scans error: NULL];
+        for ( NSString *name in entries )
+            [fm removeItemAtPath: [scans stringByAppendingPathComponent: name] error: NULL];
+    }
 
-    NSString *latest = [DIXLatestScanDatabaseURL() path];
-    struct stat st;
-    if ( lstat( [latest fileSystemRepresentation], &st ) == 0 )
-        [fm removeItemAtPath: latest error: NULL];
+    if ( DIXPathIsRealDirectory( DIXScanDataRootPath() ) )
+    {
+        NSString *latest = [DIXLatestScanDatabaseURL() path];
+        struct stat lst;
+        if ( lstat( [latest fileSystemRepresentation], &lst ) == 0 &&
+             (S_ISLNK( lst.st_mode ) || S_ISREG( lst.st_mode )) )
+            [fm removeItemAtPath: latest error: NULL];
+    }
 
     NSString *legacy = DIXLegacyTempScanRootPath();
-    NSArray *legacyEntries = [fm contentsOfDirectoryAtPath: legacy error: NULL];
-    for ( NSString *name in legacyEntries )
+    if ( DIXPathIsRealDirectory( legacy ) )
     {
-        NSUUID *uuid = [[[NSUUID alloc] initWithUUIDString: name] autorelease];
-        if ( uuid == nil )
-            continue;
-        [fm removeItemAtPath: [legacy stringByAppendingPathComponent: name] error: NULL];
-    }
-    if ( lstat( [legacy fileSystemRepresentation], &st ) == 0 && S_ISDIR( st.st_mode ) )
-    {
+        NSArray *legacyEntries = [fm contentsOfDirectoryAtPath: legacy error: NULL];
+        for ( NSString *name in legacyEntries )
+        {
+            NSUUID *uuid = [[[NSUUID alloc] initWithUUIDString: name] autorelease];
+            if ( uuid == nil )
+                continue;
+            [fm removeItemAtPath: [legacy stringByAppendingPathComponent: name] error: NULL];
+        }
         NSArray *remaining = [fm contentsOfDirectoryAtPath: legacy error: NULL];
         if ( [remaining count] == 0 )
             rmdir( [legacy fileSystemRepresentation] );
@@ -278,6 +321,11 @@ void DIXCleanScanDatabases(void)
 BOOL DIXIsRunningUnderXCTest(void)
 {
     return getenv( "XCTestConfigurationFilePath" ) != NULL || NSClassFromString( @"XCTestCase" ) != nil;
+}
+
+BOOL DIXCleanupPromptEscapeKey(NSInteger keyCode)
+{
+    return keyCode == 53;
 }
 
 BOOL DIXHandleStartupCleanupPrompt(BOOL (^confirm)(DIXScanDataSummary summary, NSString *root), void (^clean)(void))

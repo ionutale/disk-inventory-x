@@ -227,7 +227,25 @@ BOOL g_EnableLogging;
         alert.informativeText = info;
         [alert addButtonWithTitle: NSLocalizedString(@"Keep", @"")];
         [alert addButtonWithTitle: NSLocalizedString(@"Clean", @"")];
-        return [alert runModal] == NSAlertSecondButtonReturn;
+        // Escape must always mean Keep. NSAlert only binds Escape automatically
+        // to a button titled "Cancel", so swallow Escape and abort the modal
+        // session; anything other than the Clean button returns Keep.
+        __block BOOL escapePressed = NO;
+        id monitor = [NSEvent addLocalMonitorForEventsMatchingMask: NSEventMaskKeyDown
+                                                           handler: ^NSEvent *(NSEvent *event) {
+            if ( DIXCleanupPromptEscapeKey( [event keyCode] ) )
+            {
+                escapePressed = YES;
+                [NSApp abortModal];
+                return nil;
+            }
+            return event;
+        }];
+        NSModalResponse response = [alert runModal];
+        [NSEvent removeMonitor: monitor];
+        if ( escapePressed )
+            return NO;
+        return response == NSAlertSecondButtonReturn;
     }, ^{
         DIXCleanScanDatabases();
     });

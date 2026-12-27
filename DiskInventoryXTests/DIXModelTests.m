@@ -2016,6 +2016,42 @@ static BOOL DIXTestWriteString(NSString *path, NSString *string)
     [doc release];
 }
 
+- (void) testCancelledScanNeverUpdatesLatestLink
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *linkPath = [DIXLatestScanDatabaseURL() path];
+    DIXClearCancelledOpenFlag();
+    FileSystemDoc *cancelledFirst = [[FileSystemDoc alloc] init];
+    [self configureLogicalHiddenOptionsForDoc: cancelledFirst];
+    g_testCancelLoadingPanel = YES;
+    BOOL ok = [cancelledFirst readFromFile: _fixtureRoot ofType: nil];
+    g_testCancelLoadingPanel = NO;
+    XCTAssertFalse(ok);
+    NSDictionary *attrs = [fm attributesOfItemAtPath: linkPath error: NULL];
+    XCTAssertNil(attrs);
+    [cancelledFirst release];
+
+    DIXClearCancelledOpenFlag();
+    FileSystemDoc *good = [self newScannedDocument];
+    NSString *destBefore = [[fm destinationOfSymbolicLinkAtPath: linkPath error: NULL] retain];
+    XCTAssertNotNil(destBefore);
+
+    DIXClearCancelledOpenFlag();
+    FileSystemDoc *cancelledSecond = [[FileSystemDoc alloc] init];
+    [self configureLogicalHiddenOptionsForDoc: cancelledSecond];
+    g_testCancelLoadingPanel = YES;
+    ok = [cancelledSecond readFromFile: _fixtureRoot ofType: nil];
+    g_testCancelLoadingPanel = NO;
+    XCTAssertFalse(ok);
+    NSString *destAfter = [fm destinationOfSymbolicLinkAtPath: linkPath error: NULL];
+    XCTAssertEqualObjects(destAfter, destBefore);
+    BOOL linkResolves = [fm fileExistsAtPath: linkPath];
+    XCTAssertTrue(linkResolves);
+    [cancelledSecond release];
+    [destBefore release];
+    [good release];
+}
+
 #pragma mark ----------------- model change tests -------------------
 
 - (void) testModelChangeFactoriesMirrorSnapshotSemantics
