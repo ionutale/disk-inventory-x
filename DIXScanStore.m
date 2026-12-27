@@ -354,37 +354,6 @@ void DIXRemoveTempScanDirectory(NSURL *url)
     [[NSFileManager defaultManager] removeItemAtPath: path error: NULL];
 }
 
-// Removes only this database's file and SQLite sidecars when they live inside
-// the application temp scan root, then removes the parent directory only if it
-// is a dedicated per-scan UUID directory and is now empty. Shared parent
-// directories, sibling files and non-temp paths are always left untouched.
-static void DIXRemoveScanDatabaseFilesInTempRoot(NSURL *databaseURL)
-{
-    if ( databaseURL == nil || ![databaseURL isFileURL] )
-        return;
-    NSString *databasePath = [[databaseURL path] stringByStandardizingPath];
-    if ( !DIXPathIsInsideTempScanRoot(databasePath) )
-        return;
-    NSFileManager *fm = [NSFileManager defaultManager];
-    BOOL isDirectory = NO;
-    if ( [fm fileExistsAtPath: databasePath isDirectory: &isDirectory] && !isDirectory )
-        [fm removeItemAtPath: databasePath error: NULL];
-    NSArray *sidecarSuffixes = @[ @"-wal", @"-shm", @"-journal" ];
-    for ( NSString *suffix in sidecarSuffixes )
-    {
-        NSString *sidecarPath = [databasePath stringByAppendingString: suffix];
-        if ( [fm fileExistsAtPath: sidecarPath isDirectory: &isDirectory] && !isDirectory )
-            [fm removeItemAtPath: sidecarPath error: NULL];
-    }
-    NSURL *parentURL = [databaseURL URLByDeletingLastPathComponent];
-    NSString *parentPath = [[parentURL path] stringByStandardizingPath];
-    if ( !DIXPathIsDedicatedTempScanDirectory(parentPath) )
-        return;
-    NSArray *remaining = [fm contentsOfDirectoryAtPath: parentPath error: NULL];
-    if ( remaining != nil && [remaining count] == 0 )
-        DIXRemoveTempScanDirectory(parentURL);
-}
-
 NSUInteger DIXCleanupStaleTempScanDirectories(NSTimeInterval maximumAge)
 {
     if ( maximumAge <= 0.0 )
@@ -1279,7 +1248,7 @@ static DIXNodeSnapshot *DIXStoreSnapshotByPathUnchecked(sqlite3 *db, NSString *p
     NSMutableDictionary *_statementCache;
     NSMutableArray *_statementOrder;
 }
-- (void)closeAndDelete:(BOOL)deleteDatabase completion:(void (^)(void))completion;
+- (void)closeWithCompletion: (void (^)(void)) completion;
 - (void)requestCloseForPendingOperations;
 - (void)registerActiveToken:(DIXQueryToken *)token;
 - (void)unregisterActiveToken:(DIXQueryToken *)token;
@@ -4253,8 +4222,8 @@ cleanup:
             if ( !merged )
                 committed = NO;
         }
-        if ( stagingURL != nil )
-            DIXRemoveScanDatabaseFilesInTempRoot(stagingURL);
+        // Staging files are left in place; the next refresh resets its scratch
+        // staging.sqlite and startup Clean removes stored scan directories.
         // Never rewrite a committed result into cancelled/nil after COMMIT.
         if ( !committed && ![self isClosedError: error] && [self isTokenOrCloseCancelled: token] )
         {
@@ -4423,43 +4392,7 @@ cleanup:
 
 - (void) closeWithCompletion: (void (^)(void)) completion
 {
-    [self closeAndDelete: NO completion: completion];
-}
-
-- (void) closeAndDeleteDatabaseWithCompletion: (void (^)(void)) completion
-{
-    [self closeAndDelete: YES completion: completion];
-}
-
-- (void) closeAndDeleteDatabaseSynchronously
-{
     [self requestCloseForPendingOperations];
-    NSURL *databaseURL = [_databaseURL retain];
-    dispatch_sync(_queue, ^{
-        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-        if ( !_closed )
-        {
-            if ( _db != NULL )
-                sqlite3_progress_handler(_db, 0, NULL, NULL);
-            [self finalizeCachedStatements];
-            if ( _db != NULL )
-            {
-                sqlite3_close_v2(_db);
-                _db = NULL;
-            }
-            _closed = YES;
-        }
-        if ( databaseURL != nil )
-            DIXRemoveScanDatabaseFilesInTempRoot(databaseURL);
-        [databaseURL release];
-        [pool drain];
-    });
-}
-
-- (void) closeAndDelete: (BOOL) deleteDatabase completion: (void (^)(void)) completion
-{
-    [self requestCloseForPendingOperations];
-    NSURL *databaseURL = [_databaseURL retain];
     dispatch_async(_queue, ^{
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         if ( !_closed )
@@ -4474,13 +4407,31 @@ cleanup:
             }
             _closed = YES;
         }
-        if ( deleteDatabase && databaseURL != nil )
-            DIXRemoveScanDatabaseFilesInTempRoot(databaseURL);
         dispatch_async(dispatch_get_main_queue(), ^{
             if ( completion != nil )
                 completion();
         });
-        [databaseURL release];
+        [pool drain];
+    });
+}
+
+- (void) closeSynchronously
+{
+    [self requestCloseForPendingOperations];
+    dispatch_sync(_queue, ^{
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        if ( !_closed )
+        {
+            if ( _db != NULL )
+                sqlite3_progress_handler(_db, 0, NULL, NULL);
+            [self finalizeCachedStatements];
+            if ( _db != NULL )
+            {
+                sqlite3_close_v2(_db);
+                _db = NULL;
+            }
+            _closed = YES;
+        }
         [pool drain];
     });
 }

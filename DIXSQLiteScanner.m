@@ -547,29 +547,6 @@ static BOOL DIXFinalizeTopFolder(DIXFolderFrame *frames,
     return YES;
 }
 
-static void DIXRemoveScanDatabaseArtifacts(NSURL *databaseURL)
-{
-    if ( databaseURL == nil || ![databaseURL isFileURL] )
-        return;
-    NSString *path = [databaseURL path];
-    if ( [path length] == 0 )
-        return;
-    NSFileManager *fm = [NSFileManager defaultManager];
-    BOOL isDirectory = NO;
-    if ( [fm fileExistsAtPath: path isDirectory: &isDirectory] )
-        [fm removeItemAtPath: path error: NULL];
-    NSArray *sidecars = @[ @"-wal", @"-shm", @"-journal" ];
-    for ( NSString *suffix in sidecars )
-    {
-        NSString *sidecar = [path stringByAppendingString: suffix];
-        if ( [fm fileExistsAtPath: sidecar] )
-            [fm removeItemAtPath: sidecar error: NULL];
-    }
-    NSURL *parentURL = [databaseURL URLByDeletingLastPathComponent];
-    if ( parentURL != nil )
-        DIXRemoveTempScanDirectory(parentURL);
-}
-
 #pragma mark -----------------scanner-----------------------
 
 @interface DIXSQLiteScanner ()
@@ -1573,7 +1550,8 @@ cleanup:
     }
     else
     {
-        DIXRemoveScanDatabaseArtifacts(databaseURL);
+        // A cancelled or failed scan leaves its database files in place; the
+        // app only deletes stored scans after the user confirms the startup Clean prompt.
         if ( cancelled )
         {
             result = [self cancelledResultWithProgress: progress handler: handler startTime: startTime];

@@ -195,7 +195,7 @@ void DIXClearCancelledOpenFlag(void)
     {
         DIXScanStore *store = _scanStore;
         _scanStore = nil;
-        [store closeAndDeleteDatabaseWithCompletion: nil];
+        [store closeWithCompletion: nil];
         [store release];
     }
 
@@ -340,7 +340,7 @@ void DIXClearCancelledOpenFlag(void)
     [self dix_drainPendingMutationBlocks];
     if ( store != nil )
     {
-        [store closeAndDeleteDatabaseWithCompletion: completion];
+        [store closeWithCompletion: completion];
         [store release];
     }
     else if ( completion != nil )
@@ -359,7 +359,7 @@ void DIXClearCancelledOpenFlag(void)
     [self dix_drainPendingMutationBlocks];
     if ( store != nil )
     {
-        [store closeAndDeleteDatabaseSynchronously];
+        [store closeSynchronously];
         [store release];
     }
     [super close];
@@ -675,7 +675,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
     [RecentLocations addLocation: folder];
 
     if ( oldStore != nil && oldStore != newStore )
-        [oldStore closeAndDeleteDatabaseWithCompletion: nil];
+        [oldStore closeWithCompletion: nil];
     [oldStore release];
 
     LOG(@"************** Loading complete *******************" );

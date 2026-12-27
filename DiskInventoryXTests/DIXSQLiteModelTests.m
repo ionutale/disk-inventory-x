@@ -325,7 +325,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
         DIXScanStore *store = _store;
         _store = nil;
         if ( store != nil )
-            [store closeAndDeleteDatabaseWithCompletion: _closeCompletion];
+            [store closeWithCompletion: _closeCompletion];
     }
     return [super isCancelled];
 }
@@ -396,7 +396,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     chmod([lockedPath fileSystemRepresentation], 0755);
     chmod([[lockedPath stringByAppendingPathComponent: @"deep"] fileSystemRepresentation], 0755);
     for ( NSURL *dir in _tempScanDirs )
-        DIXRemoveTempScanDirectory(dir);
+        [fm removeItemAtPath: [dir path] error: NULL];
     [_tempScanDirs release];
     _tempScanDirs = nil;
     [_lastAsyncError release];
@@ -485,15 +485,12 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     _lastAsyncOnMain = onMain;
 }
 
-- (void) closeStore: (DIXScanStore *) store deleteDatabase: (BOOL) deleteDatabase
+- (void) closeStore: (DIXScanStore *) store
 {
     if ( store == nil )
         return;
     [self waitForVoidAsync:^(void (^done)(void)) {
-        if ( deleteDatabase )
-            [store closeAndDeleteDatabaseWithCompletion: done];
-        else
-            [store closeWithCompletion: done];
+        [store closeWithCompletion: done];
     }];
     XCTAssertTrue(_lastAsyncOnMain);
 }
@@ -1121,7 +1118,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertTrue(sawEnumerating);
     XCTAssertTrue(sawClassifying);
 
-    // Pre-cancelled scan cleans up its temp DB directory and returns no root snapshot.
+    // Pre-cancelled scan keeps its scan directory and returns no root snapshot.
     NSURL *preCancelDB = [self newDatabaseURL];
     NSURL *preCancelDir = [preCancelDB URLByDeletingLastPathComponent];
     DIXSQLiteScanner *preCancelled = [self scannerWithDatabaseURL: preCancelDB usePhysicalSize: NO showPackageContents: NO];
@@ -1135,7 +1132,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertNil(preResult.rootSnapshot);
     XCTAssertNil(preResult.databaseURL);
     XCTAssertEqual([[preEvents lastObject] phase], DIXScanPhaseCancelled);
-    XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath: [preCancelDir path]]);
+    XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath: [preCancelDir path]]);
 
     // Mid-scan cancellation requested from an Enumerating progress callback.
     NSURL *midCancelDB = [self newDatabaseURL];
@@ -1156,7 +1153,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertNil(midResult.rootSnapshot);
     XCTAssertNil(midResult.databaseURL);
     XCTAssertEqual([[midEvents lastObject] phase], DIXScanPhaseCancelled);
-    XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath: [midCancelDir path]]);
+    XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath: [midCancelDir path]]);
 }
 
 - (void) testScannerSQLSpecialCharactersAndUnicode
@@ -1208,21 +1205,11 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     sqlite3_close(db);
 }
 
-- (void) testScannerDatabaseCleanupOnCancelAndFailure
+- (void) testScannerLeavesDatabaseFilesOnCancelAndFailure
 {
-    // Temp directory helpers are safe and idempotent.
-    NSError *error = nil;
-    NSURL *dir = DIXCreateTemporaryScanDirectoryURL(&error);
-    XCTAssertNotNil(dir);
-    XCTAssertNil(error);
-    XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath: [dir path]]);
-    DIXRemoveTempScanDirectory(dir);
-    XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath: [dir path]]);
-    DIXRemoveTempScanDirectory(dir);
-    DIXRemoveTempScanDirectory(nil);
-    DIXRemoveTempScanDirectory([NSURL fileURLWithPath: @"/nonexistent-dix-temp-dir"]);
+    NSFileManager *fm = [NSFileManager defaultManager];
 
-    // Cancelled scan.
+    // Cancelled scan keeps its scan directory.
     NSURL *cancelDB = [self newDatabaseURL];
     NSURL *cancelDir = [cancelDB URLByDeletingLastPathComponent];
     DIXSQLiteScanner *cancelScanner = [self scannerWithDatabaseURL: cancelDB usePhysicalSize: NO showPackageContents: NO];
@@ -1231,20 +1218,15 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertTrue(cancelResult.cancelled);
     XCTAssertNil(cancelResult.rootSnapshot);
     XCTAssertNil(cancelResult.databaseURL);
-    XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath: [cancelDir path]]);
+    XCTAssertTrue([fm fileExistsAtPath: [cancelDir path]]);
 
     // Failure: database URL points at a directory, so SQLite cannot open it.
-    NSURL *failDir = nil;
-    {
-        NSError *createError = nil;
-        failDir = DIXCreateTemporaryScanDirectoryURL(&createError);
-        XCTAssertNotNil(failDir);
-        if ( failDir != nil )
-            [_tempScanDirs addObject: failDir];
-    }
+    NSURL *failDir = DIXCreateScanDirectoryURL(NULL);
+    XCTAssertNotNil(failDir);
     NSURL *blockedDB = [failDir URLByAppendingPathComponent: @"blocked.sqlite"];
-    XCTAssertTrue([[NSFileManager defaultManager] createDirectoryAtPath: [blockedDB path]
-                                             withIntermediateDirectories: YES attributes: nil error: NULL]);
+    BOOL made = [fm createDirectoryAtPath: [blockedDB path]
+              withIntermediateDirectories: YES attributes: nil error: NULL];
+    XCTAssertTrue(made);
     DIXSQLiteScanner *failScanner = [self scannerWithDatabaseURL: blockedDB usePhysicalSize: NO showPackageContents: NO];
     DIXScanResult *failResult = [failScanner scanWithProgressHandler: nil];
     XCTAssertTrue(failResult.failed);
@@ -1252,7 +1234,8 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertNil(failResult.rootSnapshot);
     XCTAssertNil(failResult.databaseURL);
     XCTAssertGreaterThan([[(NSString *)[failResult failureReason] description] length], 0u);
-    XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath: [failDir path]]);
+    XCTAssertTrue([fm fileExistsAtPath: [failDir path]]);
+    XCTAssertTrue([fm fileExistsAtPath: [blockedDB path]]);
 }
 
 - (void) testScannerMemoryBudget
@@ -1817,7 +1800,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertEqual([emptyPage.rows count], 0u);
     XCTAssertFalse(emptyPage.hasMore);
 
-    [self closeStore: store deleteDatabase: NO];
+    [self closeStore: store];
     DIXNodePage *closedPage = [self waitForAsync:^(void (^callback)(id, NSError *)) {
         [store fetchChildrenOfNodeID: DIXRootNodeID zoomedNodeID: DIXRootNodeID offset: 0 limit: 2
                              options: logicalHidden token: token
@@ -1923,7 +1906,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertNil(_lastAsyncError);
     XCTAssertNil(outside);
 
-    [self closeStore: store deleteDatabase: NO];
+    [self closeStore: store];
     [token release];
 }
 
@@ -2111,7 +2094,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertEqualObjects([[[specialSelection.rows objectAtIndex: 0] path] description],
                           [_fixtureRoot stringByAppendingPathComponent: @"My.app/Contents/extra.json"]);
 
-    [self closeStore: store deleteDatabase: NO];
+    [self closeStore: store];
     [token release];
 }
 
@@ -2270,7 +2253,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertEqualObjects(_lastAsyncError.domain, DIXScanStoreErrorDomain);
     XCTAssertEqual(_lastAsyncError.code, DIXScanStoreErrorCancelled);
 
-    [self closeStore: store deleteDatabase: NO];
+    [self closeStore: store];
     [cancelled release];
 }
 
@@ -2526,7 +2509,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
         XCTAssertEqual([emptyBounds.nodesByID count], 1u);
         XCTAssertEqual(emptyBounds.rootNode.weight, emptyBounds.rootNode.snapshot.sizeValue);
     }
-    [self closeStore: store deleteDatabase: NO];
+    [self closeStore: store];
     [token release];
 
     NSURL *syntheticURL = [self newSyntheticDatabaseWithFolderCount: 100 filesPerFolder: 600 fileSize: 10];
@@ -2545,10 +2528,10 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertLessThanOrEqual(totalRendered, DIXTreeMapMaxNodeCount);
     XCTAssertEqual(totalRendered, DIXTreeMapMaxNodeCount);
     XCTAssertLessThanOrEqual([largeSnapshot.nodesByID count], DIXTreeMapMaxNodeCount);
-    [self closeStore: syntheticStore deleteDatabase: YES];
+    [self closeStore: syntheticStore];
 }
 
-- (void) testStoreTempCleanupAndInterruptedQuery
+- (void) testStoreCloseKeepsDatabaseAndClosedBehavior
 {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSURL *databaseURL = [self newDatabaseURL];
@@ -2564,95 +2547,34 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     DIXQueryToken *classToken = [store newQueryToken];
     XCTAssertEqual([classToken class], [DIXQueryToken class]);
     [classToken release];
-    [self closeStore: store deleteDatabase: YES];
-    XCTAssertFalse([fm fileExistsAtPath: [databaseURL path]]);
-    XCTAssertFalse([fm fileExistsAtPath: [databaseDir path]]);
-    DIXNodePage *postDeletePage = [self waitForAsync:^(void (^callback)(id, NSError *)) {
+    [self closeStore: store];
+    XCTAssertTrue([fm fileExistsAtPath: [databaseURL path]]);
+    XCTAssertTrue([fm fileExistsAtPath: [databaseDir path]]);
+    DIXNodePage *postClosePage = [self waitForAsync:^(void (^callback)(id, NSError *)) {
         [store fetchChildrenOfNodeID: DIXRootNodeID zoomedNodeID: DIXRootNodeID offset: 0 limit: 5
                              options: DIXViewOptionsMake(NO, NO) token: token
                           completion: ^(DIXNodePage *page, NSError *error) { callback(page, error); }];
     }];
-    XCTAssertNotNil(postDeletePage);
-    XCTAssertEqual([postDeletePage.rows count], 0u);
+    XCTAssertNotNil(postClosePage);
+    XCTAssertEqual([postClosePage.rows count], 0u);
     XCTAssertNotNil(_lastAsyncError);
     XCTAssertEqual(_lastAsyncError.code, DIXScanStoreErrorClosed);
 
-    NSURL *preserveURL = [self newDatabaseURL];
-    NSURL *preserveDir = [preserveURL URLByDeletingLastPathComponent];
-    DIXScanStore *preserveStore = [self scannedStoreWithDatabaseURL: preserveURL usePhysicalSize: NO showPackageContents: NO];
-    DIXNodeSnapshot *preserveRoot = [self waitForAsync:^(void (^callback)(id, NSError *)) {
-        [preserveStore fetchNodeWithID: DIXRootNodeID options: DIXViewOptionsMake(NO, NO) token: token
-                            completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
-    }];
-    XCTAssertNil(_lastAsyncError);
-    XCTAssertNotNil(preserveRoot);
-    XCTAssertTrue([fm fileExistsAtPath: [preserveURL path]]);
-    NSString *safeCopyPath = [_fixtureRoot stringByAppendingPathComponent: @"safe-store.sqlite"];
-    XCTAssertTrue([fm copyItemAtPath: [preserveURL path] toPath: safeCopyPath error: NULL]);
-    [self closeStore: preserveStore deleteDatabase: NO];
-    XCTAssertTrue([fm fileExistsAtPath: [preserveURL path]]);
-    XCTAssertTrue([fm fileExistsAtPath: [preserveDir path]]);
-    DIXRemoveTempScanDirectory(preserveDir);
-    XCTAssertFalse([fm fileExistsAtPath: [preserveDir path]]);
-
-    DIXScanStore *outsideStore = [[[DIXScanStore alloc] initWithDatabaseURL: [NSURL fileURLWithPath: safeCopyPath]] autorelease];
-    DIXQueryToken *outsideToken = [outsideStore newQueryToken];
+    // A store whose database lives outside any scan root also keeps its files on close.
+    NSString *outsidePath = [_fixtureRoot stringByAppendingPathComponent: @"outside.sqlite"];
+    DIXScanStore *outsideStore = [self scannedStoreWithDatabaseURL: [NSURL fileURLWithPath: outsidePath]
+                                                   usePhysicalSize: NO showPackageContents: NO];
     DIXNodeSnapshot *outsideRoot = [self waitForAsync:^(void (^callback)(id, NSError *)) {
-        [outsideStore fetchNodeWithID: DIXRootNodeID options: DIXViewOptionsMake(NO, NO) token: outsideToken
+        [outsideStore fetchNodeWithID: DIXRootNodeID options: DIXViewOptionsMake(NO, NO) token: token
                            completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
     }];
-    [outsideToken release];
     XCTAssertNil(_lastAsyncError);
     XCTAssertNotNil(outsideRoot);
-    [self closeStore: outsideStore deleteDatabase: YES];
-    XCTAssertTrue([fm fileExistsAtPath: _fixtureRoot]);
-    XCTAssertTrue([fm fileExistsAtPath: safeCopyPath], @"closeAndDelete must not remove non-temp paths");
-    [fm removeItemAtPath: safeCopyPath error: NULL];
-
-    // Dedicated UUID temp directory containing a sibling: remove only our DB
-    // files, leave the sibling and the non-empty directory intact.
-    NSURL *dedicatedURL = [self newDatabaseURL];
-    NSURL *dedicatedDir = [dedicatedURL URLByDeletingLastPathComponent];
-    DIXScanStore *dedicatedStore = [self scannedStoreWithDatabaseURL: dedicatedURL usePhysicalSize: NO showPackageContents: NO];
-    NSString *dedicatedSiblingPath = [[dedicatedDir path] stringByAppendingPathComponent: @"keep-sibling.txt"];
-    XCTAssertTrue(DIXTestWriteFile(dedicatedSiblingPath, [@"keep" dataUsingEncoding: NSUTF8StringEncoding]));
-    [self closeStore: dedicatedStore deleteDatabase: YES];
-    XCTAssertFalse([fm fileExistsAtPath: [dedicatedURL path]]);
-    XCTAssertTrue([fm fileExistsAtPath: dedicatedSiblingPath], @"sibling file in dedicated dir must survive");
-    XCTAssertTrue([fm fileExistsAtPath: [dedicatedDir path]], @"non-empty dedicated dir must survive");
-    [fm removeItemAtPath: dedicatedSiblingPath error: NULL];
-    DIXRemoveTempScanDirectory(dedicatedDir);
-    XCTAssertFalse([fm fileExistsAtPath: [dedicatedDir path]]);
-
-    // Shared/non-UUID parent directly under the app temp scan root: cleanup
-    // removes only our DB file/sidecars and never removes the shared parent or
-    // sibling entries; DIXRemoveTempScanDirectory refuses that directory.
-    NSString *sharedParentPath = [[DIXTempScanRootPath() stringByAppendingPathComponent:
-                                   [NSString stringWithFormat: @"shared-%@", [[NSUUID UUID] UUIDString]]] retain];
-    XCTAssertTrue([fm createDirectoryAtPath: sharedParentPath withIntermediateDirectories: YES attributes: nil error: NULL]);
-    NSURL *sharedDBURL = [NSURL fileURLWithPath: [sharedParentPath stringByAppendingPathComponent: @"shared.sqlite"]];
-    DIXScanStore *sharedStore = [self scannedStoreWithDatabaseURL: sharedDBURL usePhysicalSize: NO showPackageContents: NO];
-    NSString *sharedSiblingPath = [sharedParentPath stringByAppendingPathComponent: @"unrelated.txt"];
-    NSString *sharedSiblingDirPath = [sharedParentPath stringByAppendingPathComponent: @"unrelated-dir"];
-    XCTAssertTrue(DIXTestWriteFile(sharedSiblingPath, [@"keep" dataUsingEncoding: NSUTF8StringEncoding]));
-    XCTAssertTrue([fm createDirectoryAtPath: sharedSiblingDirPath withIntermediateDirectories: YES attributes: nil error: NULL]);
-    DIXNodeSnapshot *sharedRoot = [self waitForAsync:^(void (^callback)(id, NSError *)) {
-        [sharedStore fetchNodeWithID: DIXRootNodeID options: DIXViewOptionsMake(NO, NO) token: token
-                          completion: ^(DIXNodeSnapshot *snapshot, NSError *error) { callback(snapshot, error); }];
-    }];
-    XCTAssertNil(_lastAsyncError);
-    XCTAssertNotNil(sharedRoot);
-    [self closeStore: sharedStore deleteDatabase: YES];
-    XCTAssertFalse([fm fileExistsAtPath: [sharedDBURL path]], @"own DB file should be removed");
-    XCTAssertTrue([fm fileExistsAtPath: sharedSiblingPath], @"unrelated sibling file must survive shared cleanup");
-    XCTAssertTrue([fm fileExistsAtPath: sharedSiblingDirPath], @"unrelated sibling directory must survive shared cleanup");
-    XCTAssertTrue([fm fileExistsAtPath: sharedParentPath], @"shared parent directory must not be removed");
-    DIXRemoveTempScanDirectory([NSURL fileURLWithPath: sharedParentPath isDirectory: YES]);
-    XCTAssertTrue([fm fileExistsAtPath: sharedParentPath], @"helper must refuse non-dedicated shared parent");
-    [fm removeItemAtPath: sharedParentPath error: NULL];
-    [sharedParentPath release];
+    [self closeStore: outsideStore];
+    XCTAssertTrue([fm fileExistsAtPath: outsidePath]);
 
     NSURL *syntheticURL = [self newSyntheticDatabaseWithFolderCount: 1 filesPerFolder: 30000 fileSize: 10];
+    NSURL *syntheticDir = [syntheticURL URLByDeletingLastPathComponent];
     DIXScanStore *queryStore = [[[DIXScanStore alloc] initWithDatabaseURL: syntheticURL] autorelease];
     DIXTestCancelAfterToken *cancelToken = [[[DIXTestCancelAfterToken alloc] initWithCancelAfterChecks: 25] autorelease];
     CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
@@ -2672,8 +2594,9 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertTrue([cancelToken isCancelled]);
     XCTAssertGreaterThanOrEqual([cancelToken checkCount], 25);
     XCTAssertLessThan(elapsed, 5.0);
-    [self closeStore: queryStore deleteDatabase: YES];
-    XCTAssertFalse([fm fileExistsAtPath: [[syntheticURL URLByDeletingLastPathComponent] path]]);
+    [self closeStore: queryStore];
+    XCTAssertTrue([fm fileExistsAtPath: [syntheticURL path]]);
+    XCTAssertTrue([fm fileExistsAtPath: [syntheticDir path]]);
     [token release];
 }
 
@@ -2729,7 +2652,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
         XCTAssertNotEqual(otherNode.weight, wrongOther);
         XCTAssertEqual(snapshot.rootNode.weight, subLogicalSize + freeNode.weight + otherNode.weight);
     }
-    [self closeStore: store deleteDatabase: NO];
+    [self closeStore: store];
     [token release];
 }
 
@@ -2804,7 +2727,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertEqual((unsigned long long)[shownData fileCount], 1ULL);
     XCTAssertEqual([shownData size], 5ULL);
 
-    [self closeStore: store deleteDatabase: NO];
+    [self closeStore: store];
 }
 
 - (void) testStoreInFlightCancellationChildrenKindAndTreeMap
@@ -2827,7 +2750,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertTrue([childrenToken isCancelled]);
     XCTAssertGreaterThanOrEqual([childrenToken checkCount], 8);
     [childrenToken release];
-    [self closeStore: childrenStore deleteDatabase: YES];
+    [self closeStore: childrenStore];
 
     // Kind statistics subtree aggregate cancellation.
     NSURL *kindURL = [self newSyntheticDatabaseWithFolderCount: 1 filesPerFolder: 30000 fileSize: 10];
@@ -2845,7 +2768,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertTrue([kindToken isCancelled]);
     XCTAssertGreaterThanOrEqual([kindToken checkCount], 8);
     [kindToken release];
-    [self closeStore: kindStore deleteDatabase: YES];
+    [self closeStore: kindStore];
 
     // Tree-map snapshot builder cancellation.
     NSURL *treeURL = [self newSyntheticDatabaseWithFolderCount: 100 filesPerFolder: 10 fileSize: 10];
@@ -2864,7 +2787,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertTrue([treeToken isCancelled]);
     XCTAssertGreaterThanOrEqual([treeToken checkCount], 8);
     [treeToken release];
-    [self closeStore: treeStore deleteDatabase: YES];
+    [self closeStore: treeStore];
 }
 
 - (void) testStoreCloseCancelsPendingAndInFlightQueries
@@ -2891,7 +2814,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
         pendingError = [error retain];
         [queryExpectation fulfill];
     }];
-    [pendingStore closeAndDeleteDatabaseWithCompletion: ^{
+    [pendingStore closeWithCompletion: ^{
         pendingCloseOnMain = [NSThread isMainThread];
         [closeExpectation fulfill];
     }];
@@ -2906,8 +2829,8 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertEqual(pendingError.code, DIXScanStoreErrorCancelled);
     XCTAssertTrue([pendingToken isCancelled]);
     XCTAssertLessThan(pendingElapsed, 5.0);
-    XCTAssertFalse([fm fileExistsAtPath: [pendingURL path]]);
-    XCTAssertFalse([fm fileExistsAtPath: [pendingDir path]]);
+    XCTAssertTrue([fm fileExistsAtPath: [pendingURL path]]);
+    XCTAssertTrue([fm fileExistsAtPath: [pendingDir path]]);
     [pendingPage release];
     [pendingError release];
     [pendingToken release];
@@ -2942,8 +2865,8 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertTrue([closeToken isCancelled]);
     XCTAssertGreaterThanOrEqual([closeToken checkCount], 8);
     XCTAssertLessThan(inflightElapsed, 5.0);
-    XCTAssertFalse([fm fileExistsAtPath: [inflightURL path]]);
-    XCTAssertFalse([fm fileExistsAtPath: [inflightDir path]]);
+    XCTAssertTrue([fm fileExistsAtPath: [inflightURL path]]);
+    XCTAssertTrue([fm fileExistsAtPath: [inflightDir path]]);
     [closeToken release];
 }
 
@@ -3003,7 +2926,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertFalse([rootSlashChild displayFolderName] == nil);
 }
 
-- (void) testStoreStagingMergeFailureRollsBackAndCleansStaging
+- (void) testStoreStagingMergeFailureRollsBackAndKeepsStagingFiles
 {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSURL *databaseURL = [self newDatabaseURL];
@@ -3015,13 +2938,8 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertNotNil(subRow);
     DIXNodeID subID = (DIXNodeID)[[subRow objectForKey: @"id"] longLongValue];
 
-    NSError *createError = nil;
-    NSURL *stagingDirectoryURL = DIXCreateTemporaryScanDirectoryURL(&createError);
+    NSURL *stagingDirectoryURL = DIXCreateScanDirectoryURL(NULL);
     XCTAssertNotNil(stagingDirectoryURL);
-    XCTAssertNil(createError);
-    if ( stagingDirectoryURL == nil )
-        return;
-    [_tempScanDirs addObject: stagingDirectoryURL];
     NSURL *badStagingURL = [stagingDirectoryURL URLByAppendingPathComponent: @"bad.sqlite"];
     XCTAssertTrue([[@"not a sqlite database" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: [badStagingURL path] atomically: NO]);
 
@@ -3046,8 +2964,8 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertEqual(_lastAsyncError.code, DIXScanStoreErrorSQL);
     XCTAssertEqual(DIXTestCount(dbPath, @"SELECT COUNT(*) FROM nodes;", nil), nodeCountBefore);
     XCTAssertNotNil(DIXTestFindRow(DIXTestFetchRows(dbPath, @"SELECT id, path FROM nodes;", nil), @"path", subPath));
-    XCTAssertFalse([fm fileExistsAtPath: [badStagingURL path]]);
-    XCTAssertFalse([fm fileExistsAtPath: [stagingDirectoryURL path]]);
+    XCTAssertTrue([fm fileExistsAtPath: [badStagingURL path]]);
+    XCTAssertTrue([fm fileExistsAtPath: [stagingDirectoryURL path]]);
 
     // A missing staging file fails safely without touching live rows.
     NSURL *missingStagingURL = [stagingDirectoryURL URLByAppendingPathComponent: @"missing.sqlite"];
@@ -3069,7 +2987,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertNotNil(_lastAsyncError);
     XCTAssertEqual(DIXTestCount(dbPath, @"SELECT COUNT(*) FROM nodes;", nil), nodeCountBefore);
 
-    [self closeStore: store deleteDatabase: YES];
+    [self closeStore: store];
     [token release];
 }
 
@@ -3219,7 +3137,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertGreaterThan(nextID, maxIDBefore);
     XCTAssertGreaterThanOrEqual(nextID, DIXTestCount(dbPath, @"SELECT COALESCE(MAX(id), 0) FROM nodes;", nil) + 1);
 
-    [self closeStore: store deleteDatabase: YES];
+    [self closeStore: store];
     [token release];
 }
 
@@ -3278,9 +3196,9 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     NSDictionary *subRowAfter = DIXTestFindRow(DIXTestFetchRows(dbPath, @"SELECT id, path FROM nodes;", nil), @"path", subPath);
     XCTAssertNotNil(subRowAfter);
     XCTAssertEqual([[subRowAfter objectForKey: @"id"] longLongValue], oldSubID);
-    XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath: [stagingDirectoryURL path]]);
+    XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath: [stagingDirectoryURL path]]);
 
-    [self closeStore: store deleteDatabase: YES];
+    [self closeStore: store];
 }
 
 - (void)testScanDataPathsHonorEnvOverrides
