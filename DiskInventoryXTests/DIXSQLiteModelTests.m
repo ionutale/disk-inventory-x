@@ -3382,4 +3382,19 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertEqual(DIXSummarizeScanData().scanCount, 0u);
 }
 
+- (void)testStartupCleanupPromptIsSkippedInXCTest
+{
+    XCTAssertTrue(DIXIsRunningUnderXCTest());
+    __block BOOL confirmCalled = NO;
+    NSURL *d = DIXCreateScanDirectoryURL(NULL);
+    NSString *dbPath = [[d URLByAppendingPathComponent: @"scan.sqlite"] path];
+    XCTAssertTrue(DIXTestWriteFile(dbPath, [@"x" dataUsingEncoding: NSUTF8StringEncoding]));
+    DIXHandleStartupCleanupPrompt( ^BOOL(DIXScanDataSummary summary, NSString *root) {
+        confirmCalled = YES;
+        return NO;
+    }, ^{
+    });
+    XCTAssertTrue(confirmCalled);
+}
+
 @end

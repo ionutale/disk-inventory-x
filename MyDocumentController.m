@@ -193,6 +193,10 @@ BOOL g_EnableLogging;
 	//show the drives panel before "applicationDidFinishLaunching" so the panel is visible before the first document is loaded
 	//(e.g. through drag&drop)
 	[[DrivesPanelController sharedController] showPanel];
+
+    // Ask before deleting stored scan databases. Runs before any launch-time
+    // open-document event, so Clean can never hit a scan that is in use.
+    [self promptToCleanStoredScanDatabases];
     
     [ScanSettings installPresetsMenuInMainMenu: [NSApp mainMenu] target: self action: @selector(scanPreset:)];
     [RecentLocations installMenuInMainMenu: [NSApp mainMenu] target: self openAction: @selector(scanPreset:) clearAction: @selector(clearRecentLocations:)];
@@ -205,6 +209,28 @@ BOOL g_EnableLogging;
                                                               forKeyPath: [@"values." stringByAppendingString: EnableLogging]
                                                                  options: 0
                                                                  context: EnableLogging];
+}
+
+- (void) promptToCleanStoredScanDatabases
+{
+    if ( DIXIsRunningUnderXCTest() )
+        return;
+    DIXHandleStartupCleanupPrompt( ^BOOL(DIXScanDataSummary summary, NSString *root) {
+        NSByteCountFormatter *fmt = [[[NSByteCountFormatter alloc] init] autorelease];
+        fmt.countStyle = NSByteCountFormatterCountStyleFile;
+        NSString *size = [fmt stringFromByteCount: (long long)summary.totalBytes];
+        NSString *info = [NSString stringWithFormat:
+            NSLocalizedString(@"%@ of scan data (%lu scan folders) is stored in %@. Keep it so tools such as AI agents can query the latest scan at latest.sqlite, or clean it now.", @""),
+            size, (unsigned long)summary.scanCount, root];
+        NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+        alert.messageText = NSLocalizedString(@"Clean stored scan databases?", @"");
+        alert.informativeText = info;
+        [alert addButtonWithTitle: NSLocalizedString(@"Keep", @"")];
+        [alert addButtonWithTitle: NSLocalizedString(@"Clean", @"")];
+        return [alert runModal] == NSAlertSecondButtonReturn;
+    }, ^{
+        DIXCleanScanDatabases();
+    });
 }
 
 - (void) observeValueForKeyPath: (NSString *) keyPath ofObject: (id) object change: (NSDictionary *) change context: (void *) context
