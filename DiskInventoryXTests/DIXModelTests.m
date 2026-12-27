@@ -8,6 +8,7 @@
 
 #import <XCTest/XCTest.h>
 #import <objc/runtime.h>
+#import <sqlite3.h>
 #include <sys/stat.h>
 #include <stdlib.h>
 #include <fcntl.h>
@@ -104,6 +105,9 @@ static BOOL DIXTestWriteString(NSString *path, NSString *string)
 @interface DIXModelTests : XCTestCase
 {
     NSString *_fixtureRoot;
+    NSString *_sandboxRoot;
+    NSString *_sandboxSupportPath;
+    NSString *_sandboxLegacyPath;
 }
 @end
 
@@ -149,6 +153,15 @@ static BOOL DIXTestWriteString(NSString *path, NSString *string)
 - (void) setUp
 {
     [super setUp];
+    _sandboxRoot = [[NSTemporaryDirectory() stringByAppendingPathComponent:
+                     [NSString stringWithFormat: @"dix-model-sandbox-%@", [[NSUUID UUID] UUIDString]]] retain];
+    _sandboxSupportPath = [[_sandboxRoot stringByAppendingPathComponent: @"support"] retain];
+    _sandboxLegacyPath = [[_sandboxRoot stringByAppendingPathComponent: @"legacy"] retain];
+    NSFileManager *sandboxFM = [NSFileManager defaultManager];
+    [sandboxFM createDirectoryAtPath: _sandboxSupportPath withIntermediateDirectories: YES attributes: nil error: NULL];
+    [sandboxFM createDirectoryAtPath: _sandboxLegacyPath withIntermediateDirectories: YES attributes: nil error: NULL];
+    setenv( "DIX_SCAN_DATA_DIR", [_sandboxSupportPath fileSystemRepresentation], 1 );
+    setenv( "DIX_LEGACY_TEMP_SCAN_ROOT", [_sandboxLegacyPath fileSystemRepresentation], 1 );
     _fixtureRoot = [[self makeFixture] retain];
     DIXClearCancelledOpenFlag();
     g_testCancelLoadingPanel = NO;
@@ -169,6 +182,16 @@ static BOOL DIXTestWriteString(NSString *path, NSString *string)
         [fm removeItemAtPath: _fixtureRoot error: NULL];
     [_fixtureRoot release];
     _fixtureRoot = nil;
+    unsetenv( "DIX_SCAN_DATA_DIR" );
+    unsetenv( "DIX_LEGACY_TEMP_SCAN_ROOT" );
+    if ( _sandboxRoot != nil )
+        [fm removeItemAtPath: _sandboxRoot error: NULL];
+    [_sandboxRoot release];
+    _sandboxRoot = nil;
+    [_sandboxSupportPath release];
+    _sandboxSupportPath = nil;
+    [_sandboxLegacyPath release];
+    _sandboxLegacyPath = nil;
     [super tearDown];
 }
 
@@ -354,7 +377,7 @@ static BOOL DIXTestWriteString(NSString *path, NSString *string)
 
 - (NSArray *) tempScanDirectoryNames
 {
-    NSArray *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath: DIXTempScanRootPath() error: NULL];
+    NSArray *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath: DIXScanStoreRootPath() error: NULL];
     return names != nil ? [names sortedArrayUsingSelector: @selector(compare:)] : @[];
 }
 
@@ -422,7 +445,7 @@ static BOOL DIXTestWriteString(NSString *path, NSString *string)
     chmod([lockedPath fileSystemRepresentation], 0755);
 }
 
-- (void) testDocumentInitialScanCancellationLeavesEmptyAndCleansDB
+- (void) testDocumentInitialScanCancellationLeavesEmptyAndKeepsDB
 {
     NSArray *tempBefore = [self tempScanDirectoryNames];
     DIXClearCancelledOpenFlag();
@@ -448,7 +471,16 @@ static BOOL DIXTestWriteString(NSString *path, NSString *string)
     XCTAssertTrue(scannerIvar != NULL);
     XCTAssertTrue(object_getIvar(doc, progressIvar) == nil);
     XCTAssertTrue(object_getIvar(doc, scannerIvar) == nil);
-    XCTAssertEqualObjects([self tempScanDirectoryNames], tempBefore);
+    NSArray *tempAfter = [self tempScanDirectoryNames];
+    XCTAssertEqual([tempAfter count], [tempBefore count] + 1u);
+    NSMutableSet *beforeSet = [NSMutableSet setWithArray: tempBefore];
+    NSString *newDir = nil;
+    for ( NSString *name in tempAfter )
+        if ( ![beforeSet containsObject: name] )
+            newDir = name;
+    XCTAssertNotNil(newDir);
+    NSString *newDirPath = [DIXScanStoreRootPath() stringByAppendingPathComponent: newDir];
+    XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath: newDirPath]);
 
     [doc release];
 }
@@ -1300,7 +1332,7 @@ static BOOL DIXTestWriteString(NSString *path, NSString *string)
     refreshChange = nil;
 
     // Cancellation preserves all live rows, selection, zoom stack and kind stats,
-    // and removes the staging database directory.
+    // and keeps refresh staging inside the live scan directory (no new scan dir).
     XCTAssertTrue([self writeRelativePath: @"sub/cancelled.txt" contents: @"x"]);
     NSArray *subChildrenBefore = [self fetchAllChildrenOfNodeID: newSub.nodeID doc: doc limit: 10];
     XCTAssertEqual([subChildrenBefore count], 2u);
@@ -1346,6 +1378,10 @@ static BOOL DIXTestWriteString(NSString *path, NSString *string)
         kindSizeAfter += [stat size];
     XCTAssertEqual(kindSizeAfter, kindSizeBefore);
     XCTAssertEqualObjects([self tempScanDirectoryNames], tempBefore);
+    NSURL *liveRefreshDB = [[doc scanStore] databaseURL];
+    NSURL *stagingForRefresh = DIXStagingDatabaseURLForScanDatabaseURL(liveRefreshDB);
+    XCTAssertEqualObjects([[stagingForRefresh path] stringByDeletingLastPathComponent],
+                          [[liveRefreshDB path] stringByDeletingLastPathComponent]);
 
     [rootOld release];
     [subOld release];
@@ -1720,8 +1756,9 @@ static BOOL DIXTestWriteString(NSString *path, NSString *string)
     XCTAssertNil([self fetchNodeAtRelativePath: @"partial/inner/del.txt" doc: doc]);
     XCTAssertNotNil([self fetchNodeAtRelativePath: @"untouched.txt" doc: doc]);
     XCTAssertNotNil([self fetchNodeAtRelativePath: @"failed.txt" doc: doc]);
+    NSURL *partialLiveDB = [[doc scanStore] databaseURL];
 
-    // Cancelled partial refresh leaves rows/notifications unchanged and cleans staging DB.
+    // Cancelled partial refresh leaves rows/notifications unchanged; staging stays inside the scan dir.
     DIXNodeID keepIDBeforeCancel = [[innerChildren objectAtIndex: 0] nodeID];
     XCTAssertTrue([self writeRelativePath: @"partial/inner/cancelled.txt" contents: @"cancel"]);
     NSArray *tempBefore = [self tempScanDirectoryNames];
@@ -1741,6 +1778,9 @@ static BOOL DIXTestWriteString(NSString *path, NSString *string)
     XCTAssertEqual([[innerChildrenAfter objectAtIndex: 0] nodeID], keepIDBeforeCancel);
     XCTAssertNil([self fetchNodeAtRelativePath: @"partial/inner/cancelled.txt" doc: doc]);
     XCTAssertEqualObjects([self tempScanDirectoryNames], tempBefore);
+    NSURL *partialStaging = DIXStagingDatabaseURLForScanDatabaseURL(partialLiveDB);
+    XCTAssertEqualObjects([[partialStaging path] stringByDeletingLastPathComponent],
+                          [[partialLiveDB path] stringByDeletingLastPathComponent]);
 
     [[NSNotificationCenter defaultCenter] removeObserver: observer];
     [partial release];
@@ -1851,7 +1891,7 @@ static BOOL DIXTestWriteString(NSString *path, NSString *string)
     [doc release];
 }
 
-- (void) testDocumentTempDBDeletedOnClose
+- (void) testDocumentScanDBPersistsOnCloseAndDealloc
 {
     NSFileManager *fm = [NSFileManager defaultManager];
     DIXClearCancelledOpenFlag();
@@ -1864,11 +1904,11 @@ static BOOL DIXTestWriteString(NSString *path, NSString *string)
     XCTAssertTrue([fm fileExistsAtPath: [dbDir path]]);
 
     [doc close];
-    XCTAssertTrue([self waitUntilCondition: ^BOOL{ return ![fm fileExistsAtPath: [dbDir path]]; } timeout: 10.0],
-                  @"temp DB directory was not removed on close");
+    XCTAssertTrue([fm fileExistsAtPath: [dbURL path]]);
+    XCTAssertTrue([fm fileExistsAtPath: [dbDir path]]);
     [doc release];
 
-    // A second document (deallocated) must also clean up its own temp DB directory.
+    // A second document (deallocated) also keeps its own scan database.
     DIXClearCancelledOpenFlag();
     FileSystemDoc *second = [[FileSystemDoc alloc] init];
     [self configureLogicalHiddenOptionsForDoc: second];
@@ -1878,13 +1918,102 @@ static BOOL DIXTestWriteString(NSString *path, NSString *string)
     XCTAssertFalse([[secondDir path] isEqualToString: [dbDir path]]);
     XCTAssertTrue([fm fileExistsAtPath: [secondDBURL path]]);
     [second release];
-    XCTAssertTrue([self waitUntilCondition: ^BOOL{ return ![fm fileExistsAtPath: [secondDir path]]; } timeout: 15.0],
-                  @"temp DB directory was not removed on dealloc");
+    XCTAssertTrue([fm fileExistsAtPath: [secondDBURL path]]);
+    XCTAssertTrue([fm fileExistsAtPath: [secondDir path]]);
 
     [dbURL release];
     [dbDir release];
     [secondDBURL release];
     [secondDir release];
+}
+
+- (void) testDocumentInitialScanUpdatesLatestLinkAndIsQueryable
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    FileSystemDoc *doc = [self newScannedDocument];
+    NSURL *dbURL = [[[doc scanStore] databaseURL] retain];
+    NSString *linkPath = [DIXLatestScanDatabaseURL() path];
+    NSDictionary *attrs = [fm attributesOfItemAtPath: linkPath error: NULL];
+    XCTAssertEqualObjects([attrs fileType], NSFileTypeSymbolicLink);
+    NSString *dest = [fm destinationOfSymbolicLinkAtPath: linkPath error: NULL];
+    NSString *dirName = [[dbURL URLByDeletingLastPathComponent] lastPathComponent];
+    NSString *expected = [NSString stringWithFormat: @"scans/%@/%@", dirName, [dbURL lastPathComponent]];
+    XCTAssertEqualObjects(dest, expected);
+
+    sqlite3 *db = NULL;
+    int rc = sqlite3_open_v2([linkPath fileSystemRepresentation], &db, SQLITE_OPEN_READONLY, NULL);
+    XCTAssertEqual(rc, SQLITE_OK);
+    sqlite3_stmt *stmt = NULL;
+    rc = sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM nodes;", -1, &stmt, NULL);
+    XCTAssertEqual(rc, SQLITE_OK);
+    XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW);
+    long long nodeCount = sqlite3_column_int64(stmt, 0);
+    XCTAssertGreaterThan(nodeCount, 0LL);
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+
+    [dbURL release];
+    [doc release];
+}
+
+- (void) testDocumentRescanKeepsPreviousScanDatabase
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    DIXClearCancelledOpenFlag();
+    FileSystemDoc *doc = [[FileSystemDoc alloc] init];
+    [self configureLogicalHiddenOptionsForDoc: doc];
+    XCTAssertTrue([doc readFromFile: _fixtureRoot ofType: nil]);
+    NSURL *firstDB = [[[doc scanStore] databaseURL] retain];
+    XCTAssertTrue([doc readFromFile: _fixtureRoot ofType: nil]);
+    NSURL *secondDB = [[[doc scanStore] databaseURL] retain];
+    XCTAssertNotEqualObjects([firstDB path], [secondDB path]);
+    XCTAssertTrue([fm fileExistsAtPath: [firstDB path]]);
+    NSString *dest = [fm destinationOfSymbolicLinkAtPath: [DIXLatestScanDatabaseURL() path] error: NULL];
+    NSString *expected = [NSString stringWithFormat: @"scans/%@/%@",
+                          [[secondDB URLByDeletingLastPathComponent] lastPathComponent],
+                          [secondDB lastPathComponent]];
+    XCTAssertEqualObjects(dest, expected);
+    [firstDB release];
+    [secondDB release];
+    [doc release];
+}
+
+- (void) testDocumentRefreshUsesStagingInScanDirectoryAndKeepsIt
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    FileSystemDoc *doc = [self newScannedDocument];
+    NSURL *liveDB = [[[doc scanStore] databaseURL] retain];
+    NSArray *dirsBefore = [[self tempScanDirectoryNames] retain];
+
+    XCTestExpectation *first = [self expectationWithDescription: @"refresh 1"];
+    __block BOOL firstChanged = NO;
+    [doc refreshItem: nil completion: ^(BOOL changed) {
+        firstChanged = changed;
+        [first fulfill];
+    }];
+    [self waitForExpectationsWithTimeout: 30.0 handler: nil];
+    XCTAssertTrue(firstChanged);
+    NSURL *staging = DIXStagingDatabaseURLForScanDatabaseURL(liveDB);
+    NSString *expectedStaging = [[[liveDB path] stringByDeletingLastPathComponent] stringByAppendingPathComponent: @"staging.sqlite"];
+    XCTAssertEqualObjects([staging path], expectedStaging);
+    XCTAssertTrue([fm fileExistsAtPath: [staging path]]);
+    XCTAssertEqualObjects([[[doc scanStore] databaseURL] path], [liveDB path]);
+    XCTAssertEqualObjects([self tempScanDirectoryNames], dirsBefore);
+
+    // A second refresh resets and recreates the same staging scratch without a CREATE TABLE error.
+    XCTestExpectation *second = [self expectationWithDescription: @"refresh 2"];
+    __block BOOL secondChanged = NO;
+    [doc refreshItem: nil completion: ^(BOOL changed) {
+        secondChanged = changed;
+        [second fulfill];
+    }];
+    [self waitForExpectationsWithTimeout: 30.0 handler: nil];
+    XCTAssertTrue(secondChanged);
+    XCTAssertTrue([fm fileExistsAtPath: [staging path]]);
+
+    [dirsBefore release];
+    [liveDB release];
+    [doc release];
 }
 
 #pragma mark ----------------- model change tests -------------------

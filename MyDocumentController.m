@@ -188,7 +188,6 @@ BOOL g_EnableLogging;
     //[[OAController sharedController] applicationWillFinishLaunching:notification];
 	
 	DIXRegisterDefaultPreferences();
-	DIXCleanupStaleTempScanDirectories( 24 * 60 * 60 );
 	g_EnableLogging = [[NSUserDefaults standardUserDefaults] boolForKey: EnableLogging];
     
 	//show the drives panel before "applicationDidFinishLaunching" so the panel is visible before the first document is loaded

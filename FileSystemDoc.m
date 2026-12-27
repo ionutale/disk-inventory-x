@@ -590,10 +590,10 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
     }
 
     NSError *tempError = nil;
-    NSURL *tempDirectoryURL = DIXCreateTemporaryScanDirectoryURL(&tempError);
+    NSURL *tempDirectoryURL = DIXCreateScanDirectoryURL(&tempError);
     if ( tempDirectoryURL == nil )
     {
-        LOG( @"readFromFile: unable to create temporary scan directory: %@", tempError );
+        LOG( @"readFromFile: unable to create scan directory: %@", tempError );
         return NO;
     }
     NSURL *databaseURL = [tempDirectoryURL URLByAppendingPathComponent: @"scan.sqlite"];
@@ -607,7 +607,6 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 
     if ( result == nil || result.cancelled )
     {
-        DIXRemoveTempScanDirectory(tempDirectoryURL);
         LOG( @"scan cancelled" );
         g_cancelledOpenFlag = YES;
         return NO;
@@ -615,7 +614,6 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 
     if ( result.failed || result.rootSnapshot == nil || result.databaseURL == nil )
     {
-        DIXRemoveTempScanDirectory(tempDirectoryURL);
         NSRunInformationalAlertPanel( NSLocalizedString( @"The folder's content could not be loaded.", @""),
                                       @"%@", nil, nil, nil,
                                       result.failureReason ?: @"");
@@ -673,6 +671,7 @@ static NSString *DIXShortenPath(NSString *path, NSUInteger maxLength)
 
     [self fetchKindStatisticsWithCompletion: nil];
     [RecentLocations addLocation: folder];
+    DIXUpdateLatestScanDatabaseLink( result.databaseURL );
 
     if ( oldStore != nil && oldStore != newStore )
         [oldStore closeWithCompletion: nil];
@@ -1631,15 +1630,14 @@ static void DIXDocumentDeliverTreeMapCompletion(void (^completion)(DIXTreeMapSna
             return;
         }
 
-        NSError *tempError = nil;
-        NSURL *stagingDirectoryURL = DIXCreateTemporaryScanDirectoryURL(&tempError);
-        if ( stagingDirectoryURL == nil )
+        NSURL *stagingDatabaseURL = DIXStagingDatabaseURLForScanDatabaseURL([[self scanStore] databaseURL]);
+        if ( stagingDatabaseURL == nil )
         {
             if ( completion != nil ) completion(NO);
             [self dix_finishMutation];
             return;
         }
-        NSURL *stagingDatabaseURL = [stagingDirectoryURL URLByAppendingPathComponent: @"staging.sqlite"];
+        DIXResetScratchDatabaseAtURL(stagingDatabaseURL);
         NSWindow *window = [self dix_progressWindow];
         DIXScanResult *result = [self runSQLiteScanOfURL: [NSURL fileURLWithPath: targetSnapshot.path]
                                              databaseURL: stagingDatabaseURL
@@ -1647,21 +1645,18 @@ static void DIXDocumentDeliverTreeMapCompletion(void (^completion)(DIXTreeMapSna
                                            operationMode: LoadingPanelOperationModeRefresh];
         if ( generation != _generation || [token isCancelled] )
         {
-            DIXRemoveTempScanDirectory(stagingDirectoryURL);
             if ( completion != nil ) completion(NO);
             [self dix_finishMutation];
             return;
         }
         if ( result == nil || result.cancelled )
         {
-            DIXRemoveTempScanDirectory(stagingDirectoryURL);
             if ( completion != nil ) completion(NO);
             [self dix_finishMutation];
             return;
         }
         if ( result.failed || result.rootSnapshot == nil )
         {
-            DIXRemoveTempScanDirectory(stagingDirectoryURL);
             [self dix_showRefreshAlertWithMessage: NSLocalizedString(@"The folder's content could not be loaded.", @"")
                                       informative: result.failureReason ?: @""];
             if ( completion != nil ) completion(NO);
@@ -1701,7 +1696,6 @@ static void DIXDocumentDeliverTreeMapCompletion(void (^completion)(DIXTreeMapSna
                                           NSError *mergeError) {
             (void)oldTargetID;
             (void)newTargetID;
-            DIXRemoveTempScanDirectory(stagingDirectoryURL);
             if ( committed )
             {
                 if ( g_dixTestInvalidateGenerationAfterRefreshCommit )

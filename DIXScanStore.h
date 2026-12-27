@@ -198,24 +198,6 @@ BOOL DIXIsRunningUnderXCTest(void);
 BOOL DIXHandleStartupCleanupPrompt(BOOL (^confirm)(DIXScanDataSummary summary, NSString *root),
                                    void (^clean)(void));
 
-// Creates NSTemporaryDirectory()/com.derlien.DiskInventoryX/<UUID>/ and returns
-// its file URL. The directory is only removed by DIXRemoveTempScanDirectory()
-// or the stale-directory cleanup helper, never by the general temp cleaner.
-NSURL *DIXCreateTemporaryScanDirectoryURL(NSError **error);
-
-// Safely removes a scan temp directory created by
-// DIXCreateTemporaryScanDirectoryURL. Ignores nil/missing paths and refuses
-// paths that are not dedicated per-scan UUID directories directly under the
-// application's temp scan root.
-void DIXRemoveTempScanDirectory(NSURL *url);
-
-// Removes scan temp directories under the application's temp scan root whose
-// modification date is older than maximumAge seconds. Returns the removed
-// count. A non-positive maximumAge is treated as a no-op for safety.
-NSUInteger DIXCleanupStaleTempScanDirectories(NSTimeInterval maximumAge);
-
-// Convenience constant building the application temp scan root path.
-NSString *DIXTempScanRootPath(void);
 
 // All operations run on a private serial queue; the SQLite connection is
 // opened lazily on the first operation. Completions are always delivered on

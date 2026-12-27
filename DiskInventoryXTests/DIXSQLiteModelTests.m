@@ -421,7 +421,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
 - (NSURL *) newDatabaseURL
 {
     NSError *error = nil;
-    NSURL *directoryURL = DIXCreateTemporaryScanDirectoryURL(&error);
+    NSURL *directoryURL = DIXCreateScanDirectoryURL(&error);
     XCTAssertNotNil(directoryURL);
     XCTAssertNil(error);
     if ( directoryURL == nil )
@@ -1282,7 +1282,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     DIXSQLiteScanner *warmScanner = [self scannerWithDatabaseURL: warmDB usePhysicalSize: NO showPackageContents: NO];
     DIXScanResult *warmResult = [warmScanner scanWithProgressHandler: nil];
     XCTAssertNotNil(warmResult.rootSnapshot);
-    DIXRemoveTempScanDirectory([warmDB URLByDeletingLastPathComponent]);
+    [fm removeItemAtPath: [[warmDB URLByDeletingLastPathComponent] path] error: NULL];
 
     NSURL *databaseURL = [self newDatabaseURL];
     NSUInteger totalItems = actualFiles + dirs; // root + dirs + files (progress folders excludes root)
@@ -1325,7 +1325,7 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     [result release];
     [scanner release];
     [scanPool drain];
-    DIXRemoveTempScanDirectory([databaseURL URLByDeletingLastPathComponent]);
+    [fm removeItemAtPath: [[databaseURL URLByDeletingLastPathComponent] path] error: NULL];
 }
 
 - (void) testNodeSnapshotEqualityHashAndCopy

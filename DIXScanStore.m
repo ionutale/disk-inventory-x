@@ -103,10 +103,6 @@ NSString *DIXLegacyTempScanRootPath(void)
     return [[tmp stringByAppendingPathComponent: @"com.derlien.DiskInventoryX"] stringByStandardizingPath];
 }
 
-NSString *DIXTempScanRootPath(void)
-{
-    return DIXLegacyTempScanRootPath();
-}
 
 NSURL *DIXLatestScanDatabaseURL(void)
 {
@@ -298,88 +294,6 @@ BOOL DIXHandleStartupCleanupPrompt(BOOL (^confirm)(DIXScanDataSummary summary, N
     return YES;
 }
 
-static BOOL DIXPathIsInsideTempScanRoot(NSString *path)
-{
-    if ( [path length] == 0 )
-        return NO;
-    NSString *root = DIXTempScanRootPath();
-    NSString *standardized = [path stringByStandardizingPath];
-    NSString *prefix = [root stringByAppendingString: @"/"];
-    if ( [standardized length] <= [prefix length] )
-        return NO;
-    return [standardized hasPrefix: prefix];
-}
-
-// Dedicated scan temp directories are direct UUID children of the app temp
-// scan root as created by DIXCreateTemporaryScanDirectoryURL. Nested or
-// shared directories under the same root are never removed.
-static BOOL DIXPathIsDedicatedTempScanDirectory(NSString *path)
-{
-    if ( [path length] == 0 )
-        return NO;
-    NSString *root = DIXTempScanRootPath();
-    NSString *standardized = [path stringByStandardizingPath];
-    NSString *parent = [standardized stringByDeletingLastPathComponent];
-    if ( ![parent isEqualToString: root] )
-        return NO;
-    NSString *name = [standardized lastPathComponent];
-    if ( [name length] == 0 )
-        return NO;
-    NSUUID *uuid = [[[NSUUID alloc] initWithUUIDString: name] autorelease];
-    return uuid != nil;
-}
-
-NSURL *DIXCreateTemporaryScanDirectoryURL(NSError **error)
-{
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *root = DIXTempScanRootPath();
-    if ( ![[NSFileManager defaultManager] fileExistsAtPath: root] )
-    {
-        if ( ![fm createDirectoryAtPath: root withIntermediateDirectories: YES attributes: nil error: error] )
-            return nil;
-    }
-    NSString *directoryPath = [root stringByAppendingPathComponent: [[NSUUID UUID] UUIDString]];
-    if ( ![fm createDirectoryAtPath: directoryPath withIntermediateDirectories: YES attributes: nil error: error] )
-        return nil;
-    return [NSURL fileURLWithPath: directoryPath isDirectory: YES];
-}
-
-void DIXRemoveTempScanDirectory(NSURL *url)
-{
-    if ( url == nil || ![url isFileURL] )
-        return;
-    NSString *path = [[url path] stringByStandardizingPath];
-    if ( !DIXPathIsDedicatedTempScanDirectory(path) )
-        return;
-    [[NSFileManager defaultManager] removeItemAtPath: path error: NULL];
-}
-
-NSUInteger DIXCleanupStaleTempScanDirectories(NSTimeInterval maximumAge)
-{
-    if ( maximumAge <= 0.0 )
-        return 0;
-    NSString *root = DIXTempScanRootPath();
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray *names = [fm contentsOfDirectoryAtPath: root error: NULL];
-    NSUInteger removed = 0;
-    NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow: -maximumAge];
-    for ( NSString *name in names )
-    {
-        NSString *path = [root stringByAppendingPathComponent: name];
-        NSDictionary *attributes = [fm attributesOfItemAtPath: path error: NULL];
-        if ( ![[attributes fileType] isEqualToString: NSFileTypeDirectory] )
-            continue;
-        NSDate *modificationDate = [attributes fileModificationDate];
-        if ( modificationDate != nil && [modificationDate compare: cutoff] == NSOrderedAscending )
-        {
-            NSURL *url = [NSURL fileURLWithPath: path isDirectory: YES];
-            DIXRemoveTempScanDirectory(url);
-            if ( ![fm fileExistsAtPath: path] )
-                removed++;
-        }
-    }
-    return removed;
-}
 
 #pragma mark -----------------query token/page-----------------------
 
