@@ -12,6 +12,9 @@
 #import <sqlite3.h>
 #import <dispatch/dispatch.h>
 #import <string.h>
+#import <stdlib.h>
+#import <unistd.h>
+#import <sys/stat.h>
 
 NSString * const DIXScanStoreErrorDomain = @"DIXScanStoreErrorDomain";
 
@@ -72,127 +75,273 @@ NSString * const DIXScanSchemaV1SQL =
     @"    path TEXT NOT NULL\n"
     @");\n";
 
-NSString *DIXTempScanRootPath(void)
+NSString *DIXScanDataRootPath(void)
 {
+    const char *override = getenv( "DIX_SCAN_DATA_DIR" );
+    if ( override != NULL && override[0] != '\0' )
+        return [[NSString stringWithUTF8String: override] stringByStandardizingPath];
+    NSArray *paths = NSSearchPathForDirectoriesInDomains( NSApplicationSupportDirectory, NSUserDomainMask, YES );
+    NSString *support = [paths firstObject];
+    if ( [support length] == 0 )
+        support = [NSHomeDirectory() stringByAppendingPathComponent: @"Library/Application Support"];
+    return [[support stringByAppendingPathComponent: @"com.derlien.DiskInventoryX"] stringByStandardizingPath];
+}
+
+NSString *DIXScanStoreRootPath(void)
+{
+    return [DIXScanDataRootPath() stringByAppendingPathComponent: @"scans"];
+}
+
+NSString *DIXLegacyTempScanRootPath(void)
+{
+    const char *override = getenv( "DIX_LEGACY_TEMP_SCAN_ROOT" );
+    if ( override != NULL && override[0] != '\0' )
+        return [[NSString stringWithUTF8String: override] stringByStandardizingPath];
     NSString *tmp = NSTemporaryDirectory();
     if ( [tmp length] == 0 )
         tmp = @"/tmp";
     return [[tmp stringByAppendingPathComponent: @"com.derlien.DiskInventoryX"] stringByStandardizingPath];
 }
 
-static BOOL DIXPathIsInsideTempScanRoot(NSString *path)
+
+NSURL *DIXLatestScanDatabaseURL(void)
 {
-    if ( [path length] == 0 )
-        return NO;
-    NSString *root = DIXTempScanRootPath();
-    NSString *standardized = [path stringByStandardizingPath];
-    NSString *prefix = [root stringByAppendingString: @"/"];
-    if ( [standardized length] <= [prefix length] )
-        return NO;
-    return [standardized hasPrefix: prefix];
+    return [NSURL fileURLWithPath: [DIXScanDataRootPath() stringByAppendingPathComponent: @"latest.sqlite"]];
 }
 
-// Dedicated scan temp directories are direct UUID children of the app temp
-// scan root as created by DIXCreateTemporaryScanDirectoryURL. Nested or
-// shared directories under the same root are never removed.
-static BOOL DIXPathIsDedicatedTempScanDirectory(NSString *path)
+// True only for a real directory; symlinks (even to directories) and missing
+// paths are rejected so cleanup and reset never follow a link out of our roots.
+static BOOL DIXPathIsRealDirectory(NSString *path)
 {
-    if ( [path length] == 0 )
+    struct stat st;
+    if ( path == nil || [path length] == 0 )
         return NO;
-    NSString *root = DIXTempScanRootPath();
-    NSString *standardized = [path stringByStandardizingPath];
-    NSString *parent = [standardized stringByDeletingLastPathComponent];
-    if ( ![parent isEqualToString: root] )
-        return NO;
-    NSString *name = [standardized lastPathComponent];
-    if ( [name length] == 0 )
-        return NO;
-    NSUUID *uuid = [[[NSUUID alloc] initWithUUIDString: name] autorelease];
-    return uuid != nil;
+    return lstat( [path fileSystemRepresentation], &st ) == 0 && S_ISDIR( st.st_mode );
 }
 
-NSURL *DIXCreateTemporaryScanDirectoryURL(NSError **error)
+static NSString *DIXNewScanDirectoryName(void)
+{
+    static NSDateFormatter *formatter = nil;
+    if ( formatter == nil )
+    {
+        formatter = [[NSDateFormatter alloc] init];
+        [formatter setLocale: [[[NSLocale alloc] initWithLocaleIdentifier: @"en_US_POSIX"] autorelease]];
+        [formatter setTimeZone: [NSTimeZone localTimeZone]];
+        [formatter setDateFormat: @"yyyyMMdd-HHmmss"];
+    }
+    NSString *stamp = [formatter stringFromDate: [NSDate date]];
+    NSString *uuid = [[[NSUUID UUID] UUIDString] stringByReplacingOccurrencesOfString: @"-" withString: @""];
+    NSString *hex = [[uuid substringToIndex: 8] lowercaseString];
+    return [NSString stringWithFormat: @"%@-%@", stamp, hex];
+}
+
+NSURL *DIXCreateScanDirectoryURL(NSError **error)
 {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *root = DIXTempScanRootPath();
-    if ( ![[NSFileManager defaultManager] fileExistsAtPath: root] )
+    NSString *root = DIXScanDataRootPath();
+    NSString *scans = DIXScanStoreRootPath();
+    struct stat st;
+    if ( lstat( [root fileSystemRepresentation], &st ) == 0 )
     {
-        if ( ![fm createDirectoryAtPath: root withIntermediateDirectories: YES attributes: nil error: error] )
+        if ( !S_ISDIR( st.st_mode ) )
             return nil;
     }
-    NSString *directoryPath = [root stringByAppendingPathComponent: [[NSUUID UUID] UUIDString]];
+    else if ( ![fm createDirectoryAtPath: root withIntermediateDirectories: YES attributes: nil error: error] )
+        return nil;
+    if ( lstat( [scans fileSystemRepresentation], &st ) == 0 )
+    {
+        if ( !S_ISDIR( st.st_mode ) )
+            return nil;
+    }
+    else if ( ![fm createDirectoryAtPath: scans withIntermediateDirectories: YES attributes: nil error: error] )
+        return nil;
+    NSString *directoryPath = [scans stringByAppendingPathComponent: DIXNewScanDirectoryName()];
+    if ( [fm fileExistsAtPath: directoryPath] )
+        directoryPath = [scans stringByAppendingPathComponent: DIXNewScanDirectoryName()];
     if ( ![fm createDirectoryAtPath: directoryPath withIntermediateDirectories: YES attributes: nil error: error] )
         return nil;
     return [NSURL fileURLWithPath: directoryPath isDirectory: YES];
 }
 
-void DIXRemoveTempScanDirectory(NSURL *url)
-{
-    if ( url == nil || ![url isFileURL] )
-        return;
-    NSString *path = [[url path] stringByStandardizingPath];
-    if ( !DIXPathIsDedicatedTempScanDirectory(path) )
-        return;
-    [[NSFileManager defaultManager] removeItemAtPath: path error: NULL];
-}
-
-// Removes only this database's file and SQLite sidecars when they live inside
-// the application temp scan root, then removes the parent directory only if it
-// is a dedicated per-scan UUID directory and is now empty. Shared parent
-// directories, sibling files and non-temp paths are always left untouched.
-static void DIXRemoveScanDatabaseFilesInTempRoot(NSURL *databaseURL)
+void DIXUpdateLatestScanDatabaseLink(NSURL *databaseURL)
 {
     if ( databaseURL == nil || ![databaseURL isFileURL] )
         return;
-    NSString *databasePath = [[databaseURL path] stringByStandardizingPath];
-    if ( !DIXPathIsInsideTempScanRoot(databasePath) )
+    NSString *scans = DIXScanStoreRootPath();
+    NSString *dbPath = [[databaseURL path] stringByStandardizingPath];
+    NSString *prefix = [scans stringByAppendingString: @"/"];
+    if ( ![dbPath hasPrefix: prefix] )
         return;
+    NSString *relative = [dbPath substringFromIndex: [prefix length]];
+    NSArray *parts = [relative pathComponents];
+    if ( [parts count] != 2 )
+        return;
+    NSString *dbDir = [dbPath stringByDeletingLastPathComponent];
+    if ( !DIXPathIsRealDirectory( scans ) || !DIXPathIsRealDirectory( dbDir ) )
+        return;
+    NSString *target = [@"scans" stringByAppendingPathComponent: relative];
     NSFileManager *fm = [NSFileManager defaultManager];
-    BOOL isDirectory = NO;
-    if ( [fm fileExistsAtPath: databasePath isDirectory: &isDirectory] && !isDirectory )
-        [fm removeItemAtPath: databasePath error: NULL];
-    NSArray *sidecarSuffixes = @[ @"-wal", @"-shm", @"-journal" ];
-    for ( NSString *suffix in sidecarSuffixes )
+    NSString *root = DIXScanDataRootPath();
+    struct stat st;
+    if ( lstat( [root fileSystemRepresentation], &st ) == 0 )
     {
-        NSString *sidecarPath = [databasePath stringByAppendingString: suffix];
-        if ( [fm fileExistsAtPath: sidecarPath isDirectory: &isDirectory] && !isDirectory )
-            [fm removeItemAtPath: sidecarPath error: NULL];
+        if ( !S_ISDIR( st.st_mode ) )
+            return;
     }
-    NSURL *parentURL = [databaseURL URLByDeletingLastPathComponent];
-    NSString *parentPath = [[parentURL path] stringByStandardizingPath];
-    if ( !DIXPathIsDedicatedTempScanDirectory(parentPath) )
+    else if ( ![fm createDirectoryAtPath: root withIntermediateDirectories: YES attributes: nil error: NULL] )
         return;
-    NSArray *remaining = [fm contentsOfDirectoryAtPath: parentPath error: NULL];
-    if ( remaining != nil && [remaining count] == 0 )
-        DIXRemoveTempScanDirectory(parentURL);
+    NSString *tempPath = [root stringByAppendingPathComponent:
+                          [NSString stringWithFormat: @".latest.%@", [[NSUUID UUID] UUIDString]]];
+    if ( symlink( [target fileSystemRepresentation], [tempPath fileSystemRepresentation] ) != 0 )
+        return;
+    NSString *linkPath = [DIXLatestScanDatabaseURL() path];
+    if ( rename( [tempPath fileSystemRepresentation], [linkPath fileSystemRepresentation] ) != 0 )
+        unlink( [tempPath fileSystemRepresentation] );
 }
 
-NSUInteger DIXCleanupStaleTempScanDirectories(NSTimeInterval maximumAge)
+NSURL *DIXStagingDatabaseURLForScanDatabaseURL(NSURL *liveDatabaseURL)
 {
-    if ( maximumAge <= 0.0 )
-        return 0;
-    NSString *root = DIXTempScanRootPath();
+    if ( liveDatabaseURL == nil || ![liveDatabaseURL isFileURL] )
+        return nil;
+    return [[liveDatabaseURL URLByDeletingLastPathComponent] URLByAppendingPathComponent: @"staging.sqlite"];
+}
+
+void DIXResetScratchDatabaseAtURL(NSURL *stagingURL)
+{
+    if ( stagingURL == nil || ![stagingURL isFileURL] )
+        return;
+    NSString *path = [[stagingURL path] stringByStandardizingPath];
+    NSString *parent = [path stringByDeletingLastPathComponent];
+    NSString *scans = DIXScanStoreRootPath();
+    if ( !DIXPathIsRealDirectory( scans ) || !DIXPathIsRealDirectory( parent ) )
+        return;
+    if ( ![[parent stringByDeletingLastPathComponent] isEqualToString: scans] )
+        return;
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray *names = [fm contentsOfDirectoryAtPath: root error: NULL];
-    NSUInteger removed = 0;
-    NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow: -maximumAge];
-    for ( NSString *name in names )
+    NSArray *candidates = @[ path, [path stringByAppendingString: @"-wal"],
+                             [path stringByAppendingString: @"-shm"],
+                             [path stringByAppendingString: @"-journal"] ];
+    for ( NSString *candidate in candidates )
     {
-        NSString *path = [root stringByAppendingPathComponent: name];
-        NSDictionary *attributes = [fm attributesOfItemAtPath: path error: NULL];
-        if ( ![[attributes fileType] isEqualToString: NSFileTypeDirectory] )
-            continue;
-        NSDate *modificationDate = [attributes fileModificationDate];
-        if ( modificationDate != nil && [modificationDate compare: cutoff] == NSOrderedAscending )
+        struct stat st;
+        if ( lstat( [candidate fileSystemRepresentation], &st ) == 0 &&
+             (S_ISREG( st.st_mode ) || S_ISLNK( st.st_mode )) )
+            [fm removeItemAtPath: candidate error: NULL];
+    }
+}
+
+static void DIXAccumulateScanBytes(NSString *path, unsigned long long *bytesOut)
+{
+    struct stat st;
+    if ( lstat( [path fileSystemRepresentation], &st ) != 0 )
+        return;
+    if ( S_ISREG( st.st_mode ) )
+    {
+        unsigned long long bytes = (unsigned long long)st.st_blocks * 512ULL;
+        if ( bytes == 0 )
+            bytes = (unsigned long long)st.st_size;
+        *bytesOut += bytes;
+        return;
+    }
+    if ( !S_ISDIR( st.st_mode ) )
+        return;
+    NSArray *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath: path error: NULL];
+    for ( NSString *name in entries )
+        DIXAccumulateScanBytes( [path stringByAppendingPathComponent: name], bytesOut );
+}
+
+DIXScanDataSummary DIXSummarizeScanData(void)
+{
+    DIXScanDataSummary summary = { 0, 0 };
+    NSString *scans = DIXScanStoreRootPath();
+    if ( DIXPathIsRealDirectory( scans ) )
+    {
+        NSArray *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath: scans error: NULL];
+        for ( NSString *name in entries )
         {
-            NSURL *url = [NSURL fileURLWithPath: path isDirectory: YES];
-            DIXRemoveTempScanDirectory(url);
-            if ( ![fm fileExistsAtPath: path] )
-                removed++;
+            NSString *path = [scans stringByAppendingPathComponent: name];
+            struct stat st;
+            if ( lstat( [path fileSystemRepresentation], &st ) == 0 && S_ISDIR( st.st_mode ) )
+                summary.scanCount++;
+        }
+        DIXAccumulateScanBytes( scans, &summary.totalBytes );
+    }
+    NSString *legacy = DIXLegacyTempScanRootPath();
+    if ( DIXPathIsRealDirectory( legacy ) )
+    {
+        NSArray *legacyEntries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath: legacy error: NULL];
+        for ( NSString *name in legacyEntries )
+        {
+            NSUUID *uuid = [[[NSUUID alloc] initWithUUIDString: name] autorelease];
+            if ( uuid == nil )
+                continue;
+            DIXAccumulateScanBytes( [legacy stringByAppendingPathComponent: name], &summary.totalBytes );
         }
     }
-    return removed;
+    return summary;
 }
+
+void DIXCleanScanDatabases(void)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *scans = DIXScanStoreRootPath();
+    if ( DIXPathIsRealDirectory( scans ) )
+    {
+        NSArray *entries = [fm contentsOfDirectoryAtPath: scans error: NULL];
+        for ( NSString *name in entries )
+            [fm removeItemAtPath: [scans stringByAppendingPathComponent: name] error: NULL];
+    }
+
+    if ( DIXPathIsRealDirectory( DIXScanDataRootPath() ) )
+    {
+        NSString *latest = [DIXLatestScanDatabaseURL() path];
+        struct stat lst;
+        if ( lstat( [latest fileSystemRepresentation], &lst ) == 0 &&
+             (S_ISLNK( lst.st_mode ) || S_ISREG( lst.st_mode )) )
+            [fm removeItemAtPath: latest error: NULL];
+    }
+
+    NSString *legacy = DIXLegacyTempScanRootPath();
+    if ( DIXPathIsRealDirectory( legacy ) )
+    {
+        NSArray *legacyEntries = [fm contentsOfDirectoryAtPath: legacy error: NULL];
+        for ( NSString *name in legacyEntries )
+        {
+            NSUUID *uuid = [[[NSUUID alloc] initWithUUIDString: name] autorelease];
+            if ( uuid == nil )
+                continue;
+            [fm removeItemAtPath: [legacy stringByAppendingPathComponent: name] error: NULL];
+        }
+        NSArray *remaining = [fm contentsOfDirectoryAtPath: legacy error: NULL];
+        if ( [remaining count] == 0 )
+            rmdir( [legacy fileSystemRepresentation] );
+    }
+}
+
+BOOL DIXIsRunningUnderXCTest(void)
+{
+    return getenv( "XCTestConfigurationFilePath" ) != NULL || NSClassFromString( @"XCTestCase" ) != nil;
+}
+
+BOOL DIXCleanupPromptEscapeKey(NSInteger keyCode)
+{
+    return keyCode == 53;
+}
+
+BOOL DIXHandleStartupCleanupPrompt(BOOL (^confirm)(DIXScanDataSummary summary, NSString *root), void (^clean)(void))
+{
+    DIXScanDataSummary summary = DIXSummarizeScanData();
+    if ( summary.scanCount == 0 && summary.totalBytes == 0 )
+        return NO;
+    if ( confirm == nil )
+        return NO;
+    if ( !confirm( summary, DIXScanDataRootPath() ) )
+        return YES;
+    if ( clean != nil )
+        clean();
+    return YES;
+}
+
 
 #pragma mark -----------------query token/page-----------------------
 
@@ -1061,7 +1210,7 @@ static DIXNodeSnapshot *DIXStoreSnapshotByPathUnchecked(sqlite3 *db, NSString *p
     NSMutableDictionary *_statementCache;
     NSMutableArray *_statementOrder;
 }
-- (void)closeAndDelete:(BOOL)deleteDatabase completion:(void (^)(void))completion;
+- (void)closeWithCompletion: (void (^)(void)) completion;
 - (void)requestCloseForPendingOperations;
 - (void)registerActiveToken:(DIXQueryToken *)token;
 - (void)unregisterActiveToken:(DIXQueryToken *)token;
@@ -4035,8 +4184,8 @@ cleanup:
             if ( !merged )
                 committed = NO;
         }
-        if ( stagingURL != nil )
-            DIXRemoveScanDatabaseFilesInTempRoot(stagingURL);
+        // Staging files are left in place; the next refresh resets its scratch
+        // staging.sqlite and startup Clean removes stored scan directories.
         // Never rewrite a committed result into cancelled/nil after COMMIT.
         if ( !committed && ![self isClosedError: error] && [self isTokenOrCloseCancelled: token] )
         {
@@ -4205,43 +4354,7 @@ cleanup:
 
 - (void) closeWithCompletion: (void (^)(void)) completion
 {
-    [self closeAndDelete: NO completion: completion];
-}
-
-- (void) closeAndDeleteDatabaseWithCompletion: (void (^)(void)) completion
-{
-    [self closeAndDelete: YES completion: completion];
-}
-
-- (void) closeAndDeleteDatabaseSynchronously
-{
     [self requestCloseForPendingOperations];
-    NSURL *databaseURL = [_databaseURL retain];
-    dispatch_sync(_queue, ^{
-        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-        if ( !_closed )
-        {
-            if ( _db != NULL )
-                sqlite3_progress_handler(_db, 0, NULL, NULL);
-            [self finalizeCachedStatements];
-            if ( _db != NULL )
-            {
-                sqlite3_close_v2(_db);
-                _db = NULL;
-            }
-            _closed = YES;
-        }
-        if ( databaseURL != nil )
-            DIXRemoveScanDatabaseFilesInTempRoot(databaseURL);
-        [databaseURL release];
-        [pool drain];
-    });
-}
-
-- (void) closeAndDelete: (BOOL) deleteDatabase completion: (void (^)(void)) completion
-{
-    [self requestCloseForPendingOperations];
-    NSURL *databaseURL = [_databaseURL retain];
     dispatch_async(_queue, ^{
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         if ( !_closed )
@@ -4256,13 +4369,31 @@ cleanup:
             }
             _closed = YES;
         }
-        if ( deleteDatabase && databaseURL != nil )
-            DIXRemoveScanDatabaseFilesInTempRoot(databaseURL);
         dispatch_async(dispatch_get_main_queue(), ^{
             if ( completion != nil )
                 completion();
         });
-        [databaseURL release];
+        [pool drain];
+    });
+}
+
+- (void) closeSynchronously
+{
+    [self requestCloseForPendingOperations];
+    dispatch_sync(_queue, ^{
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        if ( !_closed )
+        {
+            if ( _db != NULL )
+                sqlite3_progress_handler(_db, 0, NULL, NULL);
+            [self finalizeCachedStatements];
+            if ( _db != NULL )
+            {
+                sqlite3_close_v2(_db);
+                _db = NULL;
+            }
+            _closed = YES;
+        }
         [pool drain];
     });
 }

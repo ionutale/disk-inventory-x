@@ -145,24 +145,63 @@ typedef void (^DIXTrashMutationCompletion)(NSArray<DIXModelChange *> *changes,
 extern const NSInteger DIXScanSchemaVersion;
 extern NSString * const DIXScanSchemaV1SQL;
 
-// Creates NSTemporaryDirectory()/com.derlien.DiskInventoryX/<UUID>/ and returns
-// its file URL. The directory is only removed by DIXRemoveTempScanDirectory()
-// or the stale-directory cleanup helper, never by the general temp cleaner.
-NSURL *DIXCreateTemporaryScanDirectoryURL(NSError **error);
+// Root of the app's persistent scan data (Application Support by default,
+// overridable with DIX_SCAN_DATA_DIR for tests and automation).
+NSString *DIXScanDataRootPath(void);
 
-// Safely removes a scan temp directory created by
-// DIXCreateTemporaryScanDirectoryURL. Ignores nil/missing paths and refuses
-// paths that are not dedicated per-scan UUID directories directly under the
-// application's temp scan root.
-void DIXRemoveTempScanDirectory(NSURL *url);
+// Directory holding one subdirectory per stored scan: <data root>/scans.
+NSString *DIXScanStoreRootPath(void);
 
-// Removes scan temp directories under the application's temp scan root whose
-// modification date is older than maximumAge seconds. Returns the removed
-// count. A non-positive maximumAge is treated as a no-op for safety.
-NSUInteger DIXCleanupStaleTempScanDirectories(NSTimeInterval maximumAge);
+// Legacy temp scan root used by older builds (NSTemporaryDirectory()/
+// com.derlien.DiskInventoryX, overridable with DIX_LEGACY_TEMP_SCAN_ROOT).
+NSString *DIXLegacyTempScanRootPath(void);
 
-// Convenience constant building the application temp scan root path.
-NSString *DIXTempScanRootPath(void);
+// Fixed path of the relative symlink pointing at the newest completed scan DB.
+NSURL *DIXLatestScanDatabaseURL(void);
+
+// Creates <scans root>/<yyyyMMdd-HHmmss>-<8 hex>/ and returns its file URL.
+NSURL *DIXCreateScanDirectoryURL(NSError **error);
+
+// Atomically points latest.sqlite at databaseURL (which must live under the
+// scans root). The link target is relative: scans/<id>/<file>.
+void DIXUpdateLatestScanDatabaseLink(NSURL *databaseURL);
+
+// Refresh scratch next to the live scan database: <live scan dir>/staging.sqlite.
+NSURL *DIXStagingDatabaseURLForScanDatabaseURL(NSURL *liveDatabaseURL);
+
+// Removes staging.sqlite and its -wal/-shm/-journal sidecars inside a stored
+// scan directory. Never touches scan.sqlite or anything outside the scans root.
+void DIXResetScratchDatabaseAtURL(NSURL *stagingURL);
+
+// Summary shown by the startup Clean/Keep prompt: scanCount is the number of
+// immediate directories under the scans root; totalBytes is the on-disk
+// allocated size of regular files under the scans root plus the legacy temp
+// scan root (symlinks are not followed or counted).
+typedef struct
+{
+    NSUInteger scanCount;
+    unsigned long long totalBytes;
+} DIXScanDataSummary;
+
+DIXScanDataSummary DIXSummarizeScanData(void);
+
+// Removes all stored scan data and the latest.sqlite link, plus legacy UUID
+// temp scan directories. Call only after the user confirms the startup prompt.
+void DIXCleanScanDatabases(void);
+
+// True when running inside an XCTest process.
+BOOL DIXIsRunningUnderXCTest(void);
+
+// Shows the decision flow behind the startup prompt: returns NO without
+// calling confirm when there is nothing to clean; otherwise asks confirm and
+// calls clean only when confirm returns YES.
+BOOL DIXHandleStartupCleanupPrompt(BOOL (^confirm)(DIXScanDataSummary summary, NSString *root),
+                                   void (^clean)(void));
+
+// True for the Escape key code (53): the startup Clean/Keep prompt treats
+// Escape as Keep, never Clean.
+BOOL DIXCleanupPromptEscapeKey(NSInteger keyCode);
+
 
 // All operations run on a private serial queue; the SQLite connection is
 // opened lazily on the first operation. Completions are always delivered on
@@ -238,10 +277,10 @@ NSString *DIXTempScanRootPath(void);
 - (void)fetchScanErrorsWithCompletion: (void (^)(NSArray<DIXScanErrorEntry *> *errors, NSError *error)) completion;
 - (void)fetchSkippedPathsWithCompletion: (void (^)(NSArray<NSString *> *paths, NSError *error)) completion;
 
-// Synchronously cancels pending operations, closes the connection on the
-// store queue, and deletes the temp database files/directory. Used by document
-// close so cleanup completes before app termination exits the process.
-- (void)closeAndDeleteDatabaseSynchronously;
+// Synchronously cancels pending operations and closes the connection on the
+// store queue. Never deletes database files. Used by document close so the
+// close completes before app termination exits the process.
+- (void)closeSynchronously;
 
 // Atomically merges a staging scan database (fresh scan of a refreshed
 // target) into the live database. Subfolder replacement deletes the old
@@ -291,11 +330,8 @@ NSString *DIXTempScanRootPath(void);
                            completion: (DIXTrashMutationCompletion) completion;
 
 // Cancels queued/in-flight operations, drains the serial queue and closes the
-// connection. Close-and-delete only removes this database's files (and its
-// dedicated UUID temp directory when empty) under the app temp scan root;
-// paths outside that root and shared/non-dedicated parent directories are
-// never removed.
+// connection. Never deletes database files; stored scan databases persist
+// until the user chooses Clean at startup.
 - (void)closeWithCompletion: (void (^)(void)) completion;
-- (void)closeAndDeleteDatabaseWithCompletion: (void (^)(void)) completion;
 
 @end
