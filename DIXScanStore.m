@@ -14,6 +14,7 @@
 #import <string.h>
 #import <stdlib.h>
 #import <unistd.h>
+#import <sys/stat.h>
 
 NSString * const DIXScanStoreErrorDomain = @"DIXScanStoreErrorDomain";
 
@@ -201,6 +202,100 @@ void DIXResetScratchDatabaseAtURL(NSURL *stagingURL)
         if ( attributes != nil && ![[attributes fileType] isEqualToString: NSFileTypeDirectory] )
             [fm removeItemAtPath: candidate error: NULL];
     }
+}
+
+static void DIXAccumulateScanBytes(NSString *path, unsigned long long *bytesOut)
+{
+    struct stat st;
+    if ( lstat( [path fileSystemRepresentation], &st ) != 0 )
+        return;
+    if ( S_ISREG( st.st_mode ) )
+    {
+        unsigned long long bytes = (unsigned long long)st.st_blocks * 512ULL;
+        if ( bytes == 0 )
+            bytes = (unsigned long long)st.st_size;
+        *bytesOut += bytes;
+        return;
+    }
+    if ( !S_ISDIR( st.st_mode ) )
+        return;
+    NSArray *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath: path error: NULL];
+    for ( NSString *name in entries )
+        DIXAccumulateScanBytes( [path stringByAppendingPathComponent: name], bytesOut );
+}
+
+DIXScanDataSummary DIXSummarizeScanData(void)
+{
+    DIXScanDataSummary summary = { 0, 0 };
+    NSString *scans = DIXScanStoreRootPath();
+    NSArray *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath: scans error: NULL];
+    for ( NSString *name in entries )
+    {
+        NSString *path = [scans stringByAppendingPathComponent: name];
+        struct stat st;
+        if ( lstat( [path fileSystemRepresentation], &st ) == 0 && S_ISDIR( st.st_mode ) )
+            summary.scanCount++;
+    }
+    DIXAccumulateScanBytes( scans, &summary.totalBytes );
+    NSString *legacy = DIXLegacyTempScanRootPath();
+    NSArray *legacyEntries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath: legacy error: NULL];
+    for ( NSString *name in legacyEntries )
+    {
+        NSUUID *uuid = [[[NSUUID alloc] initWithUUIDString: name] autorelease];
+        if ( uuid == nil )
+            continue;
+        DIXAccumulateScanBytes( [legacy stringByAppendingPathComponent: name], &summary.totalBytes );
+    }
+    return summary;
+}
+
+void DIXCleanScanDatabases(void)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *scans = DIXScanStoreRootPath();
+    NSArray *entries = [fm contentsOfDirectoryAtPath: scans error: NULL];
+    for ( NSString *name in entries )
+        [fm removeItemAtPath: [scans stringByAppendingPathComponent: name] error: NULL];
+
+    NSString *latest = [DIXLatestScanDatabaseURL() path];
+    struct stat st;
+    if ( lstat( [latest fileSystemRepresentation], &st ) == 0 )
+        [fm removeItemAtPath: latest error: NULL];
+
+    NSString *legacy = DIXLegacyTempScanRootPath();
+    NSArray *legacyEntries = [fm contentsOfDirectoryAtPath: legacy error: NULL];
+    for ( NSString *name in legacyEntries )
+    {
+        NSUUID *uuid = [[[NSUUID alloc] initWithUUIDString: name] autorelease];
+        if ( uuid == nil )
+            continue;
+        [fm removeItemAtPath: [legacy stringByAppendingPathComponent: name] error: NULL];
+    }
+    if ( lstat( [legacy fileSystemRepresentation], &st ) == 0 && S_ISDIR( st.st_mode ) )
+    {
+        NSArray *remaining = [fm contentsOfDirectoryAtPath: legacy error: NULL];
+        if ( [remaining count] == 0 )
+            rmdir( [legacy fileSystemRepresentation] );
+    }
+}
+
+BOOL DIXIsRunningUnderXCTest(void)
+{
+    return getenv( "XCTestConfigurationFilePath" ) != NULL || NSClassFromString( @"XCTestCase" ) != nil;
+}
+
+BOOL DIXHandleStartupCleanupPrompt(BOOL (^confirm)(DIXScanDataSummary summary, NSString *root), void (^clean)(void))
+{
+    DIXScanDataSummary summary = DIXSummarizeScanData();
+    if ( summary.scanCount == 0 && summary.totalBytes == 0 )
+        return NO;
+    if ( confirm == nil )
+        return NO;
+    if ( !confirm( summary, DIXScanDataRootPath() ) )
+        return YES;
+    if ( clean != nil )
+        clean();
+    return YES;
 }
 
 static BOOL DIXPathIsInsideTempScanRoot(NSString *path)

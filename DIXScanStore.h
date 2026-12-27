@@ -173,6 +173,31 @@ NSURL *DIXStagingDatabaseURLForScanDatabaseURL(NSURL *liveDatabaseURL);
 // scan directory. Never touches scan.sqlite or anything outside the scans root.
 void DIXResetScratchDatabaseAtURL(NSURL *stagingURL);
 
+// Summary shown by the startup Clean/Keep prompt: scanCount is the number of
+// immediate directories under the scans root; totalBytes is the on-disk
+// allocated size of regular files under the scans root plus the legacy temp
+// scan root (symlinks are not followed or counted).
+typedef struct
+{
+    NSUInteger scanCount;
+    unsigned long long totalBytes;
+} DIXScanDataSummary;
+
+DIXScanDataSummary DIXSummarizeScanData(void);
+
+// Removes all stored scan data and the latest.sqlite link, plus legacy UUID
+// temp scan directories. Call only after the user confirms the startup prompt.
+void DIXCleanScanDatabases(void);
+
+// True when running inside an XCTest process.
+BOOL DIXIsRunningUnderXCTest(void);
+
+// Shows the decision flow behind the startup prompt: returns NO without
+// calling confirm when there is nothing to clean; otherwise asks confirm and
+// calls clean only when confirm returns YES.
+BOOL DIXHandleStartupCleanupPrompt(BOOL (^confirm)(DIXScanDataSummary summary, NSString *root),
+                                   void (^clean)(void));
+
 // Creates NSTemporaryDirectory()/com.derlien.DiskInventoryX/<UUID>/ and returns
 // its file URL. The directory is only removed by DIXRemoveTempScanDirectory()
 // or the stale-directory cleanup helper, never by the general temp cleaner.

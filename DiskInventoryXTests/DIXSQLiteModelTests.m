@@ -3354,4 +3354,114 @@ static BOOL DIXTestExecSQL(sqlite3 *db, NSString *sql)
     XCTAssertTrue([fm fileExistsAtPath: outside]);
 }
 
+- (void)testSummarizeScanDataCountsScanDirectoriesAndAllocatedBytes
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *d1 = DIXCreateScanDirectoryURL(NULL);
+    NSURL *d2 = DIXCreateScanDirectoryURL(NULL);
+    NSURL *db1 = [d1 URLByAppendingPathComponent: @"scan.sqlite"];
+    NSURL *staging2 = [d2 URLByAppendingPathComponent: @"staging.sqlite"];
+    NSData *big = [NSMutableData dataWithLength: 200 * 1024];
+    BOOL wrote = [big writeToFile: [db1 path] atomically: NO];
+    XCTAssertTrue(wrote);
+    wrote = [big writeToFile: [staging2 path] atomically: NO];
+    XCTAssertTrue(wrote);
+    NSString *uuid = [[NSUUID UUID] UUIDString];
+    NSString *legacyDir = [DIXLegacyTempScanRootPath() stringByAppendingPathComponent: uuid];
+    BOOL made = [fm createDirectoryAtPath: legacyDir withIntermediateDirectories: YES attributes: nil error: NULL];
+    XCTAssertTrue(made);
+    wrote = [big writeToFile: [legacyDir stringByAppendingPathComponent: @"scan.sqlite"] atomically: NO];
+    XCTAssertTrue(wrote);
+    NSString *stray = [DIXLegacyTempScanRootPath() stringByAppendingPathComponent: @"stray.txt"];
+    XCTAssertTrue(DIXTestWriteFile(stray, [@"stray" dataUsingEncoding: NSUTF8StringEncoding]));
+    NSString *outsideBig = [_fixtureRoot stringByAppendingPathComponent: @"outside-big.bin"];
+    wrote = [big writeToFile: outsideBig atomically: NO];
+    XCTAssertTrue(wrote);
+    NSString *linkPath = [[d1 path] stringByAppendingPathComponent: @"link-out"];
+    made = [fm createSymbolicLinkAtPath: linkPath withDestinationPath: outsideBig error: NULL];
+    XCTAssertTrue(made);
+
+    DIXScanDataSummary s = DIXSummarizeScanData();
+    XCTAssertEqual(s.scanCount, 2u);
+    XCTAssertGreaterThanOrEqual(s.totalBytes, 3ULL * 200ULL * 1024ULL);
+    XCTAssertLessThan(s.totalBytes, 4ULL * 1024ULL * 1024ULL);
+}
+
+- (void)testCleanScanDatabasesRemovesOnlyAppOwnedScanData
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *d1 = DIXCreateScanDirectoryURL(NULL);
+    NSURL *db1 = [d1 URLByAppendingPathComponent: @"scan.sqlite"];
+    XCTAssertTrue(DIXTestWriteFile([db1 path], [@"db" dataUsingEncoding: NSUTF8StringEncoding]));
+    DIXUpdateLatestScanDatabaseLink(db1);
+    NSString *sentinel = [_fixtureRoot stringByAppendingPathComponent: @"sentinel.txt"];
+    XCTAssertTrue(DIXTestWriteFile(sentinel, [@"keep" dataUsingEncoding: NSUTF8StringEncoding]));
+    NSString *linkPath = [[d1 path] stringByAppendingPathComponent: @"link-out"];
+    BOOL made = [fm createSymbolicLinkAtPath: linkPath withDestinationPath: sentinel error: NULL];
+    XCTAssertTrue(made);
+    NSString *legacyUUID = [DIXLegacyTempScanRootPath() stringByAppendingPathComponent: [[NSUUID UUID] UUIDString]];
+    made = [fm createDirectoryAtPath: legacyUUID withIntermediateDirectories: YES attributes: nil error: NULL];
+    XCTAssertTrue(made);
+    NSString *legacyDB = [legacyUUID stringByAppendingPathComponent: @"scan.sqlite"];
+    XCTAssertTrue(DIXTestWriteFile(legacyDB, [@"x" dataUsingEncoding: NSUTF8StringEncoding]));
+    NSString *legacyStray = [DIXLegacyTempScanRootPath() stringByAppendingPathComponent: @"stray.txt"];
+    XCTAssertTrue(DIXTestWriteFile(legacyStray, [@"stray" dataUsingEncoding: NSUTF8StringEncoding]));
+
+    DIXCleanScanDatabases();
+
+    XCTAssertFalse([fm fileExistsAtPath: [DIXLatestScanDatabaseURL() path]]);
+    NSArray *scanEntries = [fm contentsOfDirectoryAtPath: DIXScanStoreRootPath() error: NULL];
+    XCTAssertEqual([scanEntries count], 0u);
+    XCTAssertFalse([fm fileExistsAtPath: legacyUUID]);
+    XCTAssertTrue([fm fileExistsAtPath: sentinel]);
+    XCTAssertTrue([fm fileExistsAtPath: legacyStray]);
+    DIXScanDataSummary s = DIXSummarizeScanData();
+    XCTAssertEqual(s.scanCount, 0u);
+    XCTAssertEqual(s.totalBytes, 0ULL);
+}
+
+- (void)testStartupPromptHelperHonorsConfirmation
+{
+    XCTAssertTrue(DIXIsRunningUnderXCTest());
+    __block NSUInteger confirms = 0;
+    __block NSUInteger cleans = 0;
+    BOOL prompted = DIXHandleStartupCleanupPrompt( ^BOOL(DIXScanDataSummary summary, NSString *root) {
+        confirms++;
+        return YES;
+    }, ^{
+        cleans++;
+    });
+    XCTAssertFalse(prompted);
+    XCTAssertEqual(confirms, 0u);
+    XCTAssertEqual(cleans, 0u);
+
+    NSURL *d = DIXCreateScanDirectoryURL(NULL);
+    NSURL *db = [d URLByAppendingPathComponent: @"scan.sqlite"];
+    XCTAssertTrue(DIXTestWriteFile([db path], [@"x" dataUsingEncoding: NSUTF8StringEncoding]));
+    prompted = DIXHandleStartupCleanupPrompt( ^BOOL(DIXScanDataSummary summary, NSString *root) {
+        XCTAssertEqual(summary.scanCount, 1u);
+        XCTAssertGreaterThan(summary.totalBytes, 0ULL);
+        XCTAssertEqualObjects(root, DIXScanDataRootPath());
+        confirms++;
+        return NO;
+    }, ^{
+        cleans++;
+    });
+    XCTAssertTrue(prompted);
+    XCTAssertEqual(confirms, 1u);
+    XCTAssertEqual(cleans, 0u);
+    XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath: [d path]]);
+
+    __block NSUInteger cleans2 = 0;
+    prompted = DIXHandleStartupCleanupPrompt( ^BOOL(DIXScanDataSummary summary, NSString *root) {
+        return YES;
+    }, ^{
+        cleans2++;
+        DIXCleanScanDatabases();
+    });
+    XCTAssertTrue(prompted);
+    XCTAssertEqual(cleans2, 1u);
+    XCTAssertEqual(DIXSummarizeScanData().scanCount, 0u);
+}
+
 @end
